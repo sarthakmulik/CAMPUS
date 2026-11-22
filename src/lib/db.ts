@@ -4092,6 +4092,32 @@ export function pulseAdminPushQuiz(itemId: string, scope: 'cohort' | 'all'): Pro
   return pulseRpc('pulse_admin_push_quiz', { p_item: itemId, p_scope: scope }) as Promise<{ ok: boolean; queued: number; reason?: string }>
 }
 
+/** 2.2 presence heartbeat — the server stores at most one write per 5 min,
+    so calling it on boot and on every visibility change is cheap. */
+export function pulseTouchPresence(): Promise<{ ok: boolean }> {
+  return pulseRpc('pulse_touch_presence', undefined) as Promise<{ ok: boolean }>
+}
+
+export type PulseNotifyStats = {
+  today: number
+  week: number
+  byType: Record<string, number>
+  queue: { pending: number; delivered: number; failed: number }
+  devices: { android: number; ios: number }
+  browsers: number
+}
+
+/** 2.2 delivery observability for the StaffConsole (pulse.admin only). */
+export function pulseAdminNotifyStats(): Promise<PulseNotifyStats> {
+  return pulseRpc('pulse_admin_notify_stats', undefined) as Promise<PulseNotifyStats>
+}
+
+/** 2.2 admin test send — goes through the exact production path
+    (prefs, quiet hours, queue, FCM) to the caller's own devices. */
+export function pulseAdminTestPush(kind: 'quiz' | 'trending' | 'recap' | 'nudge'): Promise<{ ok: boolean; notification: string | null; kind: string }> {
+  return pulseRpc('pulse_admin_test_push', { p_kind: kind }) as Promise<{ ok: boolean; notification: string | null; kind: string }>
+}
+
 /** Invoke the AI generation edge function (admin-only; needs deployment). */
 export async function pulseGenerateQuiz(topic?: string): Promise<{ ok?: boolean; itemId?: string; title?: string; status?: string; cron?: boolean; error?: string }> {
   if (!supabase) throw new Error('CAMPUS is not connected.')

@@ -192,6 +192,8 @@ async function fcmAccessToken(): Promise<string> {
  *  it into the tap/action intent (the app's existing deep-link handler
  *  resolves it through the same routes and RLS as every web entry point). */
 function nativeLink(url: string): string {
+  // the Pulse tab has no id: #pulse → campus://pulse
+  if (url === '#pulse') return 'campus://pulse'
   const m = url.match(/^#(p|chat|u|e|c|m)\/(.+)$/)
   if (!m) return ''
   const kind = { p: 'post', chat: 'chat', u: 'profile', e: 'event', c: 'community', m: 'listing' }[m[1]] ?? ''

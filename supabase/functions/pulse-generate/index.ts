@@ -273,6 +273,28 @@ async function runDailyNudge(
   return { ran: true, notified: Number((data as { notified?: number } | null)?.notified ?? 0) }
 }
 
+/** Cron extras: the daily nudge plus the two 2.2 engagement jobs.
+ *  Each RPC enforces its own per-user caps/dedupe in SQL, so a 6-hourly
+ *  schedule can never spam: trending is at most once per 3 days per member,
+ *  the recap once per week, the nudge once per week. */
+async function runCronExtras(
+  admin: ReturnType<typeof createClient>,
+  today: string,
+): Promise<{ nudge: unknown; trendingPost: unknown; trending: unknown; recap: unknown }> {
+  const nudge = await runDailyNudge(admin, today)
+  // conversation first, then topic: both share one 3-day per-user cooldown,
+  // so a member gets at most one re-engagement ping per window.
+  const trendingPost = await admin.rpc('pulse_notify_trending_posts')
+  const trending = await admin.rpc('pulse_notify_trending')
+  const recap = await admin.rpc('pulse_notify_recap')
+  return {
+    nudge,
+    trendingPost: trendingPost.error ? { error: trendingPost.error.message.slice(0, 200) } : trendingPost.data,
+    trending: trending.error ? { error: trending.error.message.slice(0, 200) } : trending.data,
+    recap: recap.error ? { error: recap.error.message.slice(0, 200) } : recap.data,
+  }
+}
+
 /** Fire-and-forget background work on the Supabase edge runtime.
     Returns false where waitUntil is unavailable (local runs) so callers
     can fall back to awaiting. */
@@ -372,17 +394,17 @@ Deno.serve(async req => {
         if (due.length > 0) {
           topic = due[0].topic
         } else {
-          // still run the once-a-day nudge before bailing out (deferred when
+          // still run the daily housekeeping before bailing out (deferred when
           // the runtime allows it — the cron response must stay sub-5s)
           await admin.rpc('pulse_log_job', { p_job: 'ai.generate', p_idem: `${today}:cron-nothing-due`, p_ok: false,
             p_detail: { reason: 'nothing-due', demand: cronDemand } })
-          if (edgeWaitUntil(runDailyNudge(admin, today).catch(() => {}))) {
-            return json({ ok: true, state: 'nothing-due', topic: null, nudgeDeferred: true,
+          if (edgeWaitUntil(runCronExtras(admin, today).catch(() => {}))) {
+            return json({ ok: true, state: 'nothing-due', topic: null, extrasDeferred: true,
               demand: cronDemand }, 200)
           }
-          const nudge = await runDailyNudge(admin, today)
+          const extras = await runCronExtras(admin, today)
           return json({ ok: true, state: 'nothing-due', topic: null,
-            demand: cronDemand, nudge }, 200)
+            demand: cronDemand, extras }, 200)
         }
       }
       // if the demand read failed, fall through with topic=null — the model
@@ -459,10 +481,10 @@ Deno.serve(async req => {
         await admin.rpc('pulse_log_job', { p_job: 'ai.generate', p_idem: `${today}:${item.id}`, p_ok: true,
           p_detail: { itemId: item.id, topic: quiz.topic, quizType: quiz.quizType, questions: quiz.questions.length, model, usage,
             cron: cronMode, status, demandTopic: cronMode ? topic : null } })
-        // CRON MODE: housekeeping — the gentle once-a-day idle nudge
-        const nudge = cronMode ? await runDailyNudge(admin, today) : null
+        // CRON MODE: housekeeping — nudge + trending + weekly recap
+        const extras = cronMode ? await runCronExtras(admin, today) : null
         return json({ ok: true, itemId: item.id, topic: quiz.topic, title: quiz.title,
-          status, cron: cronMode, nudge,
+          status, cron: cronMode, extras,
           note: status === 'approved'
             ? 'Published automatically (autoPublish ON) — the interest cohort was notified by the server.'
             : 'Inserted as DRAFT — approve it in the Pulse admin content library.' }, 200)

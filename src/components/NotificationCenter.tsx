@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
-  AtSign, Bell, CalendarDays, Check, Gamepad2, Heart, Loader2, MessageCircle, MessageSquareText,
-  Repeat2, Settings2, ShieldCheck, Store, Tag, UserPlus, Users, X,
+  AtSign, Bell, CalendarDays, Check, Flame, Gamepad2, Heart, Loader2, MessageCircle, MessageSquareText,
+  Repeat2, Settings2, ShieldCheck, Sparkles, Store, Tag, UserPlus, Users, X,
 } from 'lucide-react'
 import * as db from '../lib/db'
 import type { NotificationFilter, NotificationItem } from '../lib/db'
@@ -74,8 +74,10 @@ function destination(item: NotificationItem): Destination {
     }
     case 'chat_message': case 'chat_mention': case 'chat_reply':
       return { action: 'chat', param: item.entityId ?? null, flow: false }
-    case 'pulse_quiz': case 'pulse_nudge':
+    case 'pulse_quiz': case 'pulse_nudge': case 'pulse_trending': case 'pulse_recap':
       return { action: 'pulse', param: item.entityId ?? 'pulse', flow: false }
+    case 'pulse_trending_post':
+      return { action: 'post', param: (item.metadata.post_id as string) ?? item.entityId ?? null, flow: false }
     case 'club_join_accepted': case 'club_join_rejected': case 'club_invitation':
     case 'club_role_changed': case 'club_banned': case 'club_removed': case 'club_ownership':
       return { action: 'community', param: item.slug ?? null, flow: false }
@@ -163,6 +165,21 @@ function rowText(
         title: (item.metadata.title as string) || 'A quiz is waiting on Campus Pulse',
         detail: 'No streak, no pressure — just for fun.',
       }
+    case 'pulse_trending':
+      return {
+        title: (item.metadata.title as string) || 'Trending on campus',
+        detail: 'See what students are reacting to right now.',
+      }
+    case 'pulse_trending_post':
+      return {
+        title: (item.metadata.title as string) || 'Hot on campus',
+        detail: (item.metadata.preview as string) || 'Join the conversation students are having right now.',
+      }
+    case 'pulse_recap':
+      return {
+        title: (item.metadata.title as string) || 'Your week on Pulse',
+        detail: 'A quick look at what you took part in.',
+      }
     default:
       return { title: 'Important update about your account', detail: entityTitle ?? null }
   }
@@ -191,6 +208,8 @@ function typeIcon(type: string) {
     case 'event_cancelled': case 'event_promoted': return <CalendarDays size={18}/>
     case 'listing_restored': return <Store size={18}/>
     case 'pulse_quiz': case 'pulse_nudge': return <Gamepad2 size={18}/>
+    case 'pulse_trending': case 'pulse_trending_post': return <Flame size={18}/>
+    case 'pulse_recap': return <Sparkles size={18}/>
     default: return <Tag size={18}/>
   }
 }

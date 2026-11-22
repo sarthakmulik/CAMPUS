@@ -113,6 +113,8 @@ function deepLinkHash(raw: string): string | null {
     const url = new URL(raw)
     if (url.protocol === 'campus:') {
       const kind = url.hostname.toLowerCase()
+      // the Pulse tab has no identifier — a bare campus://pulse is valid
+      if (kind === 'pulse') return '#pulse'
       const id = url.pathname.replace(/^\//, '').replace(/\/+$/, '')
       const pattern = ID_PATTERNS[kind]
       if (!pattern || !pattern.test(id)) return null

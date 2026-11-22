@@ -16,7 +16,9 @@ import {
   DirectoryStats, CollegeRequest, fetchDirectoryStats, listCollegeRequests, reviewCollegeRequest,
   pulseAdminAiGet, pulseAdminAiSet, pulseAdminEventsStats, pulseAdminMaintenance,
   pulseAdminPushQuiz, pulseGenerateQuiz,
+  pulseAdminNotifyStats, pulseAdminTestPush,
   type PulseAdminAiSettings, type PulseAdminEventsStats as PulseEventsStats,
+  type PulseNotifyStats,
 } from '../lib/db'
 
 /**
@@ -1015,6 +1017,14 @@ const PULSE_CONFIG_KEYS = [
   // 2.1 autonomy thresholds (0073) — toggles are separate checkboxes below
   'pulse.notify.cohortMinScore', 'pulse.notify.cohortCap',
   'pulse.nudge.idleDays', 'pulse.nudge.cap',
+  // 2.2 delivery tuning (0074)
+  'pulse.notify.minCohort', 'pulse.notify.pulseWeeklyCap',
+  'pulse.notify.quizDailyCap',
+  'pulse.trending.windowHours', 'pulse.trending.idleHours',
+  'pulse.trending.minSignals', 'pulse.trending.cap',
+  'pulse.trending.postMinEngagement',
+  'pulse.reengage.idleDays', 'pulse.reengage.cap',
+  'pulse.recap.cap',
 ] as const
 
 /** topics offered to the AI generator (mirrors pulse_topics in 0072) */
@@ -1041,19 +1051,22 @@ function PulseAdminTab({ busy, setBusy, flash, bump }: {
   const [aiDraft, setAiDraft] = useState<{ model: string; dailyBudget: string; maxRetries: string }>({ model: '', dailyBudget: '12', maxRetries: '2' })
   const [events, setEvents] = useState<PulseEventsStats | null>(null)
   const [genTopic, setGenTopic] = useState<string>('')
+  /* 2.2 delivery observability + test sends */
+  const [notifyStats, setNotifyStats] = useState<PulseNotifyStats | null>(null)
 
   useEffect(() => {
     let cancelled = false
     void (async () => {
       setError(null)
       try {
-        const [o, i, c, j, a, e] = await Promise.all([
+        const [o, i, c, j, a, e, ns] = await Promise.all([
           staffRpc('pulse_admin_overview'),
           staffRpc('pulse_admin_list', { p_status: statusFilter }),
           staffRpc('pulse_admin_config_get'),
           staffRpc('pulse_admin_jobs'),
           pulseAdminAiGet().catch(() => null),   // pre-0072 DB: show the card, honestly empty
           pulseAdminEventsStats().catch(() => null),
+          pulseAdminNotifyStats().catch(() => null),   // pre-0074 DB: card hides
         ])
         if (cancelled) return
         setOverview(o as Record<string, unknown>)
@@ -1073,6 +1086,7 @@ function PulseAdminTab({ busy, setBusy, flash, bump }: {
           setAiDraft({ model: a.model, dailyBudget: String(a.dailyBudget), maxRetries: String(a.maxRetries) })
         }
         setEvents(e)
+        setNotifyStats(ns)
       } catch (err) {
         if (!cancelled) setError(err instanceof Error ? err.message : 'Pulse admin data failed to load.')
       }
@@ -1195,6 +1209,25 @@ function PulseAdminTab({ busy, setBusy, flash, bump }: {
       flash(`Maintenance done — ${res.eventsPruned} old event row(s) pruned.`)
     } catch (err) {
       flash(err instanceof Error ? err.message : 'Maintenance failed.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  /* ---- 2.2 test send: exercises the exact production path (prefs, quiet
+     hours, queue, FCM) to the admin's own devices only ---- */
+  const sendTest = async (kind: 'quiz' | 'trending' | 'recap' | 'nudge') => {
+    if (busy) return
+    setBusy(true)
+    try {
+      const res = await pulseAdminTestPush(kind)
+      flash(res.ok
+        ? `Test ${kind} notification queued — it follows your real preferences and quiet hours.`
+        : 'The test notification did not queue — check your Pulse preferences.')
+      void pulseAdminNotifyStats().then(setNotifyStats).catch(() => undefined)
+      bump()
+    } catch (err) {
+      flash(err instanceof Error ? err.message : 'Test send failed.')
     } finally {
       setBusy(false)
     }
@@ -1414,6 +1447,45 @@ function PulseAdminTab({ busy, setBusy, flash, bump }: {
               <button className="staff-ghost" disabled={busy} onClick={() => void runMaintenance()}>Run retention maintenance</button>
               <span className="staff-muted">Prunes pulse_events past the 90-day window.</span>
             </div>
+          </>
+        )}
+      </div>
+
+      <div className="staff-card wide">
+        <small>NOTIFICATION DELIVERY · 2.2</small>
+        {notifyStats === null ? (
+          <p className="staff-muted">
+            Delivery stats are unavailable — migration 0074 may not be applied yet.
+            Notifications themselves keep working without this card.
+          </p>
+        ) : (
+          <>
+            <div className="staff-grid">
+              <div className="staff-card"><small>PULSE · TODAY</small><b>{notifyStats.today}</b><p>All Pulse notification rows created today.</p></div>
+              <div className="staff-card"><small>PULSE · 7 DAYS</small><b>{notifyStats.week}</b><p>{Object.entries(notifyStats.byType).map(([t, n]) => `${t.replace('pulse_', '')} ${n}`).join(' · ') || 'No types yet.'}</p></div>
+              <div className="staff-card"><small>PUSH QUEUE · 7 DAYS</small><b>{notifyStats.queue.delivered} delivered</b><p>{notifyStats.queue.pending} pending · {notifyStats.queue.failed} failed</p></div>
+              <div className="staff-card"><small>REACHABLE DEVICES</small><b>{notifyStats.devices.android} Android</b><p>{notifyStats.devices.ios} iOS · {notifyStats.browsers} browser subscription(s)</p></div>
+            </div>
+            <div className="pulse-ai-row">
+              <span className="staff-muted">Test send (your own devices):</span>
+              <button className="staff-ghost" disabled={busy} onClick={() => void sendTest('quiz')}>Quiz alert</button>
+              <button className="staff-ghost" disabled={busy} onClick={() => void sendTest('trending')}>Trending</button>
+              <button className="staff-ghost" disabled={busy} onClick={() => void sendTest('recap')}>Recap</button>
+              <button className="staff-ghost" disabled={busy} onClick={() => void sendTest('nudge')}>Nudge</button>
+            </div>
+            <label className="pulse-autonomy-toggle">
+              <input
+                type="checkbox"
+                checked={config?.['pulse.recap.enabled'] !== 0}
+                disabled={busy}
+                onChange={e => void setFlag('pulse.recap.enabled', e.target.checked)}
+              />
+              <span>Send the weekly personal recap (only to students who took part)</span>
+            </label>
+            <p className="staff-muted">
+              Every send honours preferences, quiet hours and per-user caps: at most one quiz alert
+              per quiz, one trending ping per 3 days, one recap and one nudge per week.
+            </p>
           </>
         )}
       </div>

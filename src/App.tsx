@@ -255,6 +255,25 @@ function CAMPUSApp() {
     const timer = window.setTimeout(() => setBootVeilOn(false), 600)
     return () => window.clearTimeout(timer)
   }, [auth.booting])
+
+  /* ---- 2.2 presence heartbeat (Pulse re-engagement targeting) ------------ */
+  // last_seen_at is the only honest "hasn't visited" signal. The server stores
+  // at most one write per 5 minutes; the client throttles too so a background
+  // tab cannot spam the RPC.
+  useEffect(() => {
+    if (status !== 'member') return
+    let last = 0
+    const beat = () => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return
+      const now = Date.now()
+      if (now - last < 5 * 60_000) return
+      last = now
+      void db.pulseTouchPresence().catch(() => undefined)
+    }
+    beat()
+    document.addEventListener('visibilitychange', beat)
+    return () => document.removeEventListener('visibilitychange', beat)
+  }, [status])
   // Watchdog: if initialization is still pending after 14s, say so honestly
   // instead of letting the mark breathe silently forever (errors surface
   // through the dedicated profile-error surface).
@@ -1222,6 +1241,16 @@ function CAMPUSApp() {
       // carrying the current view so the in-app chain is never severed
       if (/^#(p|c|e|m|chat|u)\//i.test(window.location.hash)) {
         navHistory.preserveCurrentEntry()
+      }
+      // Pulse deep links (quiz, trending, recap and nudge pushes): #pulse.
+      // These notifications have no single post/quiz destination — the Pulse
+      // tab is the honest landing page.
+      if (window.location.hash === '#pulse') {
+        markWelcomeSeen()
+        setExplored(true)
+        setActiveNav('Campus Pulse')
+        navHistory.preserveCurrentEntry()
+        return
       }
       const match = /#p\/([0-9a-f-]{8}-[0-9a-f-]{4}-[0-9a-f-]{4}-[0-9a-f-]{4}-[0-9a-f-]{12})$/i.exec(window.location.hash)
       if (match) {

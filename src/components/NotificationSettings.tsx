@@ -39,7 +39,7 @@ const CATEGORY_LABEL: Record<(typeof CATEGORY_KEYS)[number], string> = {
   community: 'Community activity',
   event: 'Events',
   marketplace: 'Marketplace',
-  pulse: 'Campus Pulse quizzes',
+  pulse: 'Campus Pulse quizzes & highlights',
 }
 
 /**
