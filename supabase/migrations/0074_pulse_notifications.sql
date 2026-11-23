@@ -85,7 +85,6 @@ declare
   v_cat text;
   v_id uuid;
   v_inapp boolean;
-  v_invisible boolean;
 begin
   if p_recipient is null or p_recipient = p_actor then
     return null; -- never notify yourself
@@ -107,7 +106,8 @@ begin
   if not v_inapp and not public.notif_push_allowed(p_recipient, v_cat) then
     return null;
   end if;
-  v_invisible := not v_inapp; -- push-only event, hidden from the bell
+  -- NOTE: inapp_visible means "show in the bell". The 0033 body stored the
+  -- inverse here, which hid every notification ever created from the bell.
 
   if not exists (select 1 from public.profiles pr where pr.id = p_recipient) then
     return null; -- orphaned recipient, e.g. mid-transaction rollback fallout
@@ -117,7 +117,7 @@ begin
     (recipient_id, actor_id, type, entity_type, entity_id, metadata, inapp_visible)
   values
     (p_recipient, p_actor, p_type, p_entity_type, p_entity_id,
-     coalesce(p_metadata, '{}'::jsonb), v_invisible)
+     coalesce(p_metadata, '{}'::jsonb), v_inapp)
   on conflict (recipient_id, type, coalesce(entity_id::text, ''), actor_id)
     where read_at is null
       and type in ('post_like', 'post_repost', 'post_comment', 'post_reply',
@@ -133,6 +133,38 @@ revoke all on function public.create_notification(uuid, uuid, text, text, uuid, 
   from public, anon, authenticated;
 grant execute on function public.create_notification(uuid, uuid, text, text, uuid, jsonb)
   to service_role;
+
+-- ---------------------------------------------------------------------------
+-- 1c. PREFS DEFAULTS — 0073 added pulse_inapp/pulse_push to the table, but the
+--     fallback row in notif_prefs_of() was never extended (23 values for a
+--     25-column type). Any member without a prefs row therefore made EVERY
+--     notification insert fail, not just Pulse ones. Fix the row and give every
+--     existing profile a real prefs row (so defaults come from the table).
+-- ---------------------------------------------------------------------------
+insert into public.notification_prefs (user_id)
+select p.id from public.profiles p
+on conflict (user_id) do nothing;
+
+create or replace function public.notif_prefs_of(p_user uuid)
+returns public.notification_prefs
+language plpgsql stable security definer set search_path = public as $$
+declare
+  v_row public.notification_prefs;
+begin
+  if p_user is null then
+    return null;
+  end if;
+  select * into v_row from public.notification_prefs where user_id = p_user;
+  if not found then
+    -- column order mirrors public.notification_prefs; pulse_* stay last
+    v_row := row(
+      p_user, true, false, true, true, true, true, true, true,
+      true, true, true, true, true, true, true, false,
+      true, false, '22:30', '07:30', null, now(), true, true
+    )::public.notification_prefs;
+  end if;
+  return v_row;
+end $$;
 
 -- Surface the rows the bug hid. The correct rule is exactly what the fixed
 -- function writes: visible unless the recipient has that category's in-app

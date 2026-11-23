@@ -187,6 +187,7 @@ The existing `pulse-quiz-cron` (every 6 h) drives everything:
 | Symptom | Check |
 |---|---|
 | Bell empty but push arrives | `notifications.inapp_visible` and the member’s `pulse_inapp` preference; re-run 0074 |
+| Notifications fail for some members | every profile must have a `notification_prefs` row; `notif_prefs_of()` must match the table’s column count (0074 fixes both) |
 | Quiz stays `draft` | `pulse.ai.autoPublish` must be `1`; check `pulse_job_runs` for `ai.generate` |
 | No trending ping | thresholds (`minSignals`, `postMinEngagement`), presence (`last_seen_at`), 3-day cooldown, weekly cap |
 | No Android push | device token present, `push_queue.status`, FCM credentials, app not foregrounded |
