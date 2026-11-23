@@ -61,6 +61,87 @@ end $$;
 revoke all on function public.pulse_touch_presence() from public, anon;
 grant execute on function public.pulse_touch_presence() to authenticated;
 
+-- ---------------------------------------------------------------------------
+-- 1b. IN-APP BELL FIX — production drift: the live create_notification was an
+--     older body that stored inapp_visible = false for every row (so pushes
+--     arrived but the bell stayed empty), and it was executable by any signed-in
+--     user. Re-assert the 0033 body (prefs-aware visibility), restore the column
+--     default, and close the RPC to clients. Only definer code calls it.
+-- ---------------------------------------------------------------------------
+alter table public.notifications
+  alter column inapp_visible set default true;
+
+create or replace function public.create_notification(
+  p_recipient uuid,
+  p_actor uuid,
+  p_type text,
+  p_entity_type text,
+  p_entity_id uuid,
+  p_metadata jsonb default '{}'::jsonb
+)
+returns uuid
+language plpgsql security definer set search_path = public as $$
+declare
+  v_cat text;
+  v_id uuid;
+  v_inapp boolean;
+  v_invisible boolean;
+begin
+  if p_recipient is null or p_recipient = p_actor then
+    return null; -- never notify yourself
+  end if;
+  if p_actor is not null and (
+    exists (select 1 from public.user_blocks b
+            where b.blocker_id = p_recipient and b.blocked_id = p_actor)
+    or exists (select 1 from public.user_mutes m
+            where m.blocker_id = p_recipient and m.blocked_id = p_actor)
+  ) then
+    return null; -- blocked or muted actors never reach the bell
+  end if;
+
+  v_cat := public.notification_category(p_type);
+  v_inapp := case when v_cat = 'account' then true
+                  else public.notif_inapp_allowed(p_recipient, v_cat) end;
+
+  -- neither surface wanted: drop the event entirely
+  if not v_inapp and not public.notif_push_allowed(p_recipient, v_cat) then
+    return null;
+  end if;
+  v_invisible := not v_inapp; -- push-only event, hidden from the bell
+
+  if not exists (select 1 from public.profiles pr where pr.id = p_recipient) then
+    return null; -- orphaned recipient, e.g. mid-transaction rollback fallout
+  end if;
+
+  insert into public.notifications
+    (recipient_id, actor_id, type, entity_type, entity_id, metadata, inapp_visible)
+  values
+    (p_recipient, p_actor, p_type, p_entity_type, p_entity_id,
+     coalesce(p_metadata, '{}'::jsonb), v_invisible)
+  on conflict (recipient_id, type, coalesce(entity_id::text, ''), actor_id)
+    where read_at is null
+      and type in ('post_like', 'post_repost', 'post_comment', 'post_reply',
+                   'comment_like', 'post_mention', 'follow')
+  do update set created_at = now(), metadata = excluded.metadata,
+                inapp_visible = excluded.inapp_visible
+  returning id into v_id;
+
+  return v_id;
+end $$;
+
+revoke all on function public.create_notification(uuid, uuid, text, text, uuid, jsonb)
+  from public, anon, authenticated;
+grant execute on function public.create_notification(uuid, uuid, text, text, uuid, jsonb)
+  to service_role;
+
+-- Surface the rows the bug hid. The correct rule is exactly what the fixed
+-- function writes: visible unless the recipient has that category's in-app
+-- switch off. Rows hidden by a deliberate opt-out stay hidden.
+update public.notifications n
+   set inapp_visible = true
+ where not n.inapp_visible
+   and public.notif_inapp_allowed(n.recipient_id, public.notification_category(n.type));
+
 -- One-time proxy backfill so re-engagement works for members who used the app
 -- before this build existed. Recent activity = recently seen (they are skipped);
 -- dormant members get their real last-activity time and can be re-engaged.
@@ -645,8 +726,10 @@ begin
            ), v_topics -> 0 ->> 'topic') as topic
       from public.profiles p
      where coalesce(p.account_status, 'active') = 'active'
-       and p.last_seen_at is not null
-       and p.last_seen_at < now() - make_interval(hours => v_idle)
+       and ((p.last_seen_at is not null
+             and p.last_seen_at < now() - make_interval(hours => v_idle))
+            or (p.last_seen_at is null
+                and p.created_at < now() - interval '1 day'))
        and coalesce((select pr.personalization from public.pulse_user_prefs pr
                       where pr.user_id = p.id), true)
        and (exists (select 1 from public.push_subscriptions s where s.user_id = p.id)
@@ -660,7 +743,7 @@ begin
                and n.type in ('pulse_quiz', 'pulse_nudge', 'pulse_trending',
                               'pulse_trending_post', 'pulse_recap')
                and n.created_at > now() - interval '7 days') < v_weekly
-     order by p.last_seen_at asc
+     order by p.last_seen_at asc nulls first
      limit v_cap
   ) loop
     select (value ->> 'signals')::int
@@ -759,8 +842,10 @@ begin
       from public.profiles p
      where coalesce(p.account_status, 'active') = 'active'
        and p.id <> v_post.author_id
-       and p.last_seen_at is not null
-       and p.last_seen_at < now() - make_interval(hours => v_idle)
+       and ((p.last_seen_at is not null
+             and p.last_seen_at < now() - make_interval(hours => v_idle))
+            or (p.last_seen_at is null
+                and p.created_at < now() - interval '1 day'))
        and coalesce((select pr.personalization from public.pulse_user_prefs pr
                       where pr.user_id = p.id), true)
        and (exists (select 1 from public.push_subscriptions s where s.user_id = p.id)
@@ -774,7 +859,7 @@ begin
                and n.type in ('pulse_quiz', 'pulse_nudge', 'pulse_trending',
                               'pulse_trending_post', 'pulse_recap')
                and n.created_at > now() - interval '7 days') < v_weekly
-     order by p.last_seen_at asc
+     order by p.last_seen_at asc nulls first
      limit v_cap
   ) loop
     perform public.create_notification(
