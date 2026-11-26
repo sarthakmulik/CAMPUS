@@ -65,3 +65,15 @@ html.native-app textarea,
 html.native-app [contenteditable="true"]{
   -webkit-user-select:text;user-select:text;
 }
+
+/* Page-level code-splitting placeholder (App.tsx PageSuspense). The chunk is
+   local, so this is visible for at most a frame or two on a cold visit. */
+.page-suspend{display:grid;place-items:center;min-height:42vh}
+.page-suspend span{
+  width:22px;height:22px;border-radius:50%;
+  border:2px solid rgba(120,120,140,.22);
+  border-top-color:rgba(92,92,122,.85);
+  animation:campus-page-spin .8s linear infinite;
+}
+@keyframes campus-page-spin{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion: reduce){.page-suspend span{animation-duration:2.4s}}

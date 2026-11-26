@@ -16,6 +16,7 @@
  */
 import { useState, useEffect } from 'react'
 import { getSupabaseClient } from './db'
+import { cachedMediaUrl, warmMedia } from './mediaCache'
 
 const MEDIA_SEGMENT = '/storage/v1/object/public/media/'
 const MEDIA_TTL_S = 6 * 60 * 60            // mint for 6 h
@@ -68,10 +69,25 @@ function enqueue(source: string): void {
     try {
       const sb = getSupabaseClient()
       if (!sb) { store.set(source, { url: null, exp: 0 }); return }
+      // The mint is the authorization act: never serve a cached blob before
+      // this call succeeds, so a post that became hidden stays hidden.
       const { data, error } = await sb.storage.from('media').createSignedUrl(path, MEDIA_TTL_S)
       const raw = error || !data?.signedUrl ? null : data.signedUrl
       const real = raw ? (raw.startsWith('/') ? `${storageBaseUrl()}${raw}` : raw) : null
-      store.set(source, { url: real, exp: real ? Date.now() + MEDIA_TTL_S * 1000 - TTL_MARGIN_MS : 0 })
+      if (!real) {
+        store.set(source, { url: null, exp: 0 })
+        return
+      }
+      // Bytes are keyed by object path, not by the signed token, so a new token
+      // still finds yesterday's copy. A miss renders the signed URL now and
+      // warms the cache for the next launch.
+      const cached = await cachedMediaUrl(path)
+      if (cached) {
+        store.set(source, { url: cached, exp: Number.MAX_SAFE_INTEGER })
+      } else {
+        store.set(source, { url: real, exp: Date.now() + MEDIA_TTL_S * 1000 - TTL_MARGIN_MS })
+        void warmMedia(path, real)
+      }
     } catch {
       store.set(source, { url: null, exp: 0 })
     } finally {
@@ -128,5 +144,25 @@ export function useSignedMedia(urls: string[] | null | undefined): SignedMedia {
     }),
     ready: !missing,
     blocked,
+  }
+}
+
+/**
+ * Warm signed media before it scrolls into view (next feed page, reels strip).
+ * The mint still runs per source, so this never bypasses authorization; it only
+ * moves the network work off the critical scroll path. Keep the limit small:
+ * prefetching a whole page on a metered connection is worse than six images
+ * that are about to be seen.
+ */
+export function prefetchSignedMedia(sources: string[] | null | undefined, limit = 6): void {
+  const list = sources?.filter(Boolean) ?? []
+  let queued = 0
+  for (const source of list) {
+    if (queued >= limit) break
+    if (!isMediaBucketUrl(source)) continue
+    const hit = store.get(source)
+    if (hit && (hit.url || hit.pending)) continue
+    enqueue(source)
+    queued += 1
   }
 }

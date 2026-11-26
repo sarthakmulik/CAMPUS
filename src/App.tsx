@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { useOverlayBackGuard } from './lib/navHistory'
 import {
   Home, Compass, Sparkles, Users, CalendarDays, Trophy, BriefcaseBusiness,
@@ -11,7 +11,6 @@ import {
 } from 'lucide-react'
 import { AuthProvider, hasSeenWelcome, markWelcomeSeen, useAuth } from './lib/auth'
 import { saveComposerDraft, loadComposerDraft, clearComposerDraft, type ComposerDraftMeta } from './lib/drafts'
-import { StaffConsole } from './components/StaffConsole'
 import { DesktopHeader, DesktopNav } from './components/DesktopChrome'
 import { reconcilePush } from './lib/webPush'
 import { isNativeApp } from './platform/platform'
@@ -24,40 +23,61 @@ import WelcomeScreen from './components/WelcomeScreen'
 import AuthModal, { type AuthMode } from './components/AuthModal'
 import SignUpPrompt from './components/SignUpPrompt'
 import AppDownloadBanner from './components/AppDownloadBanner'
-import OnboardingWizard from './components/OnboardingWizard'
 import SafetyCentre from './components/SafetyCentre'
 import ReelTrim from './components/ReelTrim'
 import RichText from './components/RichText'
 import PostCard from './components/PostCard'
-import AdsAdmin from './components/AdsAdmin'
 import SponsoredCard from './components/SponsoredCard'
 import * as ads from './lib/ads'
 import type { SponsoredAd } from './lib/ads'
-import Communities from './components/Communities'
-import Events from './components/Events'
-import Marketplace from './components/Marketplace'
 import BootScreen from './components/BootScreen'
 import * as cm from './lib/communities'
 import ReelPlayer from './components/ReelPlayer'
-import ReelsFeed from './components/ReelsFeed'
 import CommentsSheet from './components/CommentsSheet'
-import Chats from './components/Chats'
-import Bookmarks from './components/Bookmarks'
-import NotificationCenter from './components/NotificationCenter'
 import Confessions from './components/Confessions'
-import Leaderboard from './components/Leaderboard'
-import MyCollege from './components/MyCollege'
 import * as bk from './lib/bookmarks'
 import SearchPanel from './components/SearchPanel'
-import Discovery from './components/Discovery'
-import Profile from './components/Profile'
 import ReportDialog, { type ReportTarget } from './components/ReportDialog'
-import Pulse from './components/Pulse'
 import ShareContentSheet, { type ShareTarget } from './components/chat/ShareContentSheet'
 import type { CampusPost, PollState, PostKind } from './types'
 import * as media from './lib/media'
 import { REEL_WINDOW_SECONDS } from './lib/media'
+import { prefetchSignedMedia } from './lib/signedMedia'
 import { attachSheetDismiss } from './lib/sheetDismiss'
+
+/*
+ * Page-level code splitting.
+ *
+ * The APK ships the JS locally, so the cold-start cost is parsing it, not
+ * downloading it. Keeping the feed path (Home, PostCard, modals) eager and
+ * loading the other screens on first visit removes the biggest screens —
+ * Chats, My College, Staff Console — from the first parse. Once visited, the
+ * chunk is in the WebView's cache and the switch is instant.
+ */
+const StaffConsole = lazy(() => import('./components/StaffConsole').then(m => ({ default: m.StaffConsole })))
+const AdsAdmin = lazy(() => import('./components/AdsAdmin').then(m => ({ default: m.AdsAdmin })))
+const OnboardingWizard = lazy(() => import('./components/OnboardingWizard'))
+const Communities = lazy(() => import('./components/Communities'))
+const Events = lazy(() => import('./components/Events'))
+const Marketplace = lazy(() => import('./components/Marketplace'))
+const ReelsFeed = lazy(() => import('./components/ReelsFeed'))
+const Chats = lazy(() => import('./components/Chats'))
+const Bookmarks = lazy(() => import('./components/Bookmarks'))
+const NotificationCenter = lazy(() => import('./components/NotificationCenter'))
+const Leaderboard = lazy(() => import('./components/Leaderboard'))
+const MyCollege = lazy(() => import('./components/MyCollege'))
+const Discovery = lazy(() => import('./components/Discovery'))
+const Profile = lazy(() => import('./components/Profile'))
+const Pulse = lazy(() => import('./components/Pulse'))
+
+/** Quiet placeholder while a screen's chunk loads (local, usually < 1 frame). */
+function PageSuspense({ children }: { children: ReactNode }) {
+  return (
+    <Suspense fallback={<div className="page-suspend" role="status" aria-label="Loading"><span/></div>}>
+      {children}
+    </Suspense>
+  )
+}
 
 const seedPosts: CampusPost[] = [
   { id:'p1', author:'Campus Bot', handle:'@campus', initials:'CB', college:'SPPU', time:'a month ago', body:'Exam week survival kit: coffee, notes you barely understand, and pure panic. We got this. 💪 #Exams', likes:412, comments:29, reposts:7, kind:'post', trending:true, tag:'#Exams' },
@@ -875,9 +895,32 @@ function CAMPUSApp() {
   // Load the live feed through list_public_posts (migration 0002). Visitors and
   // members both get the real feed; when the RPC is missing the sample posts
   // stay on screen behind an honest notice.
+  const warmedFeedRef = useRef('')
+  /** Which account the current `posts` belong to; a switch must never inherit them. */
+  const feedOwnerRef = useRef<string | null>(null)
   const loadFeed = useCallback(async () => {
     if (!configured) return
-    setFeedLoading(true)
+    const owner = user?.id ?? null
+    if (feedOwnerRef.current !== owner) {
+      // A different account is now signed in (or the session ended): drop the
+      // previous feed and poll snapshots before the new cache read, so a shared
+      // phone can never flash one member's rows at another.
+      feedOwnerRef.current = owner
+      setPosts([])
+      setPollStateMap({})
+    }
+    // 1. Paint from the device copy first. On Android this is the whole
+    //    "Instagram speed" trick: the last feed is already on disk, so the
+    //    screen is never blank while the network answers. The copy is scoped to
+    //    this account and was authorized when it was written.
+    const cached = db.peekCachedFeed(50) ?? await db.readCachedFeed(50)
+    if (cached.length > 0) {
+      setPosts(cached)
+      setFeedSource('db')
+      setFeedLoading(false)
+    } else {
+      setFeedLoading(true)
+    }
     try {
       const rows = await db.fetchFeed(50)
       setFeedSource('db')
@@ -885,6 +928,17 @@ function CAMPUSApp() {
       // The database is the truth — an empty feed shows the empty state, not
       // the sample posts, so a live-but-empty campus is never misrepresented.
       setPosts(rows)
+      // Warm the next page and the first few images after the UI is idle.
+      // Never on the critical path: a metered connection should not pay for
+      // content the member may not scroll to.
+      const warmKey = `${rows.length}:${rows[0]?.id ?? ''}`
+      if (rows.length >= 50 && warmedFeedRef.current !== warmKey) {
+        warmedFeedRef.current = warmKey
+        window.setTimeout(() => {
+          void db.prefetchFeedPage(50, 20)
+          prefetchSignedMedia(rows.slice(0, 10).flatMap(post => post.media ?? []), 6)
+        }, 1200)
+      }
       // refresh the authoritative poll snapshots for this page in one call;
       // ids the RPC does not answer for (e.g. un-created poll meta) resolve
       // to `null` so a card degrades honestly instead of spinning forever
@@ -896,12 +950,16 @@ function CAMPUSApp() {
         setPollStateMap(current => ({ ...current, ...hydrate }))
       }
     } catch (error) {
-      setFeedSource('local')
-      setFeedError(db.friendlyMessage(error))
+      // A cached page is still real content; keep it and let the next attempt
+      // refresh. Only a genuinely empty device falls back to the sample posts.
+      if (cached.length === 0) {
+        setFeedSource('local')
+        setFeedError(db.friendlyMessage(error))
+      }
     } finally {
       setFeedLoading(false)
     }
-  }, [configured])
+  }, [configured, user?.id])
 
   useEffect(() => {
     if (status === 'member' || status === 'visitor') void loadFeed()
@@ -2637,7 +2695,7 @@ function CAMPUSApp() {
     return (
       <>
         {bootVeil}
-        <OnboardingWizard />
+        <PageSuspense><OnboardingWizard /></PageSuspense>
         {toast}
       </>
     )
@@ -2791,6 +2849,9 @@ function CAMPUSApp() {
             before. On a desktop it is mounted in the header instead (see
             searchSlot above), so this renders nothing there. */}
         {!desktopSearch && searchSurface}
+        {/* Only the screen itself suspends; the page chrome above stays put so a
+            chunk load never blanks the header, search or scrim. */}
+        <PageSuspense>
         {activeNav === 'Home' && confessionsOpen ? (
           /* dedicated Confessions destination — Home as a subview, real
              history entry, shares the composer + all post interactions */
@@ -3139,6 +3200,7 @@ function CAMPUSApp() {
                     }}
                   />
                 : <SectionPage name={activeNav} onCreate={openComposer} onSignIn={() => setAuthMode('signup')} isMember={status === 'member'} displayName={identity.name} />}
+        </PageSuspense>
       </main>
 
       <aside className="right-sidebar">

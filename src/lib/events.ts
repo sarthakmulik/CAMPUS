@@ -1,5 +1,6 @@
 import { supabase } from './supabase'
-import { friendlyMessage } from './db'
+import { friendlyMessage, getCacheScope } from './db'
+import * as clientCache from './cache'
 
 /**
  * Typed data access for Events (migration 0018).
@@ -120,20 +121,35 @@ export interface ListEventsParams {
 }
 
 export async function listEvents(params: ListEventsParams = {}): Promise<EventSummary[]> {
-  if (!supabase) throw new Error('CAMPUS is not connected.')
-  const { data, error } = await supabase.rpc('list_events', {
-    p_mode: params.mode ?? 'discover',
-    p_query: params.query ?? '',
-    p_category: params.category ?? '',
-    p_format: params.format ?? 'any',
-    p_scope: params.scope ?? 'any',
-    p_month: params.month ?? '',
-    p_sort: params.sort ?? 'recommended',
-    p_limit: params.limit ?? 24,
-    p_offset: params.offset ?? 0,
-  })
-  if (error) throw new Error(friendlyMessage(error))
-  return (data ?? []) as EventSummary[]
+  // Event cards include per-viewer registration state, so cache per account and
+  // keep the fresh window short; a stale page still refreshes in the background.
+  const key = `events:${JSON.stringify({
+    mode: params.mode ?? 'discover',
+    q: params.query ?? '',
+    category: params.category ?? '',
+    format: params.format ?? 'any',
+    scope: params.scope ?? 'any',
+    month: params.month ?? '',
+    sort: params.sort ?? 'recommended',
+    limit: params.limit ?? 24,
+    offset: params.offset ?? 0,
+  })}`
+  return clientCache.cached(key, async () => {
+    if (!supabase) throw new Error('CAMPUS is not connected.')
+    const { data, error } = await supabase.rpc('list_events', {
+      p_mode: params.mode ?? 'discover',
+      p_query: params.query ?? '',
+      p_category: params.category ?? '',
+      p_format: params.format ?? 'any',
+      p_scope: params.scope ?? 'any',
+      p_month: params.month ?? '',
+      p_sort: params.sort ?? 'recommended',
+      p_limit: params.limit ?? 24,
+      p_offset: params.offset ?? 0,
+    })
+    if (error) throw new Error(friendlyMessage(error))
+    return (data ?? []) as EventSummary[]
+  }, { ttlMs: 2 * 60_000, maxAgeMs: 24 * 60 * 60_000, scope: getCacheScope() })
 }
 
 /** null when the event does not exist / is hidden from this viewer —

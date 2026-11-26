@@ -14,4 +14,17 @@ export default defineConfig({
   define: {
     __CAMPUS_PUSH_ANDROID__: JSON.stringify(pushAndroid),
   },
+  build: {
+    // The APK serves these chunks from local disk, so splitting is about parse
+    // time and update granularity, not download size: the home path only pays
+    // for react + supabase + the feed, and each lazy screen is its own chunk.
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          react: ['react', 'react-dom'],
+          supabase: ['@supabase/supabase-js'],
+        },
+      },
+    },
+  },
 })

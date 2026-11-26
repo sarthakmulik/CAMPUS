@@ -1,6 +1,22 @@
 import { supabase } from './supabase'
 import { compressImage } from './media'
 import { publicWebOrigin } from '../platform/platform'
+import * as clientCache from './cache'
+
+/**
+ * Cache namespace for per-user rows. AuthProvider sets this as soon as a
+ * session is known, before any read; sign-out resets it to 'anon' and clears
+ * the previous user's entries so a shared phone can never show them again.
+ */
+let cacheScope = 'anon'
+
+export function setCacheScope(userId: string | null): void {
+  cacheScope = userId ?? 'anon'
+}
+
+export function getCacheScope(): string {
+  return cacheScope
+}
 
 /**
  * Typed data access for CAMPUS.
@@ -238,7 +254,60 @@ const isMissingFunction = (error: { code?: string; message?: string } | null) =>
 /* Capability probe                                                            */
 /* -------------------------------------------------------------------------- */
 
+/**
+ * Schema capabilities change only when a migration is applied, but the probe is
+ * a dozen round trips. Cache the answer on the device so a cold start never
+ * waits for it: the cached flags paint immediately and a background refresh
+ * keeps the next launch honest.
+ */
+const CAPS_KEY = 'campus.caps.v1'
+const CAPS_FRESH_MS = 30 * 60_000
+const CAPS_MAX_AGE_MS = 30 * 24 * 60 * 60_000
+
+type Stamped<T> = { v: T; t: number }
+
+function readStamped<T>(key: string): Stamped<T> | null {
+  try {
+    const raw = localStorage.getItem(key)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as Stamped<T>
+    return parsed && parsed.v != null && typeof parsed.t === 'number' ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+function writeStamped<T>(key: string, value: T): void {
+  try { localStorage.setItem(key, JSON.stringify({ v: value, t: Date.now() })) } catch { /* quota */ }
+}
+
+export function peekCachedCaps(): Caps | null {
+  const hit = readStamped<Caps>(CAPS_KEY)
+  if (!hit || Date.now() - hit.t > CAPS_MAX_AGE_MS) return null
+  return hit.v
+}
+
+let capsTask: Promise<Caps> | null = null
+
+/** Background refresh: one in flight, always writes the durable copy. */
+function refreshCaps(): Promise<Caps> {
+  if (capsTask) return capsTask
+  capsTask = probeCapsRemote()
+    .then(caps => { writeStamped(CAPS_KEY, caps); return caps })
+    .finally(() => { capsTask = null })
+  return capsTask
+}
+
 export async function probeCaps(): Promise<Caps> {
+  const hit = readStamped<Caps>(CAPS_KEY)
+  if (hit && Date.now() - hit.t <= CAPS_MAX_AGE_MS) {
+    if (Date.now() - hit.t > CAPS_FRESH_MS) void refreshCaps().catch(() => undefined)
+    return hit.v
+  }
+  return refreshCaps()
+}
+
+async function probeCapsRemote(): Promise<Caps> {
   const caps: Caps = { ...EMPTY_CAPS }
   const client = supabase
   if (!client) return caps
@@ -322,8 +391,15 @@ export async function probeCaps(): Promise<Caps> {
  * can never blank out a member who was attached to one before it was verified.
  * Staff moderation uses `loadDirectoryForStaff()`.
  */
+/** The public directory changes rarely; six hours fresh is safe, then SWR. */
+const DIRECTORY_TTL = 6 * 60 * 60_000
+const DIRECTORY_MAX_AGE = 30 * 24 * 60 * 60_000
+
 export async function loadColleges(): Promise<College[]> {
-  return loadCollegeRows(false)
+  return clientCache.cached('dir:colleges', () => loadCollegeRows(false), {
+    ttlMs: DIRECTORY_TTL,
+    maxAgeMs: DIRECTORY_MAX_AGE,
+  })
 }
 
 /** Staff view: every directory row, including pending_review (0057/0061). */
@@ -483,24 +559,28 @@ export async function listInstitutionCampuses(collegeId: string): Promise<Instit
 }
 
 export async function loadTopics(): Promise<Topic[]> {
-  if (!supabase) return []
-  const { data, error } = await supabase
-    .from('topics')
-    .select('id, name, post_count')
-    .order('post_count', { ascending: false })
-    .limit(40)
-  if (error) throw new Error(friendlyMessage(error))
-  return (data ?? []) as Topic[]
+  return clientCache.cached('dir:topics', async () => {
+    if (!supabase) return []
+    const { data, error } = await supabase
+      .from('topics')
+      .select('id, name, post_count')
+      .order('post_count', { ascending: false })
+      .limit(40)
+    if (error) throw new Error(friendlyMessage(error))
+    return (data ?? []) as Topic[]
+  }, { ttlMs: DIRECTORY_TTL, maxAgeMs: DIRECTORY_MAX_AGE })
 }
 
 export async function loadClubs(): Promise<Club[]> {
-  if (!supabase) return []
-  const { data, error } = await supabase.from('clubs').select('id, name, description').order('name').limit(60)
-  if (error) {
-    if (isMissingRelation(error)) return []
-    throw new Error(friendlyMessage(error))
-  }
-  return (data ?? []) as Club[]
+  return clientCache.cached('dir:clubs', async () => {
+    if (!supabase) return []
+    const { data, error } = await supabase.from('clubs').select('id, name, description').order('name').limit(60)
+    if (error) {
+      if (isMissingRelation(error)) return []
+      throw new Error(friendlyMessage(error))
+    }
+    return (data ?? []) as Club[]
+  }, { ttlMs: DIRECTORY_TTL, maxAgeMs: DIRECTORY_MAX_AGE })
 }
 
 /* -------------------------------------------------------------------------- */
@@ -578,19 +658,54 @@ async function resolveAcademic(profile: Profile): Promise<ProfileAcademic | null
 }
 
 /**
+ * The signed-in member's own profile is the one row every cold start needs
+ * before it can paint the shell (name, avatar, college, role). Keep a stamped
+ * copy on the device: AuthProvider renders it instantly, then revalidates.
+ */
+const PROFILE_PREFIX = 'campus.profile.v1.'
+const PROFILE_MAX_AGE = 30 * 24 * 60 * 60_000
+
+export function readCachedProfile(userId: string): Profile | null {
+  if (!userId) return null
+  const hit = readStamped<Profile>(PROFILE_PREFIX + userId)
+  if (!hit || Date.now() - hit.t > PROFILE_MAX_AGE) return null
+  return hit.v
+}
+
+export function writeCachedProfile(userId: string, profile: Profile | null): void {
+  if (!userId || !profile) return
+  writeStamped(PROFILE_PREFIX + userId, profile)
+}
+
+export function clearCachedProfile(userId: string): void {
+  try { localStorage.removeItem(PROFILE_PREFIX + userId) } catch { /* ignore */ }
+}
+
+/** Sign-out: the next account on this phone must never see these rows. */
+export async function clearUserCaches(userId: string): Promise<void> {
+  clearCachedProfile(userId)
+  await clientCache.clearScope(userId)
+}
+
+/**
  * Make sure a profile row exists for the signed in user. The signup trigger in
  * schema.sql normally creates it; this is the safety net for accounts created
  * before that trigger existed. It never creates a duplicate row.
  */
 export async function ensureProfile(user: { id: string; email?: string }): Promise<Profile | null> {
   const existing = await fetchProfile(user.id)
-  if (existing) return existing
+  if (existing) {
+    writeCachedProfile(user.id, existing)
+    return existing
+  }
   if (!supabase) return null
 
   const display = (user.email ?? 'Campus Student').split('@')[0]
   const { error } = await supabase.from('profiles').insert({ id: user.id, display_name: display })
   if (error && !/duplicate key|23505/i.test(error.message ?? '')) throw new Error(friendlyMessage(error))
-  return fetchProfile(user.id)
+  const created = await fetchProfile(user.id)
+  writeCachedProfile(user.id, created)
+  return created
 }
 
 export type ProfilePatch = Partial<{
@@ -656,6 +771,10 @@ export async function saveProfile(
   if (!data || data.length === 0) {
     throw new Error('Your session could not save that change to your profile. Sign in again and retry.')
   }
+  // Keep the instant-paint copy honest: merge the accepted columns into the
+  // device copy so the next cold start does not flash the old name or avatar.
+  const cached = readCachedProfile(userId)
+  if (cached) writeCachedProfile(userId, { ...cached, ...payload } as unknown as Profile)
   return { degraded }
 }
 
@@ -1323,6 +1442,9 @@ export function mapFeedRow(row: FeedRow): CampusPost {
 /**
  * Load the public feed through the list_public_posts() RPC (migration 0002).
  * Throws on any failure so the caller can decide how to degrade honestly.
+ *
+ * The mapped page is written to the device cache before returning, so the next
+ * cold start can paint it immediately (see readCachedFeed/peekCachedFeed).
  */
 export async function fetchFeed(limit = 50): Promise<CampusPost[]> {
   if (!supabase) throw new Error('CAMPUS is not connected.')
@@ -1332,7 +1454,41 @@ export async function fetchFeed(limit = 50): Promise<CampusPost[]> {
   })
   if (error) throw new Error(friendlyMessage(error))
   const rows = (data ?? []) as FeedRow[]
-  return rows.map(row => mapFeedRow(row))
+  const posts = rows.map(row => mapFeedRow(row))
+  void clientCache.set(feedKey(limit), posts, cacheScope)
+  return posts
+}
+
+function feedKey(limit: number): string {
+  return `feed:public:${limit}`
+}
+
+/** Synchronous memory read (same session) — the fastest possible first paint. */
+export function peekCachedFeed(limit = 50): CampusPost[] | null {
+  return clientCache.peek<CampusPost[]>(feedKey(limit), cacheScope)?.value ?? null
+}
+
+/** Durable read — survives an app restart. Empty array when nothing is cached. */
+export async function readCachedFeed(limit = 50): Promise<CampusPost[]> {
+  const hit = await clientCache.get<CampusPost[]>(feedKey(limit), cacheScope)
+  return hit?.value ?? []
+}
+
+/** Called after a background refresh writes a newer page. */
+export function subscribeFeed(cb: (posts: CampusPost[]) => void, limit = 50): () => void {
+  return clientCache.subscribe<CampusPost[]>(feedKey(limit), cb, cacheScope)
+}
+
+/**
+ * Fetch the next page into the cache without touching the UI. Used on idle so
+ * "load more" (and the Discovery page) has data ready before the tap.
+ */
+export async function prefetchFeedPage(offset: number, limit = 20): Promise<void> {
+  try {
+    await fetchFeedPage(offset, limit)
+  } catch {
+    /* prefetch is best-effort */
+  }
 }
 
 /**
@@ -1342,14 +1498,18 @@ export async function fetchFeed(limit = 50): Promise<CampusPost[]> {
  * Home `fetchFeed` call stays the page-0 buffer consumers already rely on.
  */
 export async function fetchFeedPage(offset = 0, limit = 20): Promise<CampusPost[]> {
-  if (!supabase) throw new Error('CAMPUS is not connected.')
-  const { data, error } = await supabase.rpc('list_public_posts', {
-    p_limit: Math.min(Math.max(limit, 1), 50),
-    p_offset: Math.max(offset, 0),
-  })
-  if (error) throw new Error(friendlyMessage(error))
-  const rows = (data ?? []) as FeedRow[]
-  return rows.map(row => mapFeedRow(row))
+  const page = Math.max(offset, 0)
+  const size = Math.min(Math.max(limit, 1), 50)
+  return clientCache.cached(`feed:page:${page}:${size}`, async () => {
+    if (!supabase) throw new Error('CAMPUS is not connected.')
+    const { data, error } = await supabase.rpc('list_public_posts', {
+      p_limit: size,
+      p_offset: page,
+    })
+    if (error) throw new Error(friendlyMessage(error))
+    const rows = (data ?? []) as FeedRow[]
+    return rows.map(row => mapFeedRow(row))
+  }, { ttlMs: 2 * 60_000, maxAgeMs: 24 * 60 * 60_000, scope: cacheScope })
 }
 
 /**

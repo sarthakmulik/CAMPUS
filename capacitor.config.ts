@@ -19,7 +19,10 @@ const config: CapacitorConfig = {
   },
   plugins: {
     SplashScreen: {
-      launchShowDuration: 1200,
+      // The shell paints its own BootScreen, so the native splash only needs to
+      // cover the WebView's first frame. 1200 ms read as a deliberate delay on
+      // a warm start; 600 keeps the brand mark without adding latency.
+      launchShowDuration: 600,
       launchAutoHide: true,
       backgroundColor: '#f6f7fb',
       showSpinner: false,

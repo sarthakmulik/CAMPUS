@@ -24,7 +24,12 @@
     <link rel="apple-touch-icon" href="/campus-icon.png" />
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:opsz,wght@14..32,100..900&display=swap" rel="stylesheet">
+    <!-- Non-blocking font CSS: text paints with the system fallback on the
+         first frame, then swaps when Inter arrives. On the Android APK the
+         network hop must never hold the first paint. -->
+    <link rel="preload" as="style" href="https://fonts.googleapis.com/css2?family=Inter:opsz,wght@14..32,100..900&display=swap">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:opsz,wght@14..32,100..900&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
+    <noscript><link href="https://fonts.googleapis.com/css2?family=Inter:opsz,wght@14..32,100..900&display=swap" rel="stylesheet"></noscript>
   </head>
   <!-- Android inset bridge: the WebView can report env(safe-area-inset-*) as
        0 on many devices even in edge-to-edge (the camera cutout then sits on

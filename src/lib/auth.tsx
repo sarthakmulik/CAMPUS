@@ -4,6 +4,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from 'react'
@@ -118,6 +119,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [clubs, setClubs] = useState<db.Club[]>([])
   const [notice, setNotice] = useState('')
   const [gateInfo, setGateInfo] = useState<GateInfo>(null)
+  /** The last signed-in id, so a session expiry can clear that user's cache. */
+  const lastUserId = useRef<string | null>(null)
 
   const notify = useCallback((message: string) => {
     setNotice(message)
@@ -152,7 +155,22 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const loadMember = useCallback(
     async (nextUser: AuthUser) => {
       setProfileError(null)
-      let nextCaps = db.EMPTY_CAPS
+      lastUserId.current = nextUser.id
+      db.setCacheScope(nextUser.id)
+
+      // Instant paint: the device copy of the profile + capabilities is enough
+      // to render the shell (name, avatar, role, college) before the network
+      // answers. Every value is revalidated below; nothing here is trusted for
+      // authorization — RLS still decides what the session can read.
+      const cachedCaps = db.peekCachedCaps()
+      const cachedProfile = db.readCachedProfile(nextUser.id)
+      let nextCaps = cachedCaps ?? db.EMPTY_CAPS
+      if (cachedCaps) setCaps(cachedCaps)
+      if (cachedProfile) {
+        setProfile(cachedProfile)
+        setStatus(computeStatus(cachedProfile, nextCaps))
+      }
+
       try {
         nextCaps = await db.probeCaps()
         setCaps(nextCaps)
@@ -203,6 +221,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (sessionUser) {
         await loadMember(sessionUser)
       } else {
+        db.setCacheScope(null)
         setStatus('visitor')
       }
       if (!cancelled) setBooting(false)
@@ -216,6 +235,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (nextUser) {
         void loadMember(nextUser)
       } else {
+        const previous = lastUserId.current
+        lastUserId.current = null
+        db.setCacheScope(null)
+        if (previous) void db.clearUserCaches(previous)
         setProfile(null)
         setStatus('visitor')
       }
@@ -250,6 +273,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const signOut = useCallback(async () => {
     // remove this device's push registration while the RPC is still authenticated
     await cleanupNativePushOnLogout()
+    const previous = lastUserId.current
+    lastUserId.current = null
+    db.setCacheScope(null)
+    if (previous) await db.clearUserCaches(previous)
     if (supabase) await supabase.auth.signOut()
     setUser(null)
     setProfile(null)
@@ -313,6 +340,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (!user) return
     try {
       const row = await db.fetchProfile(user.id)
+      db.writeCachedProfile(user.id, row)
       setProfile(row)
       setProfileError(null)
       setStatus(computeStatus(row, caps))

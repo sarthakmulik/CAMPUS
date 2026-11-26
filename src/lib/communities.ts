@@ -1,5 +1,6 @@
 import { supabase } from './supabase'
-import { friendlyMessage } from './db'
+import { friendlyMessage, getCacheScope } from './db'
+import * as clientCache from './cache'
 
 /**
  * Typed data access for Communities (migration 0016).
@@ -184,19 +185,33 @@ export interface ListCommunitiesParams {
 }
 
 export async function listCommunities(params: ListCommunitiesParams = {}): Promise<CommunitySummary[]> {
-  if (!supabase) throw new Error('CAMPUS is not connected.')
-  const { data, error } = await supabase.rpc('list_clubs', {
-    p_query: params.query ?? '',
-    p_scope: params.scope ?? 'any',
-    p_category: params.category ?? 'any',
-    p_college_id: params.collegeId ?? null,
-    p_membership: params.membership ?? 'any',
-    p_sort: params.sort ?? 'popular',
-    p_limit: params.limit ?? 24,
-    p_offset: params.offset ?? 0,
-  })
-  if (error) throw new Error(friendlyMessage(error))
-  return (data ?? []) as CommunitySummary[]
+  // Browsing lists change slowly and carry per-viewer membership flags, so the
+  // cache is short-lived and scoped to the signed-in account.
+  const key = `communities:${JSON.stringify({
+    q: params.query ?? '',
+    scope: params.scope ?? 'any',
+    category: params.category ?? 'any',
+    college: params.collegeId ?? null,
+    membership: params.membership ?? 'any',
+    sort: params.sort ?? 'popular',
+    limit: params.limit ?? 24,
+    offset: params.offset ?? 0,
+  })}`
+  return clientCache.cached(key, async () => {
+    if (!supabase) throw new Error('CAMPUS is not connected.')
+    const { data, error } = await supabase.rpc('list_clubs', {
+      p_query: params.query ?? '',
+      p_scope: params.scope ?? 'any',
+      p_category: params.category ?? 'any',
+      p_college_id: params.collegeId ?? null,
+      p_membership: params.membership ?? 'any',
+      p_sort: params.sort ?? 'popular',
+      p_limit: params.limit ?? 24,
+      p_offset: params.offset ?? 0,
+    })
+    if (error) throw new Error(friendlyMessage(error))
+    return (data ?? []) as CommunitySummary[]
+  }, { ttlMs: 3 * 60_000, maxAgeMs: 24 * 60 * 60_000, scope: getCacheScope() })
 }
 
 /** null when the community does not exist / is hidden from this viewer.

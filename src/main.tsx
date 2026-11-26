@@ -2,6 +2,7 @@ import React from 'react'
 import ReactDOM from 'react-dom/client'
 import App from './App'
 import { isNativeApp } from './platform/platform'
+import { requestPersistentStorage } from './lib/mediaCache'
 import './styles.tokens.css'
 import './styles.css'
 import './styles.onboarding.css'
@@ -25,6 +26,10 @@ import './styles.safe-insets.css'
 // user-select/callout kill (styles.css); inputs keep selection for typing.
 // Copying a message stays available through the bubble's ⋮ Copy action.
 if (isNativeApp) document.documentElement.classList.add('native-app')
+
+// Keep the durable caches (IndexedDB data + CacheStorage images) across the
+// platform's low-storage eviction when Chromium allows it.
+requestPersistentStorage()
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode><App /></React.StrictMode>,
