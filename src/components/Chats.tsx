@@ -18,6 +18,7 @@ import {
 import { useMenuDismiss } from '../lib/menuDismiss'
 import { onAppPause, onAppResume } from '../platform/lifecycle'
 import { isNativeApp } from '../platform/platform'
+import { hasNativeCamera, openNativeCamera } from '../platform/nativeCamera'
 import { setSecureScreen } from '../platform/secureScreen'
 import { tapHaptic } from '../platform/haptics'
 import ReportDialog from './ReportDialog'
@@ -1063,6 +1064,26 @@ export default function Chats({
     }
   }, [openId, pendingAttachments.length])
 
+  const openCameraForChat = useCallback(async () => {
+    setAttachMenuOpen(false)
+    if (hasNativeCamera()) {
+      try {
+        const cap = await openNativeCamera(peerName || 'Chat')
+        if (!cap) return
+        if (cap.attachOnly) {
+          await attachCapturedPhoto(cap.file, cap.viewOnce)
+        } else {
+          await sendCapturedPhoto(cap.file, cap.caption, cap.viewOnce)
+        }
+        return
+      } catch (err) {
+        setThreadError(db.friendlyMessage(err))
+        return
+      }
+    }
+    setCameraOpen(true)
+  }, [peerName, attachCapturedPhoto, sendCapturedPhoto])
+
   /* --------------------------------------------------------------- */
   /* voice note lifecycle: mic → recording → preview → upload/send     */
   /* every path (cancel, discard, switch, unmount) releases the mic    */
@@ -1998,7 +2019,7 @@ export default function Chats({
                   aria-label="Take a photo with camera"
                   title="Camera"
                   disabled={sendBlocked || uploadingName !== null}
-                  onClick={() => { setAttachMenuOpen(false); setCameraOpen(true) }}
+                  onClick={() => { void openCameraForChat() }}
                 >
                   <Camera size={17} />
                 </button>
@@ -2011,7 +2032,7 @@ export default function Chats({
                   ><Paperclip size={17}/></button>
                   {attachMenuOpen && (
                     <div className="chat-msg-menu dm-attach-menu">
-                      <button onClick={() => { setAttachMenuOpen(false); setCameraOpen(true) }}>
+                      <button onClick={() => { void openCameraForChat() }}>
                         <Camera size={13}/> Camera
                       </button>
                       <button onClick={() => { setAttachMenuOpen(false); photoInputRef.current?.click() }}>

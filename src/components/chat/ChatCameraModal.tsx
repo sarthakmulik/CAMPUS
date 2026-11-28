@@ -209,18 +209,8 @@ export function ChatCameraModal({
     setHwZoomRange(null)
 
     try {
-      // Request vertical 9:16 portrait stream first so Android Camera2 avoids
-      // low-FOV 4:3 crop distortion; fall back cleanly on desktop webcams.
+      // Use natural wide-FOV sensor framing first so mobile browsers avoid zoomed video crop
       const constraintChain: MediaStreamConstraints[] = [
-        {
-          video: {
-            facingMode: { ideal: mode },
-            aspectRatio: { ideal: 9 / 16 },
-            width: { ideal: 1080 },
-            height: { ideal: 1920 },
-          },
-          audio: false,
-        },
         {
           video: {
             facingMode: { ideal: mode },

@@ -2,9 +2,12 @@ package com.campus.app;
 
 import android.content.Intent;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.view.View;
 import android.view.WindowManager;
 import android.webkit.JavascriptInterface;
+import android.webkit.WebSettings;
 import android.webkit.WebView;
 import androidx.core.app.NotificationManagerCompat;
 import androidx.core.graphics.Insets;
@@ -46,10 +49,19 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        registerPlugin(CampusCameraPlugin.class);
         super.onCreate(savedInstanceState);
         Bridge bridge = getBridge();
         if (bridge != null) {
             WebView web = bridge.getWebView();
+            web.setOverScrollMode(View.OVER_SCROLL_NEVER);
+            web.setVerticalScrollBarEnabled(false);
+            web.setHorizontalScrollBarEnabled(false);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                web.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false);
+            }
+            WebSettings settings = web.getSettings();
+            settings.setMediaPlaybackRequiresUserGesture(false);
             web.addJavascriptInterface(new InsetsBridge(), "CampusNativeInsets");
             web.addJavascriptInterface(new SecureScreenBridge(), "CampusSecureScreen");
             // The listener returns the insets untouched — Capacitor's own

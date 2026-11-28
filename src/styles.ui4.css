@@ -3355,3 +3355,60 @@ img.avatar {
   color: rgba(255, 255, 255, 0.68);
   text-align: center;
 }
+
+/* ------------------------------------------------------------------ */
+/* Native Android WebView 60/120fps Smoothness & GPU Layer Hygiene    */
+/* ------------------------------------------------------------------ */
+
+html.native-app {
+  scroll-behavior: auto;
+  -webkit-tap-highlight-color: transparent;
+}
+
+html.native-app button,
+html.native-app a,
+html.native-app [role="button"],
+html.native-app summary {
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* Remove per-frame Chromium Skia backdrop-filter blur passes on fixed/sticky
+   surfaces over scrollable feeds & video so scroll maintains full frame rate. */
+html.native-app .mobile-header,
+html.native-app .mobile-bottom-nav,
+html.native-app .feed-tabs,
+html.native-app .detail-topbar,
+html.native-app .chat-compose,
+html.native-app .college-pill,
+html.native-app .event-datechip,
+html.native-app .mk-save,
+html.native-app .modal-backdrop {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+html.native-app .mobile-header,
+html.native-app .mobile-bottom-nav,
+html.native-app .chat-compose,
+html.native-app .detail-topbar {
+  background: rgba(255, 255, 255, 0.96);
+  transform: translateZ(0);
+  backface-visibility: hidden;
+}
+
+@media (prefers-color-scheme: dark) {
+  html.native-app .mobile-header,
+  html.native-app .mobile-bottom-nav,
+  html.native-app .chat-compose,
+  html.native-app .detail-topbar {
+    background: rgba(15, 23, 42, 0.95);
+  }
+}
+
+html.native-app .post-card,
+html.native-app .feed-card,
+html.native-app .chat-row,
+html.native-app .dm-bubble {
+  contain: layout style;
+}
