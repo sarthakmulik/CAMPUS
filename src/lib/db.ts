@@ -2772,9 +2772,23 @@ export async function openViewOnceAttachment(messageId: string, path: string): P
     p_path: path,
   })
   if (rpcErr) throw new Error(friendlyMessage(rpcErr))
-  const { data, error } = await supabase.storage.from('chat-media').createSignedUrl(path, 60)
-  if (error || !data?.signedUrl) throw new Error('Could not open this view-once photo.')
+  const { data, error } = await supabase.storage.from('chat-media').createSignedUrl(path, 120)
+  if (error || !data?.signedUrl) throw new Error('Could not open this view-once media.')
   return data.signedUrl
+}
+
+/** Immediately expire the short viewing window when the recipient closes the View-Once viewer. */
+export async function closeViewOnceAttachment(messageId: string, path: string): Promise<void> {
+  if (!supabase) return
+  attachmentUrlCache.delete(path)
+  try {
+    await supabase.rpc('close_view_once_attachment', {
+      p_message_id: messageId,
+      p_path: path,
+    })
+  } catch {
+    // Non-fatal: the 120s server expiry still guarantees rapid lockout
+  }
 }
 
 export async function fetchViewOnceReceipts(conversationId: string): Promise<Record<string, string>> {
@@ -3204,6 +3218,7 @@ async function copyChatAttachment(
   targetConversationId: string,
 ): Promise<ChatAttachment> {
   if (!supabase) throw new Error('CAMPUS is not connected.')
+  if (attachment.viewOnce || attachment.view_once) throw new Error('View-once media cannot be copied or forwarded.')
   if (!attachment.path || !attachment.path.includes('/')) throw new Error('That file cannot be copied.')
   const dot = attachment.name.lastIndexOf('.')
   const ext = dot > -1 ? attachment.name.slice(dot).toLowerCase() : '.' + (attachment.path.split('.')[1] ?? 'bin').slice(0, 8)
@@ -3238,6 +3253,9 @@ export async function copyChatAttachments(
   attachments: ChatAttachment[],
   targetConversationId: string,
 ): Promise<ChatAttachment[]> {
+  if (attachments.some(a => a.viewOnce || a.view_once)) {
+    throw new Error('View-once media cannot be copied or forwarded.')
+  }
   const copied: ChatAttachment[] = []
   for (const attachment of attachments.slice(0, 4)) {
     copied.push(await copyChatAttachment(attachment, targetConversationId))

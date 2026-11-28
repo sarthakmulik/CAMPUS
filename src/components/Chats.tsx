@@ -16,8 +16,9 @@ import {
   decodeVoiceMeta, pauseOtherVoices, unlinkVoiceAudio, voiceDurationLabel,
 } from '../lib/voiceAudio'
 import { useMenuDismiss } from '../lib/menuDismiss'
-import { onAppResume } from '../platform/lifecycle'
+import { onAppPause, onAppResume } from '../platform/lifecycle'
 import { isNativeApp } from '../platform/platform'
+import { setSecureScreen } from '../platform/secureScreen'
 import { tapHaptic } from '../platform/haptics'
 import ReportDialog from './ReportDialog'
 import ChatSharedCard from './chat/ChatSharedCard'
@@ -132,9 +133,65 @@ export default function Chats({
   const [confirmAsk, setConfirmAsk] = useState<ConfirmKind | null>(null)
   /* camera capture & full-screen media lightbox */
   const [cameraOpen, setCameraOpen] = useState(false)
-  const [lightbox, setLightbox] = useState<{ url: string; name: string; senderName?: string; createdAt?: string; viewOnce?: boolean } | null>(null)
+  const [lightbox, setLightbox] = useState<{
+    url: string
+    name: string
+    mime?: string
+    senderName?: string
+    createdAt?: string
+    viewOnce?: boolean
+    messageId?: string
+    path?: string
+  } | null>(null)
   const [lightboxZoomed, setLightboxZoomed] = useState(false)
   const [viewOnceReceipts, setViewOnceReceipts] = useState<Record<string, string>>({})
+
+  const closeLightbox = useCallback(() => {
+    setLightbox(prev => {
+      if (prev?.viewOnce && prev.messageId && prev.path) {
+        void db.closeViewOnceAttachment(prev.messageId, prev.path)
+      }
+      return null
+    })
+    setLightboxZoomed(false)
+    setSecureScreen(false)
+  }, [])
+
+  // Enforce Android FLAG_SECURE + background lock + PrintScreen guard for View-Once media
+  useEffect(() => {
+    if (!lightbox?.viewOnce) {
+      setSecureScreen(false)
+      return
+    }
+    setSecureScreen(true)
+    const onVisibility = () => {
+      if (document.hidden) closeLightbox()
+    }
+    const onKey = (e: KeyboardEvent) => {
+      const snipShortcut =
+        e.key === 'PrintScreen' ||
+        ((e.ctrlKey || e.metaKey) && e.shiftKey && ['s', 'S', '3', '4', '5'].includes(e.key))
+      if (snipShortcut) {
+        e.preventDefault()
+        closeLightbox()
+        setThreadError('Screenshots are blocked for view-once media.')
+      }
+    }
+    const offPause = onAppPause(() => closeLightbox())
+    document.addEventListener('visibilitychange', onVisibility)
+    window.addEventListener('keydown', onKey)
+    window.addEventListener('keyup', onKey)
+    return () => {
+      offPause()
+      document.removeEventListener('visibilitychange', onVisibility)
+      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('keyup', onKey)
+      setSecureScreen(false)
+      if (lightbox.viewOnce && lightbox.messageId && lightbox.path) {
+        void db.closeViewOnceAttachment(lightbox.messageId, lightbox.path)
+      }
+    }
+  }, [lightbox, closeLightbox])
   /* keyboard + scroll-to-latest + desktop drag/drop */
   const [kbOpen, setKbOpen] = useState(false)
   const [scrolledUp, setScrolledUp] = useState(false)
@@ -1265,6 +1322,11 @@ export default function Chats({
 
   const forwardTo = useCallback(async (message: ChatMessage, targets: string[]) => {
     if (!targets.length) return
+    if (message.attachments.some(a => a.viewOnce || a.view_once)) {
+      setForwardFor(null)
+      setThreadError('View-once media cannot be forwarded.')
+      return
+    }
     setForwardBusy(true)
     const names = new Map(targets.map(id => [id, conversations.find(c => c.id === id)?.peerName ?? 'a chat']))
     const errors: string[] = []
@@ -1815,9 +1877,12 @@ export default function Chats({
                         setLightbox({
                           url,
                           name: att.name,
+                          mime: att.mime,
                           senderName: msg.senderName,
                           createdAt: msg.createdAt,
                           viewOnce: true,
+                          messageId: msg.id,
+                          path: att.path,
                         })
                       } catch (err) {
                         setThreadError(db.friendlyMessage(err))
@@ -2224,24 +2289,26 @@ export default function Chats({
         />
       )}
 
-      {/* Instagram-style camera sheet for direct photo capture */}
+      {/* Instagram-style 9:16 camera sheet for direct photo & video capture */}
       <ChatCameraModal
         open={cameraOpen}
         peerName={peerName || 'chat'}
         busy={sending || uploadingName !== null}
         onClose={() => setCameraOpen(false)}
-        onSendPhoto={sendCapturedPhoto}
-        onAttachPhoto={attachCapturedPhoto}
+        onSendMedia={sendCapturedPhoto}
+        onAttachMedia={attachCapturedPhoto}
       />
 
-      {/* Full-screen in-app photo viewer (keeps Android inside the app) */}
+      {/* Full-screen in-app photo/video viewer (View-Once protected with FLAG_SECURE) */}
       {lightbox && (
         <div
-          className="chat-lightbox"
+          className={`chat-lightbox${lightbox.viewOnce ? ' secure' : ''}`}
           role="dialog"
           aria-modal="true"
-          aria-label="Photo preview"
-          onClick={event => { if (event.target === event.currentTarget) setLightbox(null) }}
+          aria-label="Media preview"
+          onContextMenu={lightbox.viewOnce ? e => e.preventDefault() : undefined}
+          onDragStart={lightbox.viewOnce ? e => e.preventDefault() : undefined}
+          onClick={event => { if (event.target === event.currentTarget) closeLightbox() }}
         >
           <div className="chat-lightbox-head">
             <div className="chat-lightbox-meta">
@@ -2255,8 +2322,8 @@ export default function Chats({
                 <a
                   className="chat-lightbox-btn"
                   href={lightbox.url}
-                  download={lightbox.name || 'photo.jpg'}
-                  aria-label="Download photo"
+                  download={lightbox.name || 'media'}
+                  aria-label="Download media"
                   title="Download"
                 >
                   <Download size={18} />
@@ -2266,19 +2333,45 @@ export default function Chats({
                 type="button"
                 className="chat-lightbox-btn"
                 aria-label="Close preview"
-                onClick={() => setLightbox(null)}
+                onClick={closeLightbox}
               >
                 <X size={20} />
               </button>
             </div>
           </div>
-          <div className="chat-lightbox-body" onClick={event => { if (event.target === event.currentTarget) setLightbox(null) }}>
-            <img
-              src={lightbox.url}
-              alt={lightbox.name}
-              className={lightboxZoomed ? 'zoomed' : ''}
-              onClick={() => setLightboxZoomed(z => !z)}
-            />
+          <div className="chat-lightbox-body" onClick={event => { if (event.target === event.currentTarget) closeLightbox() }}>
+            {lightbox.mime?.startsWith('video/') ? (
+              <video
+                src={lightbox.url}
+                className="chat-lightbox-video"
+                controls={!lightbox.viewOnce}
+                autoPlay
+                loop={Boolean(lightbox.viewOnce)}
+                playsInline
+                disablePictureInPicture={Boolean(lightbox.viewOnce)}
+                controlsList={lightbox.viewOnce ? 'nodownload noplaybackrate' : undefined}
+                onContextMenu={lightbox.viewOnce ? e => e.preventDefault() : undefined}
+                onEnded={() => {
+                  if (lightbox.viewOnce) closeLightbox()
+                }}
+              />
+            ) : (
+              <img
+                src={lightbox.url}
+                alt={lightbox.name}
+                draggable={!lightbox.viewOnce}
+                className={lightboxZoomed && !lightbox.viewOnce ? 'zoomed' : ''}
+                onContextMenu={lightbox.viewOnce ? e => e.preventDefault() : undefined}
+                onClick={() => {
+                  if (!lightbox.viewOnce) setLightboxZoomed(z => !z)
+                }}
+              />
+            )}
+            {lightbox.viewOnce && (
+              <p className="chat-lightbox-security-note">
+                Screenshots, screen recording, and forwarding are blocked.
+              </p>
+            )}
           </div>
         </div>
       )}
@@ -2460,13 +2553,14 @@ function BubbleRow({
   const unsent = Boolean(message.deletedAt)
   const hasMenu = !unsent
   const hasText = Boolean(message.body?.trim())
-  const canForward = !unsent && (hasText || message.attachments.length > 0 || Boolean(message.sharedKind))
+  const viewOnceAttachments = message.attachments.filter(a => a.viewOnce || a.view_once)
+  const hasViewOnce = viewOnceAttachments.length > 0
+  const canForward = !unsent && !hasViewOnce && (hasText || message.attachments.length > 0 || Boolean(message.sharedKind))
 
   const quote = message.parentAuthorName ? { author: message.parentAuthorName, excerpt: message.parentExcerpt ?? '' } : null
   const reactionRows = Object.entries(message.reactions ?? {}).filter(([, ids]) => ids.length > 0)
 
   const receiveVoice = message.attachments.filter(a => a.mime.startsWith('audio/'))
-  const viewOnceAttachments = message.attachments.filter(a => a.viewOnce || a.view_once)
   const images = message.attachments.filter(a => !(a.viewOnce || a.view_once) && a.mime.startsWith('image/'))
   const videos = message.attachments.filter(a => !(a.viewOnce || a.view_once) && a.mime.startsWith('video/'))
   const files = message.attachments.filter(a => !(a.viewOnce || a.view_once) && !a.mime.startsWith('image/') && !a.mime.startsWith('video/') && !a.mime.startsWith('audio/'))
@@ -2576,12 +2670,13 @@ function BubbleRow({
             {viewOnceAttachments.map(att => {
               const receipt = viewOnceReceipts?.[`${message.id}:${att.path}`]
               const opened = Boolean(receipt)
+              const isVideo = att.mime.startsWith('video/')
               if (mine) {
                 return (
                   <div key={att.path} className={`chat-view-once-pill${opened ? ' opened' : ''}`}>
                     {opened ? <Eye size={15}/> : <EyeOff size={15}/>}
                     <div>
-                      <b>1× Photo</b>
+                      <b>{isVideo ? '1× Video' : '1× Photo'}</b>
                       <small>{opened ? 'Opened' : 'Sent · View once'}</small>
                     </div>
                   </div>
@@ -2601,8 +2696,8 @@ function BubbleRow({
                 >
                   {opened ? <Eye size={15}/> : <EyeOff size={15}/>}
                   <div>
-                    <b>{opened ? 'Opened' : (openingOnce === att.path ? 'Opening…' : 'View photo (1×)')}</b>
-                    <small>{opened ? 'View-once photo expired' : 'Tap to open once'}</small>
+                    <b>{opened ? 'Opened' : (openingOnce === att.path ? 'Opening…' : (isVideo ? 'View video (1×)' : 'View photo (1×)'))}</b>
+                    <small>{opened ? (isVideo ? 'View-once video expired' : 'View-once photo expired') : 'Tap to open securely'}</small>
                   </div>
                 </button>
               )
@@ -3067,6 +3162,9 @@ function composeQuote(message: ChatMessage): string {
   if (message.sharedKind) return message.sharedTitle ?? `Sent a ${message.sharedKind}`
   const attachment = message.attachments[0]
   if (attachment) {
+    if (attachment.viewOnce || attachment.view_once) {
+      return attachment.mime.startsWith('video/') ? '🔒 1× View-once video' : '🔒 1× View-once photo'
+    }
     if (attachment.mime.startsWith('image/')) return '📷 Photo'
     if (attachment.mime.startsWith('video/')) return '🎬 Video'
     if (attachment.mime.startsWith('audio/')) return '🎙️ Voice message'

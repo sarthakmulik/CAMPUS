@@ -1,6 +1,15 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
-  Camera, Check, Eye, EyeOff, Grid3x3, Image as ImageIcon, RefreshCw, RotateCcw, Send, Sparkles, X,
+  Camera,
+  Check,
+  Eye,
+  EyeOff,
+  Flashlight,
+  RefreshCw,
+  Send,
+  Volume2,
+  VolumeX,
+  X,
 } from 'lucide-react'
 import { useOverlayBackGuard } from '../../lib/navHistory'
 import { tapHaptic } from '../../platform/haptics'
@@ -8,391 +17,874 @@ import { tapHaptic } from '../../platform/haptics'
 type Props = {
   open: boolean
   peerName: string
-  busy: boolean
+  busy?: boolean
   onClose: () => void
-  /** Directly upload and send the captured photo (+ optional caption & view-once flag). */
-  onSendPhoto: (file: File, caption: string, viewOnce: boolean) => Promise<void>
-  /** Attach the captured photo into pending composer attachments without sending yet. */
-  onAttachPhoto: (file: File, viewOnce: boolean) => Promise<void>
+  onSendMedia: (file: File, caption: string, viewOnce: boolean) => Promise<void> | void
+  onAttachMedia?: (file: File, viewOnce: boolean) => void
+}
+
+type CapturedMedia = {
+  file: File
+  url: string
+  kind: 'image' | 'video'
+  durationSec?: number
+}
+
+const MAX_VIDEO_SECONDS = 30
+const HOLD_THRESHOLD_MS = 220
+const MAX_ZOOM = 4
+const ZOOM_CHIPS = [1, 1.5, 2, 3] as const
+
+/** Compute centered 9:16 source rectangle inside (vw, vh) with optional digital zoom. */
+function computeCrop9x16(vw: number, vh: number, digitalZoom: number) {
+  const targetRatio = 9 / 16
+  const srcRatio = vw / vh
+  let baseW: number
+  let baseH: number
+  if (srcRatio > targetRatio) {
+    baseH = vh
+    baseW = vh * targetRatio
+  } else {
+    baseW = vw
+    baseH = vw / targetRatio
+  }
+  const safeZoom = Math.max(1, digitalZoom)
+  const cw = baseW / safeZoom
+  const ch = baseH / safeZoom
+  const sx = (vw - cw) / 2
+  const sy = (vh - ch) / 2
+  return { sx, sy, cw, ch, baseW, baseH }
 }
 
 /**
- * Instagram-style in-app camera capture modal for Chats (Android + Desktop).
- * Uses `navigator.mediaDevices.getUserMedia` with front/rear camera flip,
- * rule-of-thirds grid, soft screen fill flash, capture preview + caption,
- * and automatic native `<input capture="environment">` fallback when camera
- * permissions are unavailable.
+ * Instagram-style vertical 9:16 chat camera:
+ * - Native 9:16 vertical stage & output for BOTH photos and videos (zero 4:3 jump).
+ * - Tap shutter for crisp 9:16 JPEG photo; hold shutter (>= 220ms) for vertical
+ *   9:16 video with mic audio.
+ * - While holding shutter, slide finger up/down to smoothly zoom in & out.
+ * - Also supports pinch-to-zoom, zoom preset chips, double-tap flip, torch, and
+ *   View-Once toggle for both photos & videos.
  */
-export default function ChatCameraModal({
+export function ChatCameraModal({
   open,
   peerName,
-  busy,
+  busy = false,
   onClose,
-  onSendPhoto,
-  onAttachPhoto,
+  onSendMedia,
+  onAttachMedia,
 }: Props) {
+  useOverlayBackGuard(open, onClose)
+
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const streamRef = useRef<MediaStream | null>(null)
-  const fallbackInputRef = useRef<HTMLInputElement | null>(null)
-  const galleryInputRef = useRef<HTMLInputElement | null>(null)
+  const audioStreamRef = useRef<MediaStream | null>(null)
+  const recorderRef = useRef<MediaRecorder | null>(null)
+  const recCanvasRef = useRef<HTMLCanvasElement | null>(null)
+  const recRafRef = useRef<number | null>(null)
+  const recChunksRef = useRef<Blob[]>([])
+  const recTimerRef = useRef<number | null>(null)
+  const recStartMsRef = useRef(0)
+  const lastTapTimeRef = useRef(0)
+
+  // Shutter hold + slide-zoom state refs
+  const holdTimerRef = useRef<number | null>(null)
+  const pointerStateRef = useRef<{
+    active: boolean
+    pointerId: number
+    startY: number
+    baseZoom: number
+    recordingStarted: boolean
+  }>({
+    active: false,
+    pointerId: -1,
+    startY: 0,
+    baseZoom: 1,
+    recordingStarted: false,
+  })
+
+  // Pinch zoom state
+  const pinchStateRef = useRef<{
+    startDist: number
+    startZoom: number
+  } | null>(null)
+  const activeTouchesRef = useRef<Map<number, { x: number; y: number }>>(new Map())
 
   const [facing, setFacing] = useState<'environment' | 'user'>('environment')
-  const [grid, setGrid] = useState(false)
-  const [flashFill, setFlashFill] = useState(false)
-  const [shutterFlash, setShutterFlash] = useState(false)
+  const [torchOn, setTorchOn] = useState(false)
+  const [torchSupported, setTorchSupported] = useState(false)
+  const [hwZoomRange, setHwZoomRange] = useState<{ min: number; max: number } | null>(null)
+  const [zoom, setZoom] = useState(1)
+  const zoomRef = useRef(1)
+  zoomRef.current = zoom
+
+  const [starting, setStarting] = useState(false)
   const [camError, setCamError] = useState<string | null>(null)
-  const [ready, setReady] = useState(false)
-  const [captured, setCaptured] = useState<{ file: File; url: string } | null>(null)
+  const [captured, setCaptured] = useState<CapturedMedia | null>(null)
   const [caption, setCaption] = useState('')
   const [viewOnce, setViewOnce] = useState(false)
-  const [submitting, setSubmitting] = useState(false)
+  const [flashBlink, setFlashBlink] = useState(false)
+  const [recording, setRecording] = useState(false)
+  const recordingRef = useRef(false)
+  recordingRef.current = recording
+  const [recMs, setRecMs] = useState(0)
+  const [reviewMuted, setReviewMuted] = useState(false)
+
+  // Digital zoom applied on preview/canvas when camera lacks hardware zoom
+  const digitalZoom = hwZoomRange ? 1 : zoom
+  const digitalZoomRef = useRef(1)
+  digitalZoomRef.current = digitalZoom
+
+  const facingRef = useRef(facing)
+  facingRef.current = facing
+
+  const stopRecordingResources = useCallback(() => {
+    if (holdTimerRef.current !== null) {
+      window.clearTimeout(holdTimerRef.current)
+      holdTimerRef.current = null
+    }
+    if (recTimerRef.current !== null) {
+      window.clearInterval(recTimerRef.current)
+      recTimerRef.current = null
+    }
+    if (recRafRef.current !== null) {
+      cancelAnimationFrame(recRafRef.current)
+      recRafRef.current = null
+    }
+    if (audioStreamRef.current) {
+      for (const t of audioStreamRef.current.getTracks()) {
+        try { t.stop() } catch { /* ignore */ }
+      }
+      audioStreamRef.current = null
+    }
+  }, [])
 
   const stopStream = useCallback(() => {
+    stopRecordingResources()
+    if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+      try { recorderRef.current.stop() } catch { /* ignore */ }
+    }
+    recorderRef.current = null
     if (streamRef.current) {
-      streamRef.current.getTracks().forEach(t => t.stop())
+      for (const track of streamRef.current.getTracks()) {
+        try { track.stop() } catch { /* ignore */ }
+      }
       streamRef.current = null
     }
     if (videoRef.current) {
       videoRef.current.srcObject = null
     }
-    setReady(false)
-  }, [])
+    setRecording(false)
+    setRecMs(0)
+    setTorchOn(false)
+    setTorchSupported(false)
+  }, [stopRecordingResources])
 
-  const clearCaptured = useCallback(() => {
-    setCaptured(prev => {
-      if (prev) URL.revokeObjectURL(prev.url)
-      return null
-    })
-    setCaption('')
-    setViewOnce(false)
-  }, [])
+  const applyZoomValue = useCallback(async (nextZoom: number) => {
+    const clamped = Math.min(MAX_ZOOM, Math.max(1, Number(nextZoom.toFixed(2))))
+    setZoom(clamped)
+    zoomRef.current = clamped
+    const track = streamRef.current?.getVideoTracks()[0]
+    if (track && hwZoomRange) {
+      const hwTarget = Math.min(hwZoomRange.max, Math.max(hwZoomRange.min, clamped))
+      try {
+        await track.applyConstraints({
+          advanced: [{ zoom: hwTarget } as MediaTrackConstraintSet],
+        })
+      } catch {
+        // Digital crop still applies cleanly if driver rejects constraint
+      }
+    }
+  }, [hwZoomRange])
 
-  const handleClose = useCallback(() => {
-    if (submitting || busy) return
+  const startCamera = useCallback(async (mode: 'environment' | 'user') => {
     stopStream()
-    clearCaptured()
-    onClose()
-  }, [submitting, busy, stopStream, clearCaptured, onClose])
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setCamError('Camera is not available on this device or browser.')
+      return
+    }
+    setStarting(true)
+    setCamError(null)
+    setZoom(1)
+    zoomRef.current = 1
+    setHwZoomRange(null)
 
-  useOverlayBackGuard(open, handleClose)
+    try {
+      // Request vertical 9:16 portrait stream first so Android Camera2 avoids
+      // low-FOV 4:3 crop distortion; fall back cleanly on desktop webcams.
+      const constraintChain: MediaStreamConstraints[] = [
+        {
+          video: {
+            facingMode: { ideal: mode },
+            aspectRatio: { ideal: 9 / 16 },
+            width: { ideal: 1080 },
+            height: { ideal: 1920 },
+          },
+          audio: false,
+        },
+        {
+          video: {
+            facingMode: { ideal: mode },
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+          },
+          audio: false,
+        },
+        {
+          video: { facingMode: { ideal: mode } },
+          audio: false,
+        },
+      ]
+
+      let stream: MediaStream | null = null
+      let lastErr: unknown = null
+      for (const c of constraintChain) {
+        try {
+          stream = await navigator.mediaDevices.getUserMedia(c)
+          break
+        } catch (err) {
+          lastErr = err
+        }
+      }
+      if (!stream) throw lastErr ?? new Error('Unable to open camera')
+
+      streamRef.current = stream
+      const track = stream.getVideoTracks()[0]
+      if (track && typeof track.getCapabilities === 'function') {
+        const caps = track.getCapabilities() as MediaTrackCapabilities & {
+          torch?: boolean
+          zoom?: { min?: number; max?: number }
+        }
+        setTorchSupported(Boolean(caps.torch && mode === 'environment'))
+        if (caps.zoom && typeof caps.zoom.max === 'number' && caps.zoom.max > 1.1) {
+          setHwZoomRange({
+            min: Math.max(1, caps.zoom.min ?? 1),
+            max: Math.min(MAX_ZOOM, caps.zoom.max),
+          })
+        }
+      }
+
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream
+        await videoRef.current.play().catch(() => {})
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : ''
+      if (/denied|notallowed/i.test(msg)) {
+        setCamError('Camera permission is blocked. Enable Camera in Android App Settings or use Gallery.')
+      } else if (/notfound|overconstrained/i.test(msg)) {
+        setCamError('No usable camera was found on this device.')
+      } else {
+        setCamError('Could not start the camera right now.')
+      }
+    } finally {
+      setStarting(false)
+    }
+  }, [stopStream])
 
   useEffect(() => {
     if (!open) {
       stopStream()
-      clearCaptured()
+      setCaptured(prev => {
+        if (prev) URL.revokeObjectURL(prev.url)
+        return null
+      })
+      setCaption('')
+      setViewOnce(false)
+      setCamError(null)
       return
     }
-    if (captured) {
-      stopStream()
-      return
+    if (!captured) {
+      void startCamera(facing)
     }
-    let cancelled = false
-    setCamError(null)
-    setReady(false)
+    return () => { stopStream() }
+  }, [open, facing, captured, startCamera, stopStream])
 
-    const boot = async () => {
-      if (!navigator.mediaDevices?.getUserMedia) {
-        setCamError('Live camera preview is not supported here — use Take photo or Gallery below.')
-        return
-      }
-      try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          video: {
-            facingMode: { ideal: facing },
-            width: { ideal: 1440 },
-            height: { ideal: 1920 },
-          },
-          audio: false,
-        })
-        if (cancelled) {
-          stream.getTracks().forEach(t => t.stop())
-          return
-        }
-        streamRef.current = stream
-        const video = videoRef.current
-        if (video) {
-          video.srcObject = stream
-          await video.play().catch(() => undefined)
-          if (!cancelled) setReady(true)
-        }
-      } catch (err) {
-        if (cancelled) return
-        const name = (err as DOMException)?.name ?? ''
-        setCamError(
-          name === 'NotAllowedError' || name === 'PermissionDeniedError'
-            ? 'Camera permission denied. Allow camera access in settings or tap System Camera below.'
-            : name === 'NotFoundError'
-              ? 'No camera detected on this device — pick a photo from Gallery instead.'
-              : 'Could not open live viewfinder — tap System Camera or Gallery below.',
-        )
+  // Keyboard shortcuts
+  useEffect(() => {
+    if (!open) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        onClose()
       }
     }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [open, onClose])
 
-    void boot()
-    return () => {
-      cancelled = true
-      stopStream()
+  async function toggleTorch() {
+    const track = streamRef.current?.getVideoTracks()[0]
+    if (!track || !torchSupported) return
+    const next = !torchOn
+    try {
+      await track.applyConstraints({
+        advanced: [{ torch: next } as MediaTrackConstraintSet],
+      })
+      setTorchOn(next)
+      tapHaptic(10)
+    } catch {
+      setTorchSupported(false)
     }
-  }, [open, facing, captured, stopStream, clearCaptured])
+  }
 
-  const captureFrame = () => {
+  function snapPhoto() {
     const video = videoRef.current
-    if (!video || !ready || video.videoWidth <= 0) return
-    tapHaptic(12)
-    setShutterFlash(true)
-    window.setTimeout(() => setShutterFlash(false), 160)
+    if (!video || !video.videoWidth || !video.videoHeight) return
+    tapHaptic(20)
+    setFlashBlink(true)
+    window.setTimeout(() => setFlashBlink(false), 180)
+
+    const vw = video.videoWidth
+    const vh = video.videoHeight
+    const { sx, sy, cw, ch, baseW, baseH } = computeCrop9x16(vw, vh, digitalZoomRef.current)
+
+    // Native vertical 9:16 output (up to 1080x1920) — zero 4:3 snapping!
+    const scale = Math.min(1, 1080 / baseW, 1920 / baseH)
+    const outW = Math.max(540, Math.round((baseW * scale) / 2) * 2)
+    const outH = Math.round(outW * (16 / 9))
 
     const canvas = document.createElement('canvas')
-    canvas.width = video.videoWidth
-    canvas.height = video.videoHeight
+    canvas.width = outW
+    canvas.height = outH
     const ctx = canvas.getContext('2d')
     if (!ctx) return
-    if (facing === 'user') {
-      // Un-mirror front selfie so captured output matches natural perspective
-      ctx.translate(canvas.width, 0)
+
+    ctx.save()
+    if (facingRef.current === 'user') {
+      ctx.translate(outW, 0)
       ctx.scale(-1, 1)
     }
-    ctx.drawImage(video, 0, 0, canvas.width, canvas.height)
-    canvas.toBlob(
-      blob => {
-        if (!blob) return
-        const file = new File([blob], `camera-${Date.now()}.jpg`, { type: 'image/jpeg' })
-        const url = URL.createObjectURL(blob)
-        stopStream()
-        setCaptured({ file, url })
-      },
-      'image/jpeg',
-      0.92,
-    )
+    ctx.drawImage(video, sx, sy, cw, ch, 0, 0, outW, outH)
+    ctx.restore()
+
+    canvas.toBlob(blob => {
+      if (!blob) return
+      const file = new File([blob], `campus-snap-${Date.now()}.jpg`, { type: 'image/jpeg' })
+      const url = URL.createObjectURL(file)
+      stopStream()
+      setCaptured({ file, url, kind: 'image' })
+    }, 'image/jpeg', 0.92)
   }
 
-  const acceptPickedFile = (files: FileList | null) => {
-    const file = files?.[0]
-    if (!file) return
-    const url = URL.createObjectURL(file)
-    stopStream()
-    setCaptured({ file, url })
-  }
+  async function beginVideoRecording() {
+    const video = videoRef.current
+    if (!video || !video.videoWidth || !video.videoHeight || recordingRef.current) return
+    if (typeof MediaRecorder === 'undefined') {
+      setCamError('Video recording is not supported on this browser.')
+      return
+    }
 
-  const handleSend = async () => {
-    if (!captured || submitting || busy) return
-    setSubmitting(true)
-    tapHaptic(10)
+    tapHaptic(25)
+    setRecording(true)
+    recordingRef.current = true
+    setRecMs(0)
+    recStartMsRef.current = Date.now()
+    recChunksRef.current = []
+
+    // Capture audio stream on demand (gracefully record silent 9:16 video if mic denied)
+    let audioTracks: MediaStreamTrack[] = []
     try {
-      await onSendPhoto(captured.file, caption, viewOnce)
-      clearCaptured()
-      onClose()
+      const aStream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true },
+        video: false,
+      })
+      if (!recordingRef.current) {
+        aStream.getTracks().forEach(t => t.stop())
+        return
+      }
+      audioStreamRef.current = aStream
+      audioTracks = aStream.getAudioTracks()
     } catch {
-      // Errors surface via caller's threadError banner; keep captured preview so user can retry
-    } finally {
-      setSubmitting(false)
+      audioTracks = []
+    }
+
+    // Offscreen 9:16 HD canvas (720x1280) so output video ALWAYS matches the 9:16
+    // stage + slide-zoom + front mirror pixel-for-pixel!
+    const canvas = recCanvasRef.current ?? document.createElement('canvas')
+    canvas.width = 720
+    canvas.height = 1280
+    recCanvasRef.current = canvas
+    const ctx = canvas.getContext('2d')
+    if (!ctx) {
+      stopRecordingResources()
+      setRecording(false)
+      return
+    }
+
+    const drawFrame = () => {
+      if (!recordingRef.current) return
+      const v = videoRef.current
+      if (v && v.videoWidth && v.videoHeight) {
+        const { sx, sy, cw, ch } = computeCrop9x16(
+          v.videoWidth,
+          v.videoHeight,
+          digitalZoomRef.current,
+        )
+        ctx.save()
+        if (facingRef.current === 'user') {
+          ctx.translate(720, 0)
+          ctx.scale(-1, 1)
+        }
+        ctx.drawImage(v, sx, sy, cw, ch, 0, 0, 720, 1280)
+        ctx.restore()
+      }
+      recRafRef.current = requestAnimationFrame(drawFrame)
+    }
+    drawFrame()
+
+    const canvasStream = canvas.captureStream(30)
+    const combined = new MediaStream([
+      ...canvasStream.getVideoTracks(),
+      ...audioTracks,
+    ])
+
+    const candidates = [
+      'video/webm;codecs=vp9,opus',
+      'video/webm;codecs=vp8,opus',
+      'video/webm',
+      'video/mp4',
+    ]
+    const chosen = candidates.find(t => MediaRecorder.isTypeSupported(t)) ?? ''
+
+    try {
+      const mr = chosen
+        ? new MediaRecorder(combined, { mimeType: chosen, videoBitsPerSecond: 2_800_000 })
+        : new MediaRecorder(combined)
+      recorderRef.current = mr
+
+      mr.ondataavailable = ev => {
+        if (ev.data && ev.data.size > 0) {
+          recChunksRef.current.push(ev.data)
+        }
+      }
+
+      mr.onstop = () => {
+        const durationSec = Math.max(1, Math.round((Date.now() - recStartMsRef.current) / 1000))
+        const rawMime = mr.mimeType || chosen || 'video/webm'
+        // Strip ";codecs=..." so DB mime allowlist ('video/webm' / 'video/mp4') matches cleanly
+        const cleanMime = rawMime.toLowerCase().includes('mp4') ? 'video/mp4' : 'video/webm'
+        const ext = cleanMime === 'video/mp4' ? 'mp4' : 'webm'
+        const blob = new Blob(recChunksRef.current, { type: cleanMime })
+        recChunksRef.current = []
+        stopRecordingResources()
+        setRecording(false)
+        setRecMs(0)
+        if (blob.size > 0) {
+          const file = new File([blob], `campus-reel-${Date.now()}.${ext}`, { type: cleanMime })
+          const url = URL.createObjectURL(file)
+          stopStream()
+          setCaptured({ file, url, kind: 'video', durationSec })
+        }
+      }
+
+      mr.start(250)
+      recTimerRef.current = window.setInterval(() => {
+        const elapsed = Date.now() - recStartMsRef.current
+        setRecMs(elapsed)
+        if (elapsed >= MAX_VIDEO_SECONDS * 1000) {
+          finishVideoRecording()
+        }
+      }, 60)
+    } catch {
+      stopRecordingResources()
+      setRecording(false)
+      setCamError('Could not start video recording on this device.')
     }
   }
 
-  const handleAttach = async () => {
-    if (!captured || submitting || busy) return
-    setSubmitting(true)
-    tapHaptic(8)
-    try {
-      await onAttachPhoto(captured.file, viewOnce)
-      clearCaptured()
-      onClose()
-    } catch {
-      /* keep preview on failure */
-    } finally {
-      setSubmitting(false)
+  function finishVideoRecording() {
+    if (!recordingRef.current) return
+    recordingRef.current = false
+    tapHaptic(12)
+    if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+      try { recorderRef.current.stop() } catch { /* ignore */ }
     }
   }
+
+  // Unified Instagram Shutter handlers (tap = photo, hold = video, drag up/down = zoom)
+  function onShutterPointerDown(e: React.PointerEvent<HTMLButtonElement>) {
+    if (starting || camError || busy) return
+    e.preventDefault()
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId)
+    } catch { /* ignore */ }
+    if (holdTimerRef.current !== null) window.clearTimeout(holdTimerRef.current)
+
+    pointerStateRef.current = {
+      active: true,
+      pointerId: e.pointerId,
+      startY: e.clientY,
+      baseZoom: zoomRef.current,
+      recordingStarted: false,
+    }
+
+    holdTimerRef.current = window.setTimeout(() => {
+      if (!pointerStateRef.current.active) return
+      pointerStateRef.current.recordingStarted = true
+      void beginVideoRecording()
+    }, HOLD_THRESHOLD_MS)
+  }
+
+  function onShutterPointerMove(e: React.PointerEvent<HTMLButtonElement>) {
+    const st = pointerStateRef.current
+    if (!st.active || st.pointerId !== e.pointerId) return
+    if (!st.recordingStarted) return
+    // Slide finger up -> dy > 0 -> zoom increases smoothly (every 180px = +2.5x)
+    const dy = st.startY - e.clientY
+    const target = st.baseZoom + (dy / 160) * (MAX_ZOOM - 1)
+    void applyZoomValue(target)
+  }
+
+  function endShutterGesture(e: React.PointerEvent<HTMLButtonElement>, cancelled = false) {
+    const st = pointerStateRef.current
+    if (!st.active || st.pointerId !== e.pointerId) return
+    st.active = false
+    if (holdTimerRef.current !== null) {
+      window.clearTimeout(holdTimerRef.current)
+      holdTimerRef.current = null
+    }
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId)
+      }
+    } catch { /* ignore */ }
+
+    if (st.recordingStarted) {
+      finishVideoRecording()
+    } else if (!cancelled) {
+      snapPhoto()
+    }
+  }
+
+  // Pinch-to-zoom & double-tap flip on viewfinder stage
+  function onStagePointerDown(e: React.PointerEvent<HTMLDivElement>) {
+    activeTouchesRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY })
+    if (activeTouchesRef.current.size === 2) {
+      const pts = [...activeTouchesRef.current.values()]
+      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y)
+      pinchStateRef.current = { startDist: Math.max(10, dist), startZoom: zoomRef.current }
+    }
+  }
+
+  function onStagePointerMove(e: React.PointerEvent<HTMLDivElement>) {
+    if (!activeTouchesRef.current.has(e.pointerId)) return
+    activeTouchesRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY })
+    if (activeTouchesRef.current.size === 2 && pinchStateRef.current) {
+      const pts = [...activeTouchesRef.current.values()]
+      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y)
+      const factor = dist / pinchStateRef.current.startDist
+      void applyZoomValue(pinchStateRef.current.startZoom * factor)
+    }
+  }
+
+  function onStagePointerUp(e: React.PointerEvent<HTMLDivElement>) {
+    const wasSingle = activeTouchesRef.current.size === 1 && !pinchStateRef.current && !recordingRef.current
+    activeTouchesRef.current.delete(e.pointerId)
+    if (activeTouchesRef.current.size < 2) {
+      pinchStateRef.current = null
+    }
+    if (wasSingle && e.target === e.currentTarget) {
+      const now = Date.now()
+      if (now - lastTapTimeRef.current < 280) {
+        lastTapTimeRef.current = 0
+        setFacing(f => (f === 'environment' ? 'user' : 'environment'))
+        tapHaptic(12)
+      } else {
+        lastTapTimeRef.current = now
+      }
+    }
+  }
+
+  function retake() {
+    if (captured) URL.revokeObjectURL(captured.url)
+    setCaptured(null)
+    setCaption('')
+  }
+
+  async function submitSend() {
+    if (!captured || busy) return
+    await onSendMedia(captured.file, caption.trim(), viewOnce)
+    URL.revokeObjectURL(captured.url)
+    setCaptured(null)
+    setCaption('')
+    setViewOnce(false)
+    onClose()
+  }
+
+  function submitAttach() {
+    if (!captured || !onAttachMedia || busy) return
+    onAttachMedia(captured.file, viewOnce)
+    URL.revokeObjectURL(captured.url)
+    setCaptured(null)
+    setCaption('')
+    setViewOnce(false)
+    onClose()
+  }
+
+  const recProgress = useMemo(() => Math.min(1, recMs / (MAX_VIDEO_SECONDS * 1000)), [recMs])
+  const recSecLabel = useMemo(() => {
+    const secs = Math.floor(recMs / 1000)
+    const mm = String(Math.floor(secs / 60)).padStart(2, '0')
+    const ss = String(secs % 60).padStart(2, '0')
+    return `${mm}:${ss}`
+  }, [recMs])
 
   if (!open) return null
 
+  const ringCircumference = 2 * Math.PI * 36
+  const videoTransform = `scale(${facing === 'user' ? -digitalZoom : digitalZoom}, ${digitalZoom})`
+
   return (
-    <div
-      className={`chat-cam-overlay${flashFill ? ' fill-flash' : ''}`}
-      role="dialog"
-      aria-modal="true"
-      aria-label="Chat camera"
-    >
+    <div className="chat-cam-overlay" role="dialog" aria-modal="true" aria-label="Camera">
       <div className="chat-cam-top">
         <button
           type="button"
           className="chat-cam-icon"
-          aria-label="Close camera"
-          disabled={submitting}
-          onClick={handleClose}
+          onClick={captured ? retake : onClose}
+          aria-label={captured ? 'Retake' : 'Close camera'}
         >
-          <X size={21} />
+          <X size={22} />
         </button>
 
-        {!captured ? (
-          <div className="chat-cam-top-actions">
-            <button
-              type="button"
-              className={`chat-cam-icon${flashFill ? ' on' : ''}`}
-              aria-label="Toggle screen light"
-              onClick={() => setFlashFill(v => !v)}
-            >
-              <Sparkles size={18} />
-            </button>
-            <button
-              type="button"
-              className={`chat-cam-icon${grid ? ' on' : ''}`}
-              aria-label="Toggle grid"
-              onClick={() => setGrid(v => !v)}
-            >
-              <Grid3x3 size={18} />
-            </button>
+        {recording ? (
+          <div className="chat-cam-rec-pill" role="status">
+            <span className="chat-cam-rec-dot" />
+            <span>{recSecLabel}</span>
+            <small>/ 00:{MAX_VIDEO_SECONDS}</small>
           </div>
         ) : (
-          <span className="chat-cam-peer">Send to {peerName}</span>
+          <div className="chat-cam-title">
+            <span>{captured ? 'Send to' : '9:16 Camera'}</span>
+            <b>{peerName || 'Chat'}</b>
+          </div>
         )}
-      </div>
 
-      <div className="chat-cam-stage">
-        {!captured ? (
-          <>
-            <video
-              ref={videoRef}
-              className={`chat-cam-video${facing === 'user' ? ' mirrored' : ''}`}
-              playsInline
-              muted
-              autoPlay
-            />
-            {grid && (
-              <div className="chat-cam-grid" aria-hidden="true">
-                <span /><span /><span /><span />
-              </div>
-            )}
-            {shutterFlash && <div className="chat-cam-flash" aria-hidden="true" />}
-            {camError && (
-              <div className="chat-cam-fallback">
-                <Camera size={32} />
-                <p>{camError}</p>
-                <div className="chat-cam-fallback-btns">
-                  <button
-                    type="button"
-                    className="primary-button"
-                    onClick={() => fallbackInputRef.current?.click()}
-                  >
-                    <Camera size={16} /> System Camera
-                  </button>
-                  <button
-                    type="button"
-                    className="secondary-button"
-                    onClick={() => galleryInputRef.current?.click()}
-                  >
-                    <ImageIcon size={16} /> Pick from Gallery
-                  </button>
-                </div>
-              </div>
-            )}
-          </>
-        ) : (
-          <img className="chat-cam-preview" src={captured.url} alt="Captured preview" />
-        )}
-      </div>
-
-      {!captured ? (
-        <div className="chat-cam-controls">
-          <button
-            type="button"
-            className="chat-cam-side"
-            aria-label="Pick from gallery"
-            onClick={() => galleryInputRef.current?.click()}
-          >
-            <ImageIcon size={21} />
-          </button>
-
-          <button
-            type="button"
-            className="chat-cam-shutter"
-            aria-label="Take photo"
-            disabled={!ready}
-            onClick={captureFrame}
-          >
-            <span />
-          </button>
-
-          <button
-            type="button"
-            className="chat-cam-side"
-            aria-label="Switch camera"
-            onClick={() => setFacing(f => (f === 'environment' ? 'user' : 'environment'))}
-          >
-            <RefreshCw size={20} />
-          </button>
+        <div className="chat-cam-top-right">
+          {!captured && zoom > 1.05 && (
+            <span className="chat-cam-zoom-pill">{zoom.toFixed(1)}×</span>
+          )}
+          {!captured && torchSupported && (
+            <button
+              type="button"
+              className={`chat-cam-icon ${torchOn ? 'active' : ''}`}
+              onClick={() => void toggleTorch()}
+              aria-label="Toggle flash"
+            >
+              <Flashlight size={19} />
+            </button>
+          )}
+          {captured && captured.kind === 'video' && (
+            <button
+              type="button"
+              className="chat-cam-icon"
+              onClick={() => setReviewMuted(m => !m)}
+              aria-label={reviewMuted ? 'Unmute preview' : 'Mute preview'}
+            >
+              {reviewMuted ? <VolumeX size={19} /> : <Volume2 size={19} />}
+            </button>
+          )}
+          {!captured && !recording && (
+            <button
+              type="button"
+              className="chat-cam-icon"
+              onClick={() => {
+                setFacing(f => (f === 'environment' ? 'user' : 'environment'))
+                tapHaptic(10)
+              }}
+              aria-label="Flip camera"
+            >
+              <RefreshCw size={19} />
+            </button>
+          )}
         </div>
-      ) : (
-        <>
-          <div className="chat-cam-once-bar">
+      </div>
+
+      <div className="chat-cam-viewport">
+        <div
+          className="chat-cam-stage"
+          onPointerDown={captured ? undefined : onStagePointerDown}
+          onPointerMove={captured ? undefined : onStagePointerMove}
+          onPointerUp={captured ? undefined : onStagePointerUp}
+          onPointerCancel={captured ? undefined : onStagePointerUp}
+        >
+          {captured ? (
+            captured.kind === 'video' ? (
+              <video
+                src={captured.url}
+                className="chat-cam-preview"
+                autoPlay
+                loop
+                playsInline
+                muted={reviewMuted}
+              />
+            ) : (
+              <img src={captured.url} alt="Captured 9:16 snap" className="chat-cam-preview" />
+            )
+          ) : camError ? (
+            <div className="chat-cam-error">
+              <Camera size={38} />
+              <p>{camError}</p>
+              <button type="button" className="primary-button" onClick={() => void startCamera(facing)}>
+                Try again
+              </button>
+            </div>
+          ) : (
+            <>
+              <video
+                ref={videoRef}
+                className="chat-cam-video"
+                style={{ transform: videoTransform }}
+                autoPlay
+                playsInline
+                muted
+              />
+              {starting && (
+                <div className="chat-cam-loading">
+                  <span className="mini-spinner" /> Starting 9:16 camera…
+                </div>
+              )}
+              {flashBlink && <div className="chat-cam-flash" />}
+              {!starting && !recording && (
+                <div className="chat-cam-zoom-bar" onPointerDown={e => e.stopPropagation()}>
+                  {ZOOM_CHIPS.map(z => (
+                    <button
+                      key={z}
+                      type="button"
+                      className={`chat-cam-zoom-chip ${Math.abs(zoom - z) < 0.2 ? 'active' : ''}`}
+                      onClick={() => {
+                        void applyZoomValue(z)
+                        tapHaptic(8)
+                      }}
+                    >
+                      {z}×
+                    </button>
+                  ))}
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+
+      {captured ? (
+        <div className="chat-cam-review">
+          <div className="chat-cam-privacy-row">
             <button
               type="button"
-              className={`chat-cam-once-pill${viewOnce ? ' active' : ''}`}
-              aria-pressed={viewOnce}
-              disabled={submitting}
-              onClick={() => { tapHaptic(6); setViewOnce(v => !v) }}
+              className={`chat-cam-once-toggle ${!viewOnce ? 'active' : ''}`}
+              onClick={() => {
+                setViewOnce(false)
+                tapHaptic(8)
+              }}
             >
-              {viewOnce ? <EyeOff size={15} /> : <Eye size={15} />}
-              <span>{viewOnce ? '1× View once (disappears after opening)' : 'Keep in chat'}</span>
+              <Eye size={14} /> Keep in chat
+            </button>
+            <button
+              type="button"
+              className={`chat-cam-once-toggle once ${viewOnce ? 'active' : ''}`}
+              onClick={() => {
+                setViewOnce(true)
+                tapHaptic(14)
+              }}
+            >
+              <EyeOff size={14} /> 1× View once
             </button>
           </div>
-          <div className="chat-cam-review">
-            <button
-              type="button"
-              className="chat-cam-side"
-              aria-label="Retake photo"
-              disabled={submitting}
-              onClick={clearCaptured}
-            >
-              <RotateCcw size={19} />
-            </button>
+          {viewOnce && (
+            <p className="chat-cam-once-note">
+              Recipient can open this {captured.kind === 'video' ? 'video' : 'photo'} once — screenshots, screen recording, and forwarding are blocked.
+            </p>
+          )}
+          <div className="chat-cam-sendbar">
             <input
-              className="chat-cam-caption"
-              placeholder={viewOnce ? 'Add a caption (view-once)…' : 'Add a caption…'}
-              maxLength={400}
+              type="text"
               value={caption}
-              disabled={submitting}
+              maxLength={400}
+              placeholder={viewOnce ? 'Add a one-time caption (optional)…' : 'Add a caption…'}
               onChange={e => setCaption(e.target.value)}
-              onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); void handleSend() } }}
+              onKeyDown={e => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault()
+                  void submitSend()
+                }
+              }}
             />
-            <button
-              type="button"
-              className="chat-cam-attach"
-              aria-label="Attach to draft"
-              title="Attach to draft"
-              disabled={submitting || busy}
-              onClick={() => void handleAttach()}
-            >
-              <Check size={18} />
-            </button>
+            {onAttachMedia && (
+              <button
+                type="button"
+                className="chat-cam-attach"
+                onClick={submitAttach}
+                disabled={busy}
+                title="Add to message draft"
+              >
+                <Check size={17} />
+              </button>
+            )}
             <button
               type="button"
               className="chat-cam-send"
-              aria-label="Send photo"
-              disabled={submitting || busy}
-              onClick={() => void handleSend()}
+              onClick={() => void submitSend()}
+              disabled={busy}
+              aria-label={`Send ${captured.kind}`}
             >
-              {submitting ? <span className="mini-spinner" /> : <Send size={18} />}
+              {busy ? <span className="mini-spinner" /> : <><Send size={16} /> Send</>}
             </button>
           </div>
-        </>
+        </div>
+      ) : (
+        <div className="chat-cam-footer">
+          <div className="chat-cam-controls">
+            <div className="chat-cam-spacer" />
+            <button
+              type="button"
+              className={`chat-cam-shutter ${recording ? 'recording' : ''}`}
+              onPointerDown={onShutterPointerDown}
+              onPointerMove={onShutterPointerMove}
+              onPointerUp={e => endShutterGesture(e, false)}
+              onPointerCancel={e => endShutterGesture(e, true)}
+              disabled={starting || Boolean(camError)}
+              aria-label="Tap for photo, hold to record video"
+            >
+              {recording && (
+                <svg className="chat-cam-shutter-ring" viewBox="0 0 80 80" aria-hidden="true">
+                  <circle cx="40" cy="40" r="36" className="track" />
+                  <circle
+                    cx="40"
+                    cy="40"
+                    r="36"
+                    className="fill"
+                    strokeDasharray={ringCircumference}
+                    strokeDashoffset={ringCircumference * (1 - recProgress)}
+                  />
+                </svg>
+              )}
+              <span className="chat-cam-shutter-core" />
+            </button>
+            <button
+              type="button"
+              className="chat-cam-flip-btn"
+              onClick={() => {
+                if (!recording) {
+                  setFacing(f => (f === 'environment' ? 'user' : 'environment'))
+                  tapHaptic(10)
+                }
+              }}
+              disabled={recording}
+              aria-label="Switch camera"
+            >
+              <RefreshCw size={20} />
+            </button>
+          </div>
+          <p className="chat-cam-hint">
+            {recording
+              ? 'Slide finger up or down to zoom · Release to preview'
+              : 'Tap for 9:16 photo · Hold for video (slide up to zoom)'}
+          </p>
+        </div>
       )}
-
-      <input
-        ref={fallbackInputRef}
-        type="file"
-        accept="image/*"
-        capture="environment"
-        hidden
-        onChange={e => { acceptPickedFile(e.target.files); e.target.value = '' }}
-      />
-      <input
-        ref={galleryInputRef}
-        type="file"
-        accept="image/*"
-        hidden
-        onChange={e => { acceptPickedFile(e.target.files); e.target.value = '' }}
-      />
     </div>
   )
 }
+
+export default ChatCameraModal
+

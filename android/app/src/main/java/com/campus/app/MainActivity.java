@@ -3,6 +3,7 @@ package com.campus.app;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Bundle;
+import android.view.WindowManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebView;
 import androidx.core.app.NotificationManagerCompat;
@@ -50,6 +51,7 @@ public class MainActivity extends BridgeActivity {
         if (bridge != null) {
             WebView web = bridge.getWebView();
             web.addJavascriptInterface(new InsetsBridge(), "CampusNativeInsets");
+            web.addJavascriptInterface(new SecureScreenBridge(), "CampusSecureScreen");
             // The listener returns the insets untouched — Capacitor's own
             // (SystemBars) handlers keep receiving them.
             ViewCompat.setOnApplyWindowInsetsListener(getWindow().getDecorView(), (v, insets) -> {
@@ -58,6 +60,19 @@ public class MainActivity extends BridgeActivity {
             });
         }
         dismissSourceNotification(getIntent());
+    }
+
+    public class SecureScreenBridge {
+        @JavascriptInterface
+        public void setSecure(final boolean secure) {
+            runOnUiThread(() -> {
+                if (secure) {
+                    getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+                } else {
+                    getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
+                }
+            });
+        }
     }
 
     private void applyInsets(WindowInsetsCompat insets) {
