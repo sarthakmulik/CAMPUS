@@ -1821,6 +1821,9 @@
   .app-shell.nav-hidden .chat-compose {
     padding-bottom: calc(10px + var(--safe-inset-bottom));
   }
+  .app-shell.nav-hidden .chats-page.kb-open .chat-compose {
+    padding-bottom: 10px;
+  }
 
   /* ---- compact community chrome ------------------------------------------ */
   /* the compact topbar and the tab row stick inside the page scroller; the

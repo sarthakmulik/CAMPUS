@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useOverlayBackGuard } from '../lib/navHistory'
 import {
-  ArrowLeft, Bell, BellOff, Check, ChevronsDown, Download, FileText,
+  ArrowLeft, Bell, BellOff, Camera, Check, ChevronsDown, Download, FileText, Heart,
   MessageCircle, Mic, MoreHorizontal, Paperclip, Pause, Pencil, Play, Plus, Search, Send,
   Square, Trash2, Users, X,
 } from 'lucide-react'
+import { Keyboard } from '@capacitor/keyboard'
 import * as db from '../lib/db'
 import type {
   AllChatsSearchHit, ChatAttachment, ChatMessage, ChatSummary,
@@ -16,8 +17,11 @@ import {
 } from '../lib/voiceAudio'
 import { useMenuDismiss } from '../lib/menuDismiss'
 import { onAppResume } from '../platform/lifecycle'
+import { isNativeApp } from '../platform/platform'
+import { tapHaptic } from '../platform/haptics'
 import ReportDialog from './ReportDialog'
 import ChatSharedCard from './chat/ChatSharedCard'
+import ChatCameraModal from './chat/ChatCameraModal'
 
 type Identity = { id: string; name: string; username: string; initials: string }
 
@@ -126,6 +130,16 @@ export default function Chats({
   const [listNotice, setListNotice] = useState<string | null>(null)
   /** confirmation ask: unsend a message / clear this chat for me / leave the group */
   const [confirmAsk, setConfirmAsk] = useState<ConfirmKind | null>(null)
+  /* camera capture & full-screen media lightbox */
+  const [cameraOpen, setCameraOpen] = useState(false)
+  const [lightbox, setLightbox] = useState<{ url: string; name: string; senderName?: string; createdAt?: string } | null>(null)
+  const [lightboxZoomed, setLightboxZoomed] = useState(false)
+  /* keyboard + scroll-to-latest + desktop drag/drop */
+  const [kbOpen, setKbOpen] = useState(false)
+  const [scrolledUp, setScrolledUp] = useState(false)
+  const [unreadBelow, setUnreadBelow] = useState(0)
+  const [dragOver, setDragOver] = useState(false)
+  const [heartFlashId, setHeartFlashId] = useState<string | null>(null)
 
   /* in-conversation search */
   const [searchOpen, setSearchOpen] = useState(false)
@@ -139,6 +153,7 @@ export default function Chats({
 
   /* history: each modal/sheet becomes one device-Back step so an open
      overlay is always closed first (policies §D) */
+  useOverlayBackGuard(!!lightbox, () => setLightbox(null))
   useOverlayBackGuard(!!confirmAsk, () => setConfirmAsk(null))
   useOverlayBackGuard(!!reportTarget, () => setReportTarget(null))
   useOverlayBackGuard(!!forwardFor, () => setForwardFor(null))
@@ -352,6 +367,10 @@ export default function Chats({
     setDetailsOpen(false)
     setAttachMenuOpen(false)
     setConfirmAsk(null)
+    setCameraOpen(false)
+    setLightbox(null)
+    setScrolledUp(false)
+    setUnreadBelow(0)
     seenIds.current = new Set()
     realtimeTouchedRef.current.clear()
     if (switching) {
@@ -484,6 +503,8 @@ export default function Chats({
     setReportTarget(null)
     setForwardFor(null)
     setDetailsOpen(false)
+    setCameraOpen(false)
+    setLightbox(null)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [closeThreadRequest])
 
@@ -658,8 +679,13 @@ export default function Chats({
     if (!highlightId) {
       if (!sameThread) {
         box.scrollTop = box.scrollHeight // conversation just opened
+        setScrolledUp(false)
+        setUnreadBelow(0)
       } else if (tailGrew && nearBottom) {
         box.scrollTop = box.scrollHeight // newest message arrived while reading the bottom
+        setUnreadBelow(0)
+      } else if (tailGrew && !nearBottom) {
+        setUnreadBelow(n => n + 1)
       } else if (prepended && !nearBottom) {
         box.scrollTop += box.scrollHeight - prev.height // older page loaded: anchor the viewport
       }
@@ -668,6 +694,42 @@ export default function Chats({
     lastThreadIdRef.current = openId
     threadLayoutRef.current = { height: box.scrollHeight, firstId, lastId }
   }, [messages, openId, highlightId, loadingThread])
+
+  /* Android hardware/software keyboard & visualViewport tracking: removes
+     redundant bottom nav inset padding while IME is open and keeps the active
+     timeline anchored to the newest bubble. */
+  useEffect(() => {
+    const snapNearBottom = () => {
+      const box = scrollRef.current
+      if (!box) return
+      if (box.scrollHeight - box.scrollTop - box.clientHeight < 260) {
+        window.requestAnimationFrame(() => {
+          box.scrollTop = box.scrollHeight
+        })
+      }
+    }
+    const cleanups: Array<() => void> = []
+    if (isNativeApp) {
+      const handles: Array<{ remove: () => Promise<void> }> = []
+      void Promise.all([
+        Keyboard.addListener('keyboardWillShow', () => { setKbOpen(true); snapNearBottom() }),
+        Keyboard.addListener('keyboardDidShow', () => { setKbOpen(true); snapNearBottom() }),
+        Keyboard.addListener('keyboardWillHide', () => setKbOpen(false)),
+        Keyboard.addListener('keyboardDidHide', () => setKbOpen(false)),
+      ]).then(list => handles.push(...list)).catch(() => undefined)
+      cleanups.push(() => { handles.forEach(h => void h.remove()) })
+    } else if (typeof window !== 'undefined' && window.visualViewport) {
+      const vv = window.visualViewport
+      const onVv = () => {
+        const shrunk = window.innerHeight - vv.height > 140
+        setKbOpen(shrunk)
+        if (shrunk) snapNearBottom()
+      }
+      vv.addEventListener('resize', onVv)
+      cleanups.push(() => vv.removeEventListener('resize', onVv))
+    }
+    return () => cleanups.forEach(fn => fn())
+  }, [])
 
   /* jump + highlight (search hits, reply quotes, forward targets) */
   const pendingJumpRef = useRef<string | null>(null)
@@ -882,6 +944,46 @@ export default function Chats({
     }
     void kind
   }, [openId, pendingAttachments.length])
+
+  /** Direct camera capture -> upload & send immediately (+ optional caption). */
+  const sendCapturedPhoto = useCallback(async (file: File, caption: string) => {
+    if (!openId || !identity) return
+    if (openStatus === 'unknown' || openStatus === 'declined' || (openStatus === 'pending' && !openMine) || myPendingUsed) {
+      throw new Error('This conversation is closed for sending right now.')
+    }
+    setThreadError(null)
+    setUploadingName(file.name)
+    sendingRef.current = true
+    setSending(true)
+    try {
+      const attachment = await db.uploadChatAttachment(openId, file)
+      const sent = await db.sendChatMessage(openId, caption.trim(), identity.id, {
+        parentId: replyTo?.id ?? null,
+        attachments: [attachment],
+      })
+      const withName = { ...sent, senderName: identity?.name ?? 'You' }
+      realtimeTouchedRef.current.set(sent.id, withName)
+      if (!seenIds.current.has(sent.id)) {
+        seenIds.current.add(sent.id)
+        setMessages(list => [...list, withName])
+      }
+      setReplyTo(null)
+      setConversations(list => list.map(c => c.id === openId
+        ? { ...c, lastPreview: lastPreviewFor(sent), lastSenderId: identity.id, lastAt: sent.createdAt, lastSeen: false }
+        : c))
+    } catch (error) {
+      setThreadError(db.friendlyMessage(error))
+      throw error
+    } finally {
+      setUploadingName(null)
+      sendingRef.current = false
+      setSending(false)
+    }
+  }, [openId, identity, openStatus, openMine, myPendingUsed, replyTo])
+
+  const attachCapturedPhoto = useCallback(async (file: File) => {
+    await handleFiles([file], 'media')
+  }, [handleFiles])
 
   /* --------------------------------------------------------------- */
   /* voice note lifecycle: mic → recording → preview → upload/send     */
@@ -1344,7 +1446,7 @@ export default function Chats({
   /* ---- render ------------------------------------------------------------- */
 
   return (
-    <section className="chats-page">
+    <section className={`chats-page${kbOpen ? ' kb-open' : ''}`}>
       <div className={`chats-list-pane ${mobileThread ? 'thread-open' : ''}`}>
         <div className="chats-list-head">
           <h1>Chats</h1>
@@ -1534,7 +1636,25 @@ export default function Chats({
         </div>
       </div>
 
-      <div className={`chat-thread-pane ${mobileThread ? 'open' : ''} ${requestBannerOpen ? 'request-open' : ''}`}>
+      <div
+        className={`chat-thread-pane ${mobileThread ? 'open' : ''} ${requestBannerOpen ? 'request-open' : ''}${dragOver ? ' drag-over' : ''}`}
+        onDragOver={event => {
+          if (!openId || sendBlocked) return
+          if (event.dataTransfer?.types?.includes('Files')) {
+            event.preventDefault()
+            if (!dragOver) setDragOver(true)
+          }
+        }}
+        onDragLeave={() => { if (dragOver) setDragOver(false) }}
+        onDrop={event => {
+          if (!openId || sendBlocked) return
+          if (event.dataTransfer?.files?.length) {
+            event.preventDefault()
+            setDragOver(false)
+            void handleFiles(event.dataTransfer.files, 'media')
+          }
+        }}
+      >
         {!openId ? (
           <div className="chat-thread-empty">
             <MessageCircle size={34}/>
@@ -1611,7 +1731,17 @@ export default function Chats({
               </div>
             )}
 
-            <div className="chat-scroll" ref={scrollRef}>
+            <div
+              className="chat-scroll"
+              ref={scrollRef}
+              onScroll={() => {
+                const box = scrollRef.current
+                if (!box) return
+                const away = box.scrollHeight - box.scrollTop - box.clientHeight > 180
+                setScrolledUp(away)
+                if (!away) setUnreadBelow(0)
+              }}
+            >
               {hasOlder && !loadingThread && (
                 <button className="chat-load-older" onClick={() => void loadOlder()} disabled={loadingOlder}>
                   {loadingOlder ? <span className="mini-spinner"/> : <ChevronsDown size={14}/>} Load earlier messages
@@ -1634,6 +1764,7 @@ export default function Chats({
                     system={message.isSystem}
                     isGroup={Boolean(isGroup)}
                     highlightId={highlightId}
+                    heartFlash={heartFlashId === message.id}
                     myId={myId}
                     peerName={peerName}
                     actionsFor={actionsFor}
@@ -1643,6 +1774,16 @@ export default function Chats({
                     onMenuClose={() => { setActionsFor(null); setPickerFor(null) }}
                     onReply={(m) => { setReplyTo(m); setActionsFor(null) }}
                     onReact={react}
+                    onDoubleTapHeart={m => {
+                      tapHaptic(8)
+                      setHeartFlashId(m.id)
+                      window.setTimeout(() => setHeartFlashId(cur => (cur === m.id ? null : cur)), 650)
+                      void react(m, '❤️')
+                    }}
+                    onOpenImage={info => {
+                      setLightboxZoomed(false)
+                      setLightbox({ url: info.url, name: info.name, senderName: message.senderName, createdAt: message.createdAt })
+                    }}
                     onForward={m => setForwardFor(m)}
                     onEdit={(m) => { setEditing({ id: m.id, original: m.body }); setDraft(m.body); setActionsFor(null) }}
                     onUnsend={(id) => { setActionsFor(null); setConfirmAsk({ kind: 'unsend', messageId: id }) }}
@@ -1666,6 +1807,30 @@ export default function Chats({
               })}
               {messageReceiptSlot(lastMineMessage, identity)}
             </div>
+
+            {dragOver && (
+              <div className="chat-drop-veil" aria-hidden="true">
+                <Camera size={28} />
+                <b>Drop photos, videos or files to attach</b>
+              </div>
+            )}
+
+            {scrolledUp && (
+              <button
+                type="button"
+                className="chat-scroll-latest"
+                aria-label="Scroll to latest messages"
+                onClick={() => {
+                  const box = scrollRef.current
+                  if (box) box.scrollTo({ top: box.scrollHeight, behavior: 'smooth' })
+                  setScrolledUp(false)
+                  setUnreadBelow(0)
+                }}
+              >
+                <ChevronsDown size={15} />
+                {unreadBelow > 0 && <span>{unreadBelow} new</span>}
+              </button>
+            )}
 
             <div className="chat-compose">
               {requestBannerOpen && (
@@ -1719,6 +1884,16 @@ export default function Chats({
               )}
 
               <div className="chat-toolbar-row">
+                <button
+                  type="button"
+                  className="chat-cam-trigger"
+                  aria-label="Take a photo with camera"
+                  title="Camera"
+                  disabled={sendBlocked || uploadingName !== null}
+                  onClick={() => { setAttachMenuOpen(false); setCameraOpen(true) }}
+                >
+                  <Camera size={17} />
+                </button>
                 <div className="chat-attach-menu-root" ref={attachMenuRootRef}>
                   <button
                     className="icon-button chat-tool"
@@ -1728,6 +1903,9 @@ export default function Chats({
                   ><Paperclip size={17}/></button>
                   {attachMenuOpen && (
                     <div className="chat-msg-menu dm-attach-menu">
+                      <button onClick={() => { setAttachMenuOpen(false); setCameraOpen(true) }}>
+                        <Camera size={13}/> Camera
+                      </button>
                       <button onClick={() => { setAttachMenuOpen(false); photoInputRef.current?.click() }}>
                         <Plus size={13}/> Photo / video
                       </button>
@@ -1767,6 +1945,21 @@ export default function Chats({
                     ref={composerInputRef}
                     value={draft}
                     onChange={event => { setDraft(event.target.value); pingTyping() }}
+                    onPaste={event => {
+                      const items = event.clipboardData?.items
+                      if (!items || sendBlocked) return
+                      const files: File[] = []
+                      for (const item of Array.from(items)) {
+                        if (item.kind === 'file') {
+                          const f = item.getAsFile()
+                          if (f) files.push(f)
+                        }
+                      }
+                      if (files.length > 0) {
+                        event.preventDefault()
+                        void handleFiles(files, 'media')
+                      }
+                    }}
                     onKeyDown={event => {
                       if (event.key === 'Escape' && (editing || replyTo)) { setEditing(null); setReplyTo(null); setDraft(''); return }
                       if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); void send() }
@@ -1987,6 +2180,61 @@ export default function Chats({
           }}
         />
       )}
+
+      {/* Instagram-style camera sheet for direct photo capture */}
+      <ChatCameraModal
+        open={cameraOpen}
+        peerName={peerName || 'chat'}
+        busy={sending || uploadingName !== null}
+        onClose={() => setCameraOpen(false)}
+        onSendPhoto={sendCapturedPhoto}
+        onAttachPhoto={attachCapturedPhoto}
+      />
+
+      {/* Full-screen in-app photo viewer (keeps Android inside the app) */}
+      {lightbox && (
+        <div
+          className="chat-lightbox"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Photo preview"
+          onClick={event => { if (event.target === event.currentTarget) setLightbox(null) }}
+        >
+          <div className="chat-lightbox-head">
+            <div className="chat-lightbox-meta">
+              {lightbox.senderName && <b>{lightbox.senderName}</b>}
+              {lightbox.createdAt && <small>{relativeTime(lightbox.createdAt)}</small>}
+            </div>
+            <div className="chat-lightbox-actions">
+              <a
+                className="chat-lightbox-btn"
+                href={lightbox.url}
+                download={lightbox.name || 'photo.jpg'}
+                aria-label="Download photo"
+                title="Download"
+              >
+                <Download size={18} />
+              </a>
+              <button
+                type="button"
+                className="chat-lightbox-btn"
+                aria-label="Close preview"
+                onClick={() => setLightbox(null)}
+              >
+                <X size={20} />
+              </button>
+            </div>
+          </div>
+          <div className="chat-lightbox-body" onClick={event => { if (event.target === event.currentTarget) setLightbox(null) }}>
+            <img
+              src={lightbox.url}
+              alt={lightbox.name}
+              className={lightboxZoomed ? 'zoomed' : ''}
+              onClick={() => setLightboxZoomed(z => !z)}
+            />
+          </div>
+        </div>
+      )}
     </section>
   )
 }
@@ -2030,6 +2278,7 @@ function BubbleRow({
   system,
   isGroup,
   highlightId,
+  heartFlash,
   myId,
   peerName,
   actionsFor,
@@ -2039,6 +2288,8 @@ function BubbleRow({
   onMenuClose,
   onReply,
   onReact,
+  onDoubleTapHeart,
+  onOpenImage,
   onForward,
   onEdit,
   onUnsend,
@@ -2052,6 +2303,7 @@ function BubbleRow({
   system: boolean
   isGroup: boolean
   highlightId: string | null
+  heartFlash?: boolean
   myId: string
   peerName: string
   actionsFor: string | null
@@ -2061,6 +2313,8 @@ function BubbleRow({
   onMenuClose: () => void
   onReply: (message: ChatMessage) => void
   onReact: (message: ChatMessage, emoji: string) => Promise<void>
+  onDoubleTapHeart?: (message: ChatMessage) => void
+  onOpenImage?: (info: { url: string; name: string }) => void
   onForward: (message: ChatMessage) => void
   onEdit: (message: ChatMessage) => void
   onUnsend: (id: string) => void
@@ -2071,6 +2325,7 @@ function BubbleRow({
 }) {
   const rowRef = useRef<HTMLDivElement | null>(null)
   const longPress = useRef<{ timer: number | null; moved: boolean; x: number; y: number }>({ timer: null, moved: false, x: 0, y: 0 })
+  const lastTapMs = useRef(0)
 
   /* this row scrolls itself into view when a search hit / quote targets it */
   useEffect(() => {
@@ -2215,7 +2470,28 @@ function BubbleRow({
             <p>{mine ? 'You unsent a message' : `${isGroup ? message.senderName : peerName} unsent a message`}</p>
           </div>
         ) : (
-          <div className={`chat-bubble media-bubble ${mine ? 'mine' : 'theirs'}`}>
+          <div
+            className={`chat-bubble media-bubble ${mine ? 'mine' : 'theirs'}${heartFlash ? ' heart-pop' : ''}`}
+            onDoubleClick={() => onDoubleTapHeart?.(message)}
+            onTouchEnd={e => {
+              if (longPress.current.moved) return
+              // Ignore double-tap checks inside image/video/audio interactive children
+              const target = e.target as HTMLElement | null
+              if (target?.closest('button, a, video, audio')) return
+              const now = Date.now()
+              if (now - lastTapMs.current < 290) {
+                lastTapMs.current = 0
+                onDoubleTapHeart?.(message)
+              } else {
+                lastTapMs.current = now
+              }
+            }}
+          >
+            {heartFlash && (
+              <span className="chat-double-heart" aria-hidden="true">
+                <Heart size={28} fill="currentColor" />
+              </span>
+            )}
             {message.sharedKind ? (
               <ChatSharedCard
                 message={message}
@@ -2225,7 +2501,7 @@ function BubbleRow({
 
             {images.length > 0 && (
               <div className={`chat-att-grid count-${Math.min(images.length, 4)}`}>
-                {images.map(att => <ChatImageCell key={att.path} attachment={att} />)}
+                {images.map(att => <ChatImageCell key={att.path} attachment={att} onOpen={onOpenImage} />)}
               </div>
             )}
 
@@ -2328,8 +2604,14 @@ function ConfirmDialog({
   )
 }
 
-/** images: signed URL once per row, click opens the full-size view */
-function ChatImageCell({ attachment }: { attachment: ChatAttachment }) {
+/** images: signed URL once per row, click opens the full-size in-app lightbox */
+function ChatImageCell({
+  attachment,
+  onOpen,
+}: {
+  attachment: ChatAttachment
+  onOpen?: (info: { url: string; name: string }) => void
+}) {
   const [src, setSrc] = useState<string | null>(null)
   const [failed, setFailed] = useState(false)
 
@@ -2346,6 +2628,18 @@ function ChatImageCell({ attachment }: { attachment: ChatAttachment }) {
 
   if (failed) return <span className="chat-att-cell missing" aria-label="Image unavailable">No preview</span>
   if (!src) return <span className="chat-att-cell loading"><span className="mini-spinner"/></span>
+  if (onOpen) {
+    return (
+      <button
+        type="button"
+        className="chat-att-cell image"
+        aria-label={`View ${attachment.name || 'photo'}`}
+        onClick={() => onOpen({ url: src, name: attachment.name })}
+      >
+        <img src={src} alt={attachment.name} />
+      </button>
+    )
+  }
   return (
     <a className="chat-att-cell image" href={src} target="_blank" rel="noreferrer">
       <img src={src} alt={attachment.name} />
