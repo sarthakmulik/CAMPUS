@@ -11,6 +11,7 @@ import RichText from './RichText'
 import ReportDialog, { type ReportTarget } from './ReportDialog'
 import ChatSharedCard from './chat/ChatSharedCard'
 import { useMenuDismiss } from '../lib/menuDismiss'
+import { onAppResume } from '../platform/lifecycle'
 
 type Identity = { id: string; name: string; username: string; initials: string }
 
@@ -111,6 +112,10 @@ export default function CommunityChat({ communityId, identity, isModerator, noti
   // conversation and never churns (state closures would resubscribe forever)
   const atBottomRef = useRef(true)
   const threadRootRef = useRef<string | null>(null)
+  const realtimeTouchedRef = useRef<Map<string, ChatMessage>>(new Map())
+  const threadHydratedRef = useRef<string | null>(null)
+  const messagesRef = useRef<ChatMessage[]>([])
+  messagesRef.current = messages
   const myId = identity?.id ?? null
 
   const coarsePointer = useRef(
@@ -160,24 +165,87 @@ export default function CommunityChat({ communityId, identity, isModerator, noti
     }
   }, [])
 
+  const syncThread = useCallback(async (conversation: string) => {
+    const touched = new Map(realtimeTouchedRef.current)
+    try {
+      const rows = await db.fetchChatMessages(conversation, null, PAGE_SIZE)
+      let nextSnapshot = rows
+      setMessages(current => {
+        nextSnapshot = db.reconcileChatThreadRows(current, rows, {
+          pageSize: PAGE_SIZE,
+          realtimeTouched: touched,
+        })
+        return nextSnapshot
+      })
+      db.writeChatThread(conversation, nextSnapshot)
+      threadHydratedRef.current = conversation
+    } catch { /* keep the current honest thread */ }
+  }, [])
+
   useEffect(() => {
     if (!conversationId) return
     let cancelled = false
-    setLoadingThread(true)
+    let serverDone = false
+    let painted = false
+    threadHydratedRef.current = null
+    realtimeTouchedRef.current.clear()
     setLoadingOlder(false)
     setThreadError(null)
+
+    const warm = db.peekChatThread(conversationId)
+    if (warm && warm.length) {
+      setMessages(warm)
+      setLoadingThread(false)
+      painted = true
+      threadHydratedRef.current = conversationId
+    } else {
+      setMessages([])
+      setLoadingThread(true)
+      void db.readChatThread(conversationId).then(stored => {
+        if (cancelled || serverDone || !stored.length) return
+        setMessages(stored)
+        setLoadingThread(false)
+        painted = true
+        threadHydratedRef.current = conversationId
+      })
+    }
+
     db.fetchChatMessages(conversationId, null, PAGE_SIZE)
       .then(rows => {
+        serverDone = true
         if (cancelled) return
-        setMessages(rows)
+        const touched = new Map(realtimeTouchedRef.current)
+        realtimeTouchedRef.current.clear()
+        let nextSnapshot = rows
+        setMessages(current => {
+          nextSnapshot = db.reconcileChatThreadRows(current, rows, {
+            pageSize: PAGE_SIZE,
+            realtimeTouched: touched,
+          })
+          return nextSnapshot
+        })
+        db.writeChatThread(conversationId, nextSnapshot)
+        threadHydratedRef.current = conversationId
         setOlderAvailable(rows.length >= PAGE_SIZE)
         void db.markConversationRead(conversationId, identity?.id).catch(() => {})
       })
-      .catch(err => { if (!cancelled) setThreadError(friendlyMessage(err)) })
+      .catch(err => { if (!cancelled && !painted) setThreadError(friendlyMessage(err)) })
       .finally(() => { if (!cancelled) setLoadingThread(false) })
     void refreshPins(conversationId)
     return () => { cancelled = true }
-  }, [conversationId, refreshPins])
+  }, [conversationId, identity?.id, refreshPins])
+
+  useEffect(() => {
+    if (!conversationId || threadHydratedRef.current !== conversationId) return
+    const activeId = conversationId
+    const timer = window.setTimeout(() => db.writeChatThread(activeId, messagesRef.current), 250)
+    return () => {
+      window.clearTimeout(timer)
+      if (threadHydratedRef.current === activeId && messagesRef.current.length > 0) {
+        db.writeChatThread(activeId, messagesRef.current)
+      }
+    }
+  }, [messages, conversationId])
 
   const loadOlder = useCallback(async () => {
     if (!conversationId || loadingOlder || messages.length === 0) return
@@ -252,31 +320,35 @@ export default function CommunityChat({ communityId, identity, isModerator, noti
   })
 
   const applyMessage = useCallback((incoming: db.ChatMessage, type: 'insert' | 'update') => {
+    const incomingWithParent = incoming
     setMessages(current => {
       // A brand-new reply arriving on the realtime wire has no derived
       // parent fields (they never travel on chat_messages payloads). If we
       // already hold the parent row, quote it honestly; jumpToMessage will
       // repaint from the server for anything deeper.
-      if (incoming.parentMessageId && !incoming.parentAuthorName) {
-        const parent = current.find(m => m.id === incoming.parentMessageId)
+      let resolved = incomingWithParent
+      if (resolved.parentMessageId && !resolved.parentAuthorName) {
+        const parent = current.find(m => m.id === resolved.parentMessageId)
         if (parent) {
-          incoming = {
-            ...incoming,
+          resolved = {
+            ...resolved,
             parentAuthorName: parent.senderName,
             parentExcerpt: parent.deletedAt ? 'Message unsent' : (parent.body ? parent.body.slice(0, 96) : '(attachment)'),
           }
         }
       }
-      const index = current.findIndex(m => m.id === incoming.id)
+      const index = current.findIndex(m => m.id === resolved.id)
       if (index === -1) {
-        const next = [...current, incoming]
+        realtimeTouchedRef.current.set(resolved.id, resolved)
+        const next = [...current, resolved]
         next.sort((a, b) => a.createdAt === b.createdAt
           ? (a.id < b.id ? -1 : 1)
           : a.createdAt.localeCompare(b.createdAt))
         return next
       }
       const next = [...current]
-      next[index] = mergeIncoming(next[index], incoming)
+      next[index] = mergeIncoming(next[index], resolved)
+      realtimeTouchedRef.current.set(resolved.id, next[index])
       return next
     })
 
@@ -316,9 +388,32 @@ export default function CommunityChat({ communityId, identity, isModerator, noti
 
   useEffect(() => {
     if (!conversationId) return
-    const unsubscribe = db.subscribeChatMessages(conversationId, applyMessage)
+    let subscribedOnce = false
+    const unsubscribe = db.subscribeChatMessages(conversationId, applyMessage, status => {
+      if (status === 'SUBSCRIBED') {
+        if (subscribedOnce) {
+          void syncThread(conversationId)
+          void refreshPins(conversationId)
+        }
+        subscribedOnce = true
+      }
+    })
     return () => { unsubscribe() }
-  }, [conversationId, applyMessage])
+  }, [conversationId, applyMessage, syncThread, refreshPins])
+
+  useEffect(() => {
+    if (!conversationId) return
+    const resync = () => {
+      void syncThread(conversationId)
+      void refreshPins(conversationId)
+    }
+    const offResume = onAppResume(resync)
+    window.addEventListener('online', resync)
+    return () => {
+      offResume()
+      window.removeEventListener('online', resync)
+    }
+  }, [conversationId, syncThread, refreshPins])
 
   /* ---------------------------------------------------------------- */
   /* scrolling discipline                                             */
@@ -480,9 +575,14 @@ export default function CommunityChat({ communityId, identity, isModerator, noti
       setSending(true)
       setThreadError(null)
       try {
-        await db.editChatMessage(editing.id, body)
+        await db.editChatMessage(editing.id, body, conversationId)
         const at = new Date().toISOString()
-        const patch = (m: ChatMessage) => m.id === editing.id ? { ...m, body, editedAt: at } : m
+        const patch = (m: ChatMessage) => {
+          if (m.id !== editing.id) return m
+          const next = { ...m, body, editedAt: at }
+          realtimeTouchedRef.current.set(m.id, next)
+          return next
+        }
         setMessages(list => list.map(patch))
         setThreadMsgs(list => list.map(patch))
         setEditing(null)
@@ -531,11 +631,15 @@ export default function CommunityChat({ communityId, identity, isModerator, noti
 
   const unsend = async (message: ChatMessage) => {
     try {
-      await db.unsendChatMessage(message.id)
+      await db.unsendChatMessage(message.id, conversationId ?? undefined)
       const at = new Date().toISOString()
       // the server records deleted_by = the remover (the sender, here)
       const patch = tombstonePatch(message, at, myId)
-      setMessages(list => list.map(patch))
+      setMessages(list => list.map(m => {
+        const next = patch(m)
+        if (m.id === message.id) realtimeTouchedRef.current.set(m.id, next)
+        return next
+      }))
       setThreadMsgs(list => list.map(patch))
     } catch (err) {
       notify(friendlyMessage(err))
@@ -544,11 +648,15 @@ export default function CommunityChat({ communityId, identity, isModerator, noti
 
   const moderatorRemove = async (message: ChatMessage) => {
     try {
-      await db.removeChatMessage(message.id)
+      await db.removeChatMessage(message.id, conversationId ?? undefined)
       const at = new Date().toISOString()
       // the server records deleted_by = the remover (moderator, or self)
       const patch = tombstonePatch(message, at, myId)
-      setMessages(list => list.map(patch))
+      setMessages(list => list.map(m => {
+        const next = patch(m)
+        if (m.id === message.id) realtimeTouchedRef.current.set(m.id, next)
+        return next
+      }))
       setThreadMsgs(list => list.map(patch))
       notify(message.senderId === myId ? 'Message removed.' : 'Message removed from the community chat.')
     } catch (err) {
@@ -559,7 +667,7 @@ export default function CommunityChat({ communityId, identity, isModerator, noti
   const togglePin = async (message: ChatMessage) => {
     const wantPinned = !message.pinnedAt
     try {
-      await db.setChatMessagePin(message.id, wantPinned)
+      await db.setChatMessagePin(message.id, wantPinned, conversationId ?? undefined)
       const patch = (m: ChatMessage) => m.id === message.id
         ? { ...m, pinnedAt: wantPinned ? new Date().toISOString() : null } : m
       setMessages(list => list.map(patch))
@@ -574,7 +682,7 @@ export default function CommunityChat({ communityId, identity, isModerator, noti
   const react = async (message: ChatMessage, emoji: string) => {
     if (!identity) return
     try {
-      const nextReactions = await db.toggleChatReaction(message.id, emoji)
+      const nextReactions = await db.toggleChatReaction(message.id, emoji, conversationId ?? undefined)
       const patch = (m: ChatMessage) => m.id === message.id ? { ...m, reactions: nextReactions } : m
       setMessages(list => list.map(patch))
       setThreadMsgs(list => list.map(patch))

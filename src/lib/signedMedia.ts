@@ -147,6 +147,10 @@ export function useSignedMedia(urls: string[] | null | undefined): SignedMedia {
   }
 }
 
+export function clearSignedMediaSession(): void {
+  store.clear()
+}
+
 /**
  * Warm signed media before it scrolls into view (next feed page, reels strip).
  * The mint still runs per source, so this never bypasses authorization; it only

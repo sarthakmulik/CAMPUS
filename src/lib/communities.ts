@@ -280,6 +280,10 @@ export async function joinCommunity(clubId: string): Promise<'joined' | 'request
   if (!supabase) throw new Error('CAMPUS is not connected.')
   const { data, error } = await supabase.rpc('join_club', { p_club: clubId })
   if (error) throw new Error(friendlyMessage(error))
+  // Every cached browse list carries a membership flag — drop them all so the
+  // next visit shows the new state instead of a stale Join button.
+  void clientCache.invalidatePrefix('communities:', getCacheScope())
+  void clientCache.invalidatePrefix('events:', getCacheScope())
   return (data as string) === 'requested' ? 'requested' : 'joined'
 }
 
@@ -287,12 +291,15 @@ export async function leaveCommunity(clubId: string): Promise<void> {
   if (!supabase) throw new Error('CAMPUS is not connected.')
   const { error } = await supabase.rpc('leave_club', { p_club: clubId })
   if (error) throw new Error(friendlyMessage(error))
+  void clientCache.invalidatePrefix('communities:', getCacheScope())
+  void clientCache.invalidatePrefix('events:', getCacheScope())
 }
 
 export async function cancelJoinRequest(clubId: string): Promise<void> {
   if (!supabase) throw new Error('CAMPUS is not connected.')
   const { error } = await supabase.rpc('cancel_join_request', { p_club: clubId })
   if (error) throw new Error(friendlyMessage(error))
+  void clientCache.invalidatePrefix('communities:', getCacheScope())
 }
 
 export async function respondJoinRequest(clubId: string, userId: string, accept: boolean): Promise<void> {
@@ -303,12 +310,14 @@ export async function respondJoinRequest(clubId: string, userId: string, accept:
     p_action: accept ? 'accept' : 'reject',
   })
   if (error) throw new Error(friendlyMessage(error))
+  void clientCache.invalidatePrefix('communities:', getCacheScope())
 }
 
 export async function inviteToCommunity(clubId: string, userId: string): Promise<void> {
   if (!supabase) throw new Error('CAMPUS is not connected.')
   const { error } = await supabase.rpc('invite_member', { p_club: clubId, p_user: userId })
   if (error) throw new Error(friendlyMessage(error))
+  void clientCache.invalidatePrefix('communities:', getCacheScope())
 }
 
 /** The invitations waiting for me — the only sanctioned read of
@@ -550,6 +559,9 @@ export async function rsvpEvent(eventId: string, status: 'going' | 'interested' 
   if (!supabase) throw new Error('CAMPUS is not connected.')
   const { data, error } = await supabase.rpc('rsvp_event', { p_event: eventId, p_status: status })
   if (error) throw new Error(friendlyMessage(error))
+  // Event cards embed the viewer's RSVP — refresh them on the next visit.
+  void clientCache.invalidatePrefix('events:', getCacheScope())
+  void clientCache.invalidatePrefix('communities:', getCacheScope())
   return data as string
 }
 

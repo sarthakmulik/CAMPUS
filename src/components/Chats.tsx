@@ -73,6 +73,8 @@ export default function Chats({
   const [openId, setOpenId] = useState<string | null>(null)
   const openIdRef = useRef<string | null>(null)
   openIdRef.current = openId
+  /** Bumped on every open/close so a slow response can never paint the wrong chat. */
+  const openSeqRef = useRef(0)
   const [messages, setMessages] = useState<ChatMessage[]>([])
   const [loadingThread, setLoadingThread] = useState(false)
   const [threadError, setThreadError] = useState<string | null>(null)
@@ -158,6 +160,16 @@ export default function Chats({
   const [loadingOlder, setLoadingOlder] = useState(false)
 
   const seenIds = useRef<Set<string>>(new Set())
+  const messagesRef = useRef<ChatMessage[]>([])
+  messagesRef.current = messages
+  /** Tracks realtime/local message changes while a server page fetch is in flight. */
+  const realtimeTouchedRef = useRef<Map<string, ChatMessage>>(new Map())
+  /** The inbox cache paints once per mount — later refreshes keep the live list. */
+  const inboxPaintedRef = useRef(false)
+  /** True once a real inbox has landed; only then may an empty list be cached. */
+  const listHydratedRef = useRef(false)
+  /** The thread whose cache or server rows have landed — gates write-through. */
+  const threadHydratedRef = useRef<string | null>(null)
   const sendingRef = useRef(false)
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const listBottomRef = useRef<HTMLDivElement | null>(null)
@@ -181,13 +193,36 @@ export default function Chats({
   const readMarkTimerRef = useRef<number | null>(null)
 
   const loadConversations = useCallback(async () => {
-    setLoadingList(true)
     setListError(null)
+    let serverDone = false
+    // 1. Paint the device copy before the network answers — a revisit to Chats
+    //    must never show an empty inbox (or a spinner) first.
+    let painted = false
+    if (!inboxPaintedRef.current) {
+      inboxPaintedRef.current = true
+      const warm = db.peekChatInbox()
+      if (warm && warm.length) {
+        setConversations(warm)
+        painted = true
+      } else {
+        void db.readChatInbox().then(stored => {
+          if (serverDone || !stored.length) return
+          setConversations(stored)
+          setLoadingList(false)
+        })
+      }
+    }
+    if (!painted) setLoadingList(true)
+    // 2. The server is always authoritative and always followed.
     try {
       const rows = await db.fetchConversations()
+      serverDone = true
       setConversations(rows)
+      listHydratedRef.current = true
     } catch (error) {
-      setListError(db.friendlyMessage(error))
+      serverDone = true
+      // A painted inbox stays usable; only an empty one reports the failure.
+      if (!painted) setListError(db.friendlyMessage(error))
     } finally {
       setLoadingList(false)
     }
@@ -212,6 +247,7 @@ export default function Chats({
     try {
       const rows = await db.fetchConversations()
       setConversations(rows)
+      listHydratedRef.current = true
     } catch { /* the list keeps its previous honest state */ }
     finally {
       refreshInFlightRef.current = false
@@ -246,10 +282,49 @@ export default function Chats({
     }
   }, [])
 
+  /* account switch: nothing held by the previous member may stay on screen */
+  useEffect(() => {
+    inboxPaintedRef.current = false
+    listHydratedRef.current = false
+    threadHydratedRef.current = null
+    realtimeTouchedRef.current.clear()
+    setConversations([])
+    setMessages([])
+    setOpenId(null)
+    setPeek(null)
+    setPeerName('')
+    setLoadingThread(false)
+    setThreadError(null)
+  }, [identity?.id])
+
   useEffect(() => {
     if (!configured || !identity) return
     void loadConversations()
   }, [configured, identity?.id, loadConversations])
+
+  /* write-through: persist immediately on unmount/change without losing edits
+     if the user switches tabs within 400 ms. */
+  useEffect(() => {
+    if (!identity || !listHydratedRef.current) return
+    const timer = window.setTimeout(() => db.writeChatInbox(conversations), 250)
+    return () => {
+      window.clearTimeout(timer)
+      if (listHydratedRef.current) db.writeChatInbox(conversationsRef.current)
+    }
+  }, [conversations, identity?.id])
+
+  /* same for the open thread: flush on unmount or thread switch too. */
+  useEffect(() => {
+    if (!openId || threadHydratedRef.current !== openId) return
+    const activeId = openId
+    const timer = window.setTimeout(() => db.writeChatThread(activeId, messagesRef.current), 250)
+    return () => {
+      window.clearTimeout(timer)
+      if (threadHydratedRef.current === activeId && messagesRef.current.length > 0) {
+        db.writeChatThread(activeId, messagesRef.current)
+      }
+    }
+  }, [messages, openId])
 
   /* presence: "Online now" — live only, nothing is stored */
   useEffect(() => {
@@ -259,11 +334,12 @@ export default function Chats({
   }, [configured, identity?.id])
 
   const openConversation = useCallback(async (conversationId: string) => {
+    const switching = conversationId !== openIdRef.current
+    const seq = ++openSeqRef.current
+    const isCurrent = () => openSeqRef.current === seq
     setOpenId(conversationId)
     setMobileThread(true)
     setThreadError(null)
-    setLoadingThread(true)
-    setMessages([])
     setSearchOpen(false)
     setSearchResults(null)
     setSearchQuery('')
@@ -274,20 +350,63 @@ export default function Chats({
     setActionsFor(null)
     setPickerFor(null)
     setDetailsOpen(false)
-    setEditing(null)
-    setReplyTo(null)
     setAttachMenuOpen(false)
     setConfirmAsk(null)
     seenIds.current = new Set()
-    // leaving the thread must not leave a live mic or orphaned previews behind
-    if (conversationId !== openId) voiceTeardownRef.current()
-    if (scrollRef.current) scrollRef.current.scrollTop = 0
+    realtimeTouchedRef.current.clear()
+    if (switching) {
+      // A different chat starts empty; re-opening the same one keeps live rows.
+      setMessages([])
+      threadHydratedRef.current = null
+      // leaving the thread must not leave a live mic or orphaned previews behind
+      voiceTeardownRef.current()
+      if (scrollRef.current) scrollRef.current.scrollTop = 0
+    }
+    setLoadingThread(true)
+
+    const summary0 = conversationsRef.current.find(c => c.id === conversationId) ?? null
+    const cutoff = summary0?.clearedAt ?? null
+    const inThread = (m: ChatMessage) => !cutoff || m.createdAt > cutoff
+    let serverDone = false
+
+    // 1. Cached rows paint immediately — a revisit is never a blank thread.
+    //    Cached rows only fill gaps; anything realtime already delivered wins.
+    let painted = false
+    const paintCached = (rows: ChatMessage[]) => {
+      if (serverDone || !isCurrent()) return
+      const visible = rows.filter(inThread)
+      if (!visible.length) return
+      visible.forEach(row => seenIds.current.add(row.id))
+      threadHydratedRef.current = conversationId
+      setMessages(list => fillThreadRows(list, visible))
+      painted = true
+      setLoadingThread(false)
+    }
+    const warm = db.peekChatThread(conversationId)
+    if (warm) paintCached(warm)
+    else void db.readChatThread(conversationId).then(paintCached)
+
+    // 2. The network always follows. Server rows reconcile the latest window
+    //    (so deleted/cleared messages never linger), while realtime rows that
+    //    arrived during the fetch and older paged history are preserved.
     try {
-      const summary0 = conversations.find(c => c.id === conversationId) ?? null
-      const cutoff = summary0?.clearedAt ?? null
-      const rows = (await db.fetchChatMessages(conversationId)).filter(m => !cutoff || m.createdAt > cutoff)
-      rows.forEach(row => seenIds.current.add(row.id))
-      setMessages(rows)
+      const rows = (await db.fetchChatThreadPage(conversationId)).filter(inThread)
+      serverDone = true
+      if (!isCurrent() || openIdRef.current !== conversationId) return
+      const touched = new Map(realtimeTouchedRef.current)
+      realtimeTouchedRef.current.clear()
+      let nextSnapshot: ChatMessage[] = rows
+      setMessages(list => {
+        nextSnapshot = db.reconcileChatThreadRows(list, rows, {
+          pageSize: 40,
+          clearedAt: cutoff,
+          realtimeTouched: touched,
+        })
+        seenIds.current = new Set(nextSnapshot.map(r => r.id))
+        return nextSnapshot
+      })
+      db.writeChatThread(conversationId, nextSnapshot)
+      threadHydratedRef.current = conversationId
       setHasOlder(rows.length >= 40 && (!cutoff || rows[0].createdAt > cutoff))
       const summary = summary0
       if (summary) {
@@ -307,11 +426,37 @@ export default function Chats({
       void db.markConversationRead(conversationId, identity?.id)
       setConversations(list => list.map(c => c.id === conversationId ? { ...c, unread: 0 } : c))
     } catch (error) {
-      setThreadError(db.friendlyMessage(error))
+      serverDone = true
+      if (!isCurrent() || openIdRef.current !== conversationId) return
+      // A painted thread stays on screen; only a blank one reports the failure.
+      if (!painted) setThreadError(db.friendlyMessage(error))
     } finally {
-      setLoadingThread(false)
+      if (isCurrent() && openIdRef.current === conversationId) setLoadingThread(false)
     }
-  }, [conversations, openId])
+  }, [identity?.id])
+
+  /** Silent reconcile for the currently open thread (on resume, online, or reconnect). */
+  const syncOpenThread = useCallback(async (conversationId: string) => {
+    if (!conversationId || openIdRef.current !== conversationId) return
+    const cutoff = conversationsRef.current.find(c => c.id === conversationId)?.clearedAt ?? null
+    const touched = new Map(realtimeTouchedRef.current)
+    try {
+      const rows = (await db.fetchChatMessages(conversationId)).filter(m => !cutoff || m.createdAt > cutoff)
+      if (openIdRef.current !== conversationId) return
+      let nextSnapshot: ChatMessage[] = rows
+      setMessages(list => {
+        nextSnapshot = db.reconcileChatThreadRows(list, rows, {
+          pageSize: 40,
+          clearedAt: cutoff,
+          realtimeTouched: touched,
+        })
+        seenIds.current = new Set(nextSnapshot.map(r => r.id))
+        return nextSnapshot
+      })
+      db.writeChatThread(conversationId, nextSnapshot)
+      threadHydratedRef.current = conversationId
+    } catch { /* the thread keeps its last honest state */ }
+  }, [])
 
   // a chat opened from a post's ⋯ menu, a seller tap or device Back/Forward
   // lands here with the conversation id ({ seq } re-fires the same id)
@@ -380,19 +525,27 @@ export default function Chats({
       senderName: incoming.senderName && incoming.senderName !== 'Student' ? incoming.senderName : existing.senderName,
       senderAvatarUrl: incoming.senderAvatarUrl ?? existing.senderAvatarUrl,
     })
+    let subscribedOnce = false
     const unsubscribe = db.subscribeChatMessages(openId, (message, type) => {
       if (type === 'update') {
-        setMessages(list => list.map(item => item.id === message.id ? mergeIncoming(item, message) : item))
+        setMessages(list => list.map(item => {
+          if (item.id !== message.id) return item
+          const merged = mergeIncoming(item, message)
+          realtimeTouchedRef.current.set(message.id, merged)
+          return merged
+        }))
         scheduleRefresh()
         return
       }
       if (seenIds.current.has(message.id)) return
       seenIds.current.add(message.id)
+      realtimeTouchedRef.current.set(message.id, message)
       setMessages(list => {
         const index = list.findIndex(item => item.id === message.id)
         if (index !== -1) {
           const copy = [...list]
           copy[index] = mergeIncoming(copy[index], message)
+          realtimeTouchedRef.current.set(message.id, copy[index])
           return copy
         }
         return [...list, message]
@@ -410,6 +563,11 @@ export default function Chats({
         }
         scheduleRefresh()
       }
+    }, status => {
+      if (status === 'SUBSCRIBED') {
+        if (subscribedOnce) void syncOpenThread(openId)
+        subscribedOnce = true
+      }
     })
     return () => {
       // leading flush so the unread badge zeroes for a quickly-closed chat
@@ -420,7 +578,7 @@ export default function Chats({
       unsubscribe()
       scheduleRefresh()
     }
-  }, [openId, identity?.id, scheduleRefresh])
+  }, [openId, identity?.id, scheduleRefresh, syncOpenThread])
 
   /* typing indicators: one broadcast channel while a thread is open */
   useEffect(() => {
@@ -446,7 +604,13 @@ export default function Chats({
      one scheduled refetch (never one HTTP round-trip per message) */
   useEffect(() => {
     if (!identity) return
-    const unsubscribe = db.subscribeChatActivity(() => scheduleRefresh())
+    let subscribedOnce = false
+    const unsubscribe = db.subscribeChatActivity(() => scheduleRefresh(), status => {
+      if (status === 'SUBSCRIBED') {
+        if (subscribedOnce) scheduleRefresh()
+        subscribedOnce = true
+      }
+    })
     return () => {
       unsubscribe()
       if (scheduledRefreshRef.current) {
@@ -456,29 +620,23 @@ export default function Chats({
     }
   }, [identity?.id, scheduleRefresh])
 
-  /* foreground resume: events missed while the socket was dead in the
-     background never arrive via realtime — re-read the inbox and merge the
-     open thread's latest page by id (keeps scroll position, older history
-     and the cleared-chat cutoff; server rows are authoritative). */
+  /* foreground resume + network restore: events missed while the socket was
+     dead in the background never arrive via realtime — re-read the inbox and
+     reconcile the open thread's latest page (server rows are authoritative). */
   useEffect(() => {
     if (!identity) return
-    return onAppResume(() => {
+    const resync = () => {
       scheduleRefresh()
       const id = openIdRef.current
-      if (!id) return
-      const cutoff = conversationsRef.current.find(c => c.id === id)?.clearedAt ?? null
-      void db.fetchChatMessages(id).then(rows => {
-        if (openIdRef.current !== id) return
-        const fresh = rows.filter(m => !cutoff || m.createdAt > cutoff)
-        fresh.forEach(row => seenIds.current.add(row.id))
-        setMessages(list => {
-          const map = new Map(list.map(item => [item.id, item]))
-          for (const row of fresh) map.set(row.id, row)
-          return [...map.values()].sort((a, b) => a.createdAt.localeCompare(b.createdAt))
-        })
-      }).catch(() => { /* the thread keeps its last honest state */ })
-    })
-  }, [identity?.id, scheduleRefresh])
+      if (id) void syncOpenThread(id)
+    }
+    const offResume = onAppResume(resync)
+    window.addEventListener('online', resync)
+    return () => {
+      offResume()
+      window.removeEventListener('online', resync)
+    }
+  }, [identity?.id, scheduleRefresh, syncOpenThread])
 
   /* keep the newest message in view — WITHOUT destroying the reader's
      position when older history is prepended (Load earlier / reply jump):
@@ -620,14 +778,18 @@ export default function Chats({
   /* Instagram flows: send / edit / unsend */
   const saveEdit = useCallback(async () => {
     const body = draft.trim()
-    if (!editing || !body || sending) return
+    if (!editing || !body || sending || !openId) return
     setSending(true)
     setThreadError(null)
     try {
-      await db.editChatMessage(editing.id, body)
+      await db.editChatMessage(editing.id, body, openId)
       const at = new Date().toISOString()
-      setMessages(list => list.map(item => item.id === editing.id
-        ? { ...item, body, editedAt: at } : item))
+      setMessages(list => list.map(item => {
+        if (item.id !== editing.id) return item
+        const next = { ...item, body, editedAt: at }
+        realtimeTouchedRef.current.set(item.id, next)
+        return next
+      }))
       setEditing(null)
       setDraft('')
       scheduleRefresh()
@@ -636,20 +798,24 @@ export default function Chats({
     } finally {
       setSending(false)
     }
-  }, [draft, editing, sending, scheduleRefresh])
+  }, [draft, editing, sending, openId, scheduleRefresh])
 
   const unsendMessage = useCallback(async (messageId: string) => {
     setThreadError(null)
     try {
-      await db.unsendChatMessage(messageId)
+      await db.unsendChatMessage(messageId, openId ?? undefined)
       const at = new Date().toISOString()
-      setMessages(list => list.map(item => item.id === messageId
-        ? { ...item, body: '', deletedAt: at, attachments: [], reactions: {} } : item))
+      setMessages(list => list.map(item => {
+        if (item.id !== messageId) return item
+        const next = { ...item, body: '', deletedAt: at, attachments: [], reactions: {}, pinnedAt: null }
+        realtimeTouchedRef.current.set(item.id, next)
+        return next
+      }))
       scheduleRefresh()
     } catch (error) {
       setThreadError(db.friendlyMessage(error))
     }
-  }, [scheduleRefresh])
+  }, [openId, scheduleRefresh])
 
   /* incoming chat requests */
   const respondRequest = useCallback(async (action: 'accept' | 'decline') => {
@@ -852,9 +1018,11 @@ export default function Chats({
       )
       const attachment = await db.uploadChatAttachment(open, file)
       const sent = await db.sendChatMessage(open, '', identity0.id, { attachments: [attachment] })
+      const withName = { ...sent, senderName: identity0?.name ?? 'You' }
+      realtimeTouchedRef.current.set(sent.id, withName)
       if (!seenIds.current.has(sent.id)) {
         seenIds.current.add(sent.id)
-        setMessages(list => [...list, { ...sent, senderName: identity0?.name ?? 'You' }])
+        setMessages(list => [...list, withName])
       }
       setConversations(list => list.map(c => c.id === open
         ? { ...c, lastPreview: `Sent a ${preview.mime.startsWith('audio/mp4') ? 'voice message' : 'voice note'}`, lastSenderId: identity0.id, lastAt: sent.createdAt, lastSeen: false }
@@ -938,9 +1106,11 @@ export default function Chats({
         parentId: replyTo?.id ?? null,
         attachments: pendingAttachments.length ? pendingAttachments : undefined,
       })
+      const withName = { ...sent, senderName: identity?.name ?? 'You' }
+      realtimeTouchedRef.current.set(sent.id, withName)
       if (!seenIds.current.has(sent.id)) {
         seenIds.current.add(sent.id)
-        setMessages(list => [...list, { ...sent, senderName: identity?.name ?? 'You' }])
+        setMessages(list => [...list, withName])
       }
       setDraft('')
       setPendingAttachments([])
@@ -958,12 +1128,17 @@ export default function Chats({
 
   const react = useCallback(async (message: ChatMessage, emoji: string) => {
     try {
-      const nextReactions = await db.toggleChatReaction(message.id, emoji)
-      setMessages(list => list.map(item => item.id === message.id ? { ...item, reactions: nextReactions } : item))
+      const nextReactions = await db.toggleChatReaction(message.id, emoji, openId ?? undefined)
+      setMessages(list => list.map(item => {
+        if (item.id !== message.id) return item
+        const next = { ...item, reactions: nextReactions }
+        realtimeTouchedRef.current.set(item.id, next)
+        return next
+      }))
     } catch (error) {
       setThreadError(db.friendlyMessage(error))
     }
-  }, [])
+  }, [openId])
 
   const forwardTo = useCallback(async (message: ChatMessage, targets: string[]) => {
     if (!targets.length) return
@@ -1086,6 +1261,10 @@ export default function Chats({
     setDetailsError(null)
     try {
       await db.leaveGroup(openId)
+      threadHydratedRef.current = null
+      seenIds.current.clear()
+      realtimeTouchedRef.current.clear()
+      setMessages([])
       setDetailsOpen(false)
       setOpenId(null)
       setMobileThread(false)
@@ -1795,6 +1974,10 @@ export default function Chats({
               if (!openId) return
               setDetailsOpen(false)
               await applyPrefs(openId, 'clear')
+              threadHydratedRef.current = null
+              seenIds.current.clear()
+              realtimeTouchedRef.current.clear()
+              setMessages([])
               voiceTeardownRef.current()
               setOpenId(null)
               setMobileThread(false)
@@ -1809,6 +1992,14 @@ export default function Chats({
 }
 
 /* small helpers at module scope ------------------------------------------------- */
+
+/** Cached rows only fill gaps — a row realtime already delivered is newer. */
+function fillThreadRows(base: ChatMessage[], rows: ChatMessage[]): ChatMessage[] {
+  const known = new Set(base.map(item => item.id))
+  const missing = rows.filter(item => !known.has(item.id))
+  if (!missing.length) return base
+  return [...base, ...missing].sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+}
 
 /** message type → human labeler used by the list preview */
 function lastPreviewFor(message: ChatMessage): string {

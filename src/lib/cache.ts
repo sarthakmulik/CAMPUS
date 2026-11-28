@@ -236,6 +236,22 @@ export async function drop(key: string, scope = 'public'): Promise<void> {
   await idbDelete(k)
 }
 
+/**
+ * Drop every entry whose key starts with `prefix` inside one scope.
+ *
+ * Used after a mutation that makes a cached *collection* wrong: a new post, a
+ * deleted row, a membership change. The next read refetches instead of showing
+ * something the server no longer agrees with.
+ */
+export async function invalidatePrefix(prefix: string, scope = 'public'): Promise<void> {
+  const head = fullKey(prefix, scope)
+  for (const key of [...memory.keys()]) {
+    if (key.startsWith(head)) memory.delete(key)
+  }
+  const keys = await idbKeys()
+  await Promise.all(keys.filter(key => key.startsWith(head)).map(idbDelete))
+}
+
 /** Remove every entry that belongs to one user (called on sign-out). */
 export async function clearScope(scope: string): Promise<void> {
   const prefix = `${VERSION}:${scope}:`

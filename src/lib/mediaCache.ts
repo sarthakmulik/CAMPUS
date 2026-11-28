@@ -145,11 +145,18 @@ export async function cachedMediaUrl(path: string): Promise<string | null> {
   }
 }
 
+const MAX_WARM_BYTES = 8 * 1024 * 1024
+
 /**
  * Fetch an authorized URL and keep the bytes under the object path. Safe to
- * call for every rendered image; duplicates and in-flight work are skipped.
+ * call for every rendered image (and chat voice notes when `allowAudio` is set);
+ * duplicates and in-flight work are skipped.
  */
-export async function warmMedia(path: string, remoteUrl: string): Promise<void> {
+export async function warmMedia(
+  path: string,
+  remoteUrl: string,
+  options: { allowAudio?: boolean; maxBytes?: number } = {},
+): Promise<void> {
   if (!supported() || warming.has(path)) return
   const idx = loadIndex()
   const known = idx[path]
@@ -159,7 +166,9 @@ export async function warmMedia(path: string, remoteUrl: string): Promise<void> 
     const response = await fetch(remoteUrl, { credentials: 'omit' })
     if (!response.ok) return
     const blob = await response.blob()
-    if (!blob.size || !blob.type.startsWith('image/')) return
+    const limit = options.maxBytes ?? MAX_WARM_BYTES
+    const allowedType = blob.type.startsWith('image/') || (options.allowAudio && blob.type.startsWith('audio/'))
+    if (!blob.size || blob.size > limit || !allowedType) return
     const cache = await caches.open(CACHE_NAME)
     await cache.put(cacheRequest(path), new Response(blob, {
       headers: { 'Content-Type': blob.type, 'Content-Length': String(blob.size) },

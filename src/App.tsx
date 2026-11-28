@@ -896,6 +896,7 @@ function CAMPUSApp() {
   // members both get the real feed; when the RPC is missing the sample posts
   // stay on screen behind an honest notice.
   const warmedFeedRef = useRef('')
+  const warmedMemberRef = useRef<string | null>(null)
   /** Which account the current `posts` belong to; a switch must never inherit them. */
   const feedOwnerRef = useRef<string | null>(null)
   const loadFeed = useCallback(async () => {
@@ -964,6 +965,21 @@ function CAMPUSApp() {
   useEffect(() => {
     if (status === 'member' || status === 'visitor') void loadFeed()
   }, [status, user?.id, loadFeed])
+
+  // Warm the member's Chats inbox and own Profile view off the boot path so
+  // the first switch to Chats or Profile renders from memory synchronously.
+  useEffect(() => {
+    if (status !== 'member' || !user?.id || !configured) return
+    if (warmedMemberRef.current === user.id) return
+    warmedMemberRef.current = user.id
+    const uid = user.id
+    const timer = window.setTimeout(() => {
+      void db.fetchConversations().catch(() => {})
+      void db.fetchProfileView(uid).catch(() => {})
+      void db.fetchProfilePosts(uid, 'post', 24).catch(() => {})
+    }, 1500)
+    return () => window.clearTimeout(timer)
+  }, [status, user?.id, configured])
 
   /* real notification badge: the bell only lights when unread rows exist.
      Live updates ride a TARGETED Supabase realtime channel on my own rows:

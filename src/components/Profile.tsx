@@ -5,10 +5,11 @@ import {
 } from 'lucide-react'
 import * as db from '../lib/db'
 import {
-  fetchMutualList, fetchRelation, relationshipExplanation,
-  type MutualPerson, type SocialRelation,
+  fetchCachedRelation, fetchMutualList, peekCachedRelation, readCachedRelation,
+  relationshipExplanation, type MutualPerson, type SocialRelation,
 } from '../lib/socialGraph'
 import { publicWebOrigin } from '../platform/platform'
+import { onAppResume } from '../platform/lifecycle'
 import type { CampusPost, Caps, College, PersonResult, Profile as DbProfile, ProfileStats } from '../lib/db'
 import { friendlyMessage, initialsFor } from '../lib/db'
 import { useSignedMedia } from '../lib/signedMedia'
@@ -37,12 +38,20 @@ type Props = {
 }
 
 export default function Profile({ profileId, myUserId, colleges, isMember, caps, patchProfile, reloadProfile, ownProfile, onMessagePerson, onToggleFollow, onOpenMention, onOpenHashtag, onSignOut, onOpenPost, onCreatePost }: Props) {
-  const [profile, setProfile] = useState<DbProfile | null>(null)
+  // The signed-in member's row is already in memory (AuthProvider), so your own
+  // profile paints on the very first frame instead of waiting for a round trip.
+  const seeded = !profileId || profileId === myUserId ? ownProfile : null
+  const [profile, setProfile] = useState<DbProfile | null>(seeded)
   const [stats, setStats] = useState<ProfileStats | null>(null)
   const [followTab, setFollowTab] = useState<'post' | 'reel'>('post')
   const [posts, setPosts] = useState<CampusPost[]>([])
   const [postsLoading, setPostsLoading] = useState(true)
-  const [loading, setLoading] = useState(true)
+  const [loading, setLoading] = useState(!seeded)
+  /** The profile id currently painted — a switch to a cold profile may show a skeleton. */
+  const paintedRef = useRef<string | null>(seeded ? (profileId ?? myUserId) : null)
+  /** Guards against a slow response for the previous member landing on this one. */
+  const loadSeqRef = useRef(0)
+  const postsSeqRef = useRef(0)
   const [error, setError] = useState<string | null>(null)
   const [following, setFollowing] = useState(false)
   const [followBusy, setFollowBusy] = useState(false)
@@ -72,59 +81,158 @@ export default function Profile({ profileId, myUserId, colleges, isMember, caps,
       setLoading(false)
       return
     }
-    setLoading(true)
+    const id = viewingId
+    const seq = ++loadSeqRef.current
     setError(null)
-    try {
-      const id = viewingId
-      const [p, s] = await Promise.all([
-        db.fetchProfile(id),
-        db.fetchProfileStats(id),
-      ])
-      if (!p) throw new Error('That member could not be found.')
-      setProfile(p)
-      setStats(s)
-    } catch (e) {
-      setError(friendlyMessage(e))
-    } finally {
+    let serverDone = false
+
+    // 1. Paint what this device already knows. A revisit is instant; a cold
+    //    profile keeps the skeleton until the first response arrives.
+    const warm = db.peekProfileView(id)
+    if (warm) {
+      setProfile(warm.profile)
+      setStats(warm.stats)
+      paintedRef.current = id
       setLoading(false)
+    } else if (paintedRef.current !== id) {
+      setProfile(null)
+      setStats(null)
+      setLoading(true)
     }
-  }, [profileId, myUserId, isMember])
+    if (!warm) {
+      void db.readProfileView(id).then(stored => {
+        if (serverDone || seq !== loadSeqRef.current || !stored) return
+        setProfile(stored.profile)
+        setStats(stored.stats)
+        paintedRef.current = id
+        setLoading(false)
+      })
+    }
+
+    // 2. The network always follows and stays authoritative.
+    try {
+      const view = await db.fetchProfileView(id)
+      serverDone = true
+      if (seq !== loadSeqRef.current) return
+      setProfile(view.profile)
+      setStats(view.stats)
+      paintedRef.current = id
+    } catch (e) {
+      serverDone = true
+      if (seq !== loadSeqRef.current) return
+      // A painted cache stays on screen; only a blank screen gets the error.
+      if (paintedRef.current !== id) setError(friendlyMessage(e))
+    } finally {
+      if (seq === loadSeqRef.current) setLoading(false)
+    }
+  }, [profileId, myUserId, isMember, canQuery, viewingId])
 
   useEffect(() => { void load() }, [load])
 
+  // Keep own profile header synced immediately when edited in settings or
+  // refreshed by AuthProvider.
+  useEffect(() => {
+    if (!isSelf || !ownProfile) return
+    setProfile(current => current ? { ...current, ...ownProfile } : ownProfile)
+    paintedRef.current = ownProfile.id
+    setLoading(false)
+  }, [isSelf, ownProfile])
+
   // the viewer follows this member?
   useEffect(() => {
-    setFollowing(false)
-    if (isSelf || !isMember || !myUserId) return
-    void db.isFollowing(myUserId, profileId!).then(setFollowing).catch(() => {})
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    if (isSelf || !isMember || !myUserId || !profileId) { setFollowing(false); return }
+    let cancelled = false
+    let serverDone = false
+    const warm = db.peekProfileFollow(profileId)
+    if (warm !== null) setFollowing(warm)
+    else {
+      setFollowing(false)
+      void db.readProfileFollow(profileId).then(stored => {
+        if (!cancelled && !serverDone && stored !== null) setFollowing(stored)
+      })
+    }
+    void db.fetchProfileFollow(myUserId, profileId)
+      .then(value => { serverDone = true; if (!cancelled) setFollowing(value) })
+      .catch(() => { serverDone = true })
+    return () => { cancelled = true }
   }, [profileId, myUserId, isMember, isSelf])
 
   // the full relation — one server call, and it also carries the mutual count
   // the header shows. A failure leaves the header without chips, never a guess.
   useEffect(() => {
-    setRelation(null)
-    if (!isMember || !profileId || isSelf) return
+    if (!isMember || !profileId || isSelf) { setRelation(null); return }
     let cancelled = false
-    void fetchRelation(profileId)
-      .then(row => { if (!cancelled) setRelation(row) })
-      .catch(() => { /* no relation is an honest state, not an error */ })
+    let serverDone = false
+    const warm = peekCachedRelation(profileId)
+    if (warm !== undefined) setRelation(warm)
+    else {
+      setRelation(null)
+      void readCachedRelation(profileId).then(stored => {
+        if (!cancelled && !serverDone && stored !== undefined) setRelation(stored)
+      })
+    }
+    void fetchCachedRelation(profileId)
+      .then(row => { serverDone = true; if (!cancelled) setRelation(row) })
+      .catch(() => { serverDone = true /* no relation is an honest state, not an error */ })
     return () => { cancelled = true }
   }, [profileId, isMember, isSelf])
 
   // uploads for the active tab (self always sees their own)
-  useEffect(() => {
+  const loadPosts = useCallback(() => {
     if (!profile) return
     const locked = !isSelf && Boolean(profile.is_private) && !following
-    setPostsLoading(true)
-    setPosts([])
-    if (locked) { setPostsLoading(false); return }
-    void db.fetchMemberPosts(profile.id, followTab, 24)
-      .then(rows => setPosts(rows))
-      .catch(e => setError(friendlyMessage(e)))
-      .finally(() => setPostsLoading(false))
+    if (locked) { setPosts([]); setPostsLoading(false); return }
+    const id = profile.id
+    const seq = ++postsSeqRef.current
+    let serverDone = false
+    // Grid first from the device, then the server — same rule as the header.
+    const warm = db.peekProfilePosts(id, followTab, 24)
+    let painted = Boolean(warm)
+    if (warm) {
+      setPosts(warm)
+      setPostsLoading(false)
+    } else {
+      setPosts([])
+      setPostsLoading(true)
+    }
+    const paint = (rows: CampusPost[]) => {
+      if (seq !== postsSeqRef.current) return
+      setPosts(rows)
+      setPostsLoading(false)
+    }
+    if (!warm) {
+      void db.readProfilePosts(id, followTab, 24).then(rows => {
+        if (!serverDone && rows) { painted = true; paint(rows) }
+      })
+    }
+    void db.fetchProfilePosts(id, followTab, 24)
+      .then(rows => { serverDone = true; paint(rows) })
+      .catch(e => {
+        serverDone = true
+        if (seq !== postsSeqRef.current) return
+        // Cached tiles stay usable; only an empty grid reports the failure.
+        if (!painted) setError(friendlyMessage(e))
+        setPostsLoading(false)
+      })
+  }, [profile, isSelf, following, followTab])
+
+  useEffect(() => {
+    loadPosts()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [profile?.id, followTab, following])
+
+  // Revalidate silently when returning to the Android app on a profile screen.
+  useEffect(() => {
+    if (!canQuery) return
+    return onAppResume(() => {
+      void load()
+      loadPosts()
+      if (!isSelf && isMember && myUserId && profileId) {
+        void db.fetchProfileFollow(myUserId, profileId).then(setFollowing).catch(() => {})
+        void fetchCachedRelation(profileId).then(setRelation).catch(() => {})
+      }
+    })
+  }, [canQuery, load, loadPosts, isSelf, isMember, myUserId, profileId])
 
   async function openMemberList(mode: 'followers' | 'following' | 'mutuals') {
     if (!stats || !profile) return

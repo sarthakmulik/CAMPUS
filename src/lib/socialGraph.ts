@@ -1,5 +1,6 @@
 import { supabase } from './supabase'
-import { friendlyMessage } from './db'
+import { friendlyMessage, getCacheScope } from './db'
+import * as clientCache from './cache'
 import { emptyRelation } from './socialGraphCopy'
 
 /**
@@ -132,6 +133,31 @@ export async function fetchMutualList(
     displayName: row.display_name?.trim() || (row.username ? `@${row.username}` : 'Campus student'),
     avatarUrl: row.avatar_url ?? null,
   }))
+}
+
+const RELATION_MAX_AGE = 7 * 24 * 60 * 60_000
+
+function relationKey(otherId: string): string {
+  return `profile:relation:${otherId}`
+}
+
+export function peekCachedRelation(otherId: string): SocialRelation | null | undefined {
+  if (!otherId) return undefined
+  const hit = clientCache.peek<SocialRelation | null>(relationKey(otherId), getCacheScope())
+  return hit ? hit.value : undefined
+}
+
+export async function readCachedRelation(otherId: string): Promise<SocialRelation | null | undefined> {
+  if (!otherId) return undefined
+  const hit = await clientCache.get<SocialRelation | null>(relationKey(otherId), getCacheScope())
+  if (!hit || Date.now() - hit.savedAt > RELATION_MAX_AGE) return undefined
+  return hit.value
+}
+
+export async function fetchCachedRelation(otherId: string): Promise<SocialRelation | null> {
+  const row = await fetchRelation(otherId)
+  void clientCache.set(relationKey(otherId), row, getCacheScope())
+  return row
 }
 
 /** The relation row as an empty relation, for callers that want a full shape. */

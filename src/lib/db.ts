@@ -2,6 +2,8 @@ import { supabase } from './supabase'
 import { compressImage } from './media'
 import { publicWebOrigin } from '../platform/platform'
 import * as clientCache from './cache'
+import { cachedMediaUrl, warmMedia } from './mediaCache'
+import { clearSignedMediaSession } from './signedMedia'
 
 /**
  * Cache namespace for per-user rows. AuthProvider sets this as soon as a
@@ -684,7 +686,157 @@ export function clearCachedProfile(userId: string): void {
 /** Sign-out: the next account on this phone must never see these rows. */
 export async function clearUserCaches(userId: string): Promise<void> {
   clearCachedProfile(userId)
+  attachmentUrlCache.clear()
+  personaCache.clear()
+  clearSignedMediaSession()
+  try { localStorage.removeItem(CHAT_THREAD_INDEX) } catch { /* ignore */ }
   await clientCache.clearScope(userId)
+}
+
+/* -------------------------------------------------------------------------- */
+/* Profile view cache                                                         */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * A profile screen needs two reads (the row and its counters) before it can
+ * paint. Keeping the pair together means a revisit — including a switch back
+ * from Chats or the feed — renders instantly and revalidates behind the UI.
+ *
+ * Scoped to the viewer, not 'public': a member profile is hidden from visitors
+ * by RLS, and a shared phone must not hand one account's cached profile to the
+ * next. Duplicating a row per account is cheap; leaking one is not.
+ */
+export type ProfileView = { profile: Profile; stats: ProfileStats }
+
+const PROFILE_VIEW_MAX_AGE = 7 * 24 * 60 * 60_000
+
+function profileViewKey(id: string): string {
+  return `profile:view:${id}`
+}
+
+function profilePostsKey(id: string, kind: 'post' | 'reel', limit: number): string {
+  return `profile:posts:${id}:${kind}:${limit}`
+}
+
+function profileFollowKey(id: string): string {
+  return `profile:follow:${id}`
+}
+
+/** Synchronous (same session) — the first frame of a revisited profile. */
+export function peekProfileView(id: string): ProfileView | null {
+  if (!id) return null
+  return clientCache.peek<ProfileView>(profileViewKey(id), cacheScope)?.value ?? null
+}
+
+/** Durable copy — survives an app restart. */
+export async function readProfileView(id: string): Promise<ProfileView | null> {
+  if (!id) return null
+  const hit = await clientCache.get<ProfileView>(profileViewKey(id), cacheScope)
+  if (!hit || Date.now() - hit.savedAt > PROFILE_VIEW_MAX_AGE) return null
+  return hit.value
+}
+
+/** Network truth for the screen, written through to the device copy. */
+export async function fetchProfileView(id: string): Promise<ProfileView> {
+  const [profile, stats] = await Promise.all([fetchProfile(id), fetchProfileStats(id)])
+  if (!profile) throw new Error('That member could not be found.')
+  const view = { profile, stats }
+  void clientCache.set(profileViewKey(id), view, cacheScope)
+  return view
+}
+
+/** Keep cached profile header/stats aligned after local edits or follow flips. */
+export function patchCachedProfileView(
+  id: string,
+  mutate: (view: ProfileView) => ProfileView,
+): void {
+  if (!id) return
+  const key = profileViewKey(id)
+  const hot = clientCache.peek<ProfileView>(key, cacheScope)
+  if (hot) {
+    void clientCache.set(key, mutate(hot.value), cacheScope)
+    return
+  }
+  void clientCache.get<ProfileView>(key, cacheScope).then(hit => {
+    if (hit) void clientCache.set(key, mutate(hit.value), cacheScope)
+  })
+}
+
+export function peekProfilePosts(id: string, kind: 'post' | 'reel', limit = 24): CampusPost[] | null {
+  if (!id) return null
+  return clientCache.peek<CampusPost[]>(profilePostsKey(id, kind, limit), cacheScope)?.value ?? null
+}
+
+export async function readProfilePosts(id: string, kind: 'post' | 'reel', limit = 24): Promise<CampusPost[] | null> {
+  if (!id) return null
+  const hit = await clientCache.get<CampusPost[]>(profilePostsKey(id, kind, limit), cacheScope)
+  if (!hit || Date.now() - hit.savedAt > PROFILE_VIEW_MAX_AGE) return null
+  return hit.value
+}
+
+export async function fetchProfilePosts(id: string, kind: 'post' | 'reel', limit = 24): Promise<CampusPost[]> {
+  const rows = await fetchMemberPosts(id, kind, limit)
+  void clientCache.set(profilePostsKey(id, kind, limit), rows, cacheScope)
+  return rows
+}
+
+export function peekProfileFollow(followedId: string): boolean | null {
+  if (!followedId) return null
+  const hit = clientCache.peek<boolean>(profileFollowKey(followedId), cacheScope)
+  return hit ? hit.value : null
+}
+
+export async function readProfileFollow(followedId: string): Promise<boolean | null> {
+  if (!followedId) return null
+  const hit = await clientCache.get<boolean>(profileFollowKey(followedId), cacheScope)
+  if (!hit || Date.now() - hit.savedAt > PROFILE_VIEW_MAX_AGE) return null
+  return hit.value
+}
+
+export async function fetchProfileFollow(followerId: string, followedId: string): Promise<boolean> {
+  const value = await isFollowing(followerId, followedId)
+  void clientCache.set(profileFollowKey(followedId), value, cacheScope)
+  return value
+}
+
+/**
+ * Post writes are patched into the cached feed instead of dropping it: one
+ * deleted or edited row must not cost the next cold start its whole page.
+ */
+async function patchCachedFeed(mutate: (posts: CampusPost[]) => CampusPost[]): Promise<void> {
+  const key = feedKey(50)
+  const hit = await clientCache.get<CampusPost[]>(key, cacheScope)
+  if (!hit) return
+  await clientCache.set(key, mutate(hit.value), cacheScope)
+}
+
+/** A published post is prepended, so the next open already contains it. */
+export function prependCachedPost(post: CampusPost): void {
+  void patchCachedFeed(list => (list.some(item => item.id === post.id) ? list : [post, ...list]))
+}
+
+/** A deleted post must never be painted from cache again — memory or disk. */
+export function removeCachedPost(postId: string): void {
+  void patchCachedFeed(list => list.filter(item => item.id !== postId))
+}
+
+/** Patch one row inside the cached feed after a like/unlike or an edit. */
+export function patchCachedPost(postId: string, patch: Partial<CampusPost>): void {
+  void patchCachedFeed(list => list.map(item => (item.id === postId ? { ...item, ...patch } : item)))
+}
+
+/**
+ * A write that changes a collection's membership (or a row we cannot patch
+ * from here) drops the affected caches so the next read refetches.
+ */
+export function invalidatePostCaches(): void {
+  void clientCache.invalidatePrefix('feed:', cacheScope)
+  invalidateProfilePostCaches()
+}
+
+/** Profile grids are small and cheap to refetch; drop them after any write. */
+export function invalidateProfilePostCaches(): void {
+  void clientCache.invalidatePrefix('profile:posts:', cacheScope)
 }
 
 /**
@@ -775,6 +927,17 @@ export async function saveProfile(
   // device copy so the next cold start does not flash the old name or avatar.
   const cached = readCachedProfile(userId)
   if (cached) writeCachedProfile(userId, { ...cached, ...payload } as unknown as Profile)
+  const academicDirty = 'college_id' in payload || 'campus_id' in payload
+    || 'department_id' in payload || 'academic_program_id' in payload
+    || 'course' in payload || 'department' in payload
+  patchCachedProfileView(userId, view => ({
+    ...view,
+    profile: {
+      ...view.profile,
+      ...payload,
+      ...(academicDirty ? { academic: null } : {}),
+    } as Profile,
+  }))
   return { degraded }
 }
 
@@ -1284,18 +1447,34 @@ export async function blockUser(userId: string, targetId: string): Promise<void>
   if (!supabase) throw new Error('CAMPUS is not connected.')
   const { error } = await supabase.from('user_blocks').insert({ blocker_id: userId, blocked_id: targetId })
   if (error && !/duplicate key|23505/i.test(error.message ?? '')) throw new Error(friendlyMessage(error))
+  dropProfileViews(userId, targetId)
+  void clientCache.drop(profileFollowKey(targetId), cacheScope)
+  void clientCache.drop(`profile:relation:${targetId}`, cacheScope)
+  void clientCache.drop(chatInboxKey(), cacheScope)
+  invalidatePostCaches()
 }
 
 export async function unblockUser(userId: string, targetId: string): Promise<void> {
   if (!supabase) throw new Error('CAMPUS is not connected.')
   const { error } = await supabase.from('user_blocks').delete().eq('blocker_id', userId).eq('blocked_id', targetId)
   if (error) throw new Error(friendlyMessage(error))
+  dropProfileViews(userId, targetId)
+  void clientCache.drop(profileFollowKey(targetId), cacheScope)
+  void clientCache.drop(`profile:relation:${targetId}`, cacheScope)
+  void clientCache.drop(chatInboxKey(), cacheScope)
+  invalidatePostCaches()
 }
 
 export async function setPrivateProfile(userId: string, value: boolean): Promise<void> {
   if (!supabase) throw new Error('CAMPUS is not connected.')
   const { error } = await supabase.from('profiles').update({ is_private: value }).eq('id', userId)
   if (error) throw new Error(friendlyMessage(error))
+  const cached = readCachedProfile(userId)
+  if (cached) writeCachedProfile(userId, { ...cached, is_private: value })
+  patchCachedProfileView(userId, view => ({
+    ...view,
+    profile: { ...view.profile, is_private: value },
+  }))
 }
 
 /** Change the signed-in member's auth password (Supabase auth session). */
@@ -1901,7 +2080,9 @@ export async function fetchConversations(): Promise<ChatSummary[]> {
   if (!supabase) throw new Error('CAMPUS is not connected.')
   const { data, error } = await supabase.rpc('list_conversations')
   if (error) throw new Error(friendlyMessage(error))
-  return ((data ?? []) as Record<string, unknown>[]).map(mapConversationRow)
+  const rows = ((data ?? []) as Record<string, unknown>[]).map(mapConversationRow)
+  void clientCache.set(chatInboxKey(), rows, cacheScope)
+  return rows
 }
 
 /**
@@ -1946,12 +2127,39 @@ export async function followUser(followerId: string, followedId: string): Promis
   // auth.uid(), and a NULL follower would fail that check
   const { error } = await supabase.from('follows').insert({ follower_id: followerId, followed_id: followedId })
   if (error) throw new Error(friendlyMessage(error))
+  void clientCache.set(profileFollowKey(followedId), true, cacheScope)
+  void clientCache.drop(`profile:relation:${followedId}`, cacheScope)
+  patchCachedProfileView(followedId, view => ({
+    ...view,
+    stats: { ...view.stats, followerCount: view.stats.followerCount + 1 },
+  }))
+  patchCachedProfileView(followerId, view => ({
+    ...view,
+    stats: { ...view.stats, followingCount: view.stats.followingCount + 1 },
+  }))
 }
 
 export async function unfollowUser(followedId: string): Promise<void> {
   if (!supabase) throw new Error('CAMPUS is not connected.')
   const { error } = await supabase.from('follows').delete().eq('followed_id', followedId)
   if (error) throw new Error(friendlyMessage(error))
+  void clientCache.set(profileFollowKey(followedId), false, cacheScope)
+  void clientCache.drop(`profile:relation:${followedId}`, cacheScope)
+  patchCachedProfileView(followedId, view => ({
+    ...view,
+    stats: { ...view.stats, followerCount: Math.max(0, view.stats.followerCount - 1) },
+  }))
+  patchCachedProfileView(cacheScope, view => ({
+    ...view,
+    stats: { ...view.stats, followingCount: Math.max(0, view.stats.followingCount - 1) },
+  }))
+}
+
+/** Follower/following counters live in the profile bundle — drop the copies. */
+function dropProfileViews(...ids: string[]): void {
+  for (const id of ids) {
+    if (id) void clientCache.drop(profileViewKey(id), cacheScope)
+  }
 }
 
 /** The people the signed-in member follows (handles list, for feed filters). */
@@ -2071,6 +2279,207 @@ export async function fetchChatMessages(
     .reverse() // chronological order in the thread
 }
 
+/* -------------------------------------------------------------------------- */
+/* Chat caches                                                                */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Chats are the one place where a cache can do real damage: a stale inbox or a
+ * thread that hides a new message is worse than a spinner. So the rule here is
+ * different from the rest of the app:
+ *
+ *   cached rows PAINT first, the network ALWAYS follows, and realtime stays
+ *   authoritative. The cache is a head start, never a source of truth.
+ *
+ * Both caches are scoped to the signed-in account and cleared on sign-out.
+ */
+const CHAT_THREAD_MAX_ROWS = 80
+const CHAT_THREAD_KEEP = 40
+const CHAT_THREAD_INDEX = 'campus.chat.threads.v1'
+
+function chatInboxKey(): string {
+  return 'chat:inbox'
+}
+
+function chatThreadKey(id: string): string {
+  return `chat:thread:${id}`
+}
+
+/** Synchronous inbox read — the first frame of a revisited Chats tab. */
+export function peekChatInbox(): ChatSummary[] | null {
+  return clientCache.peek<ChatSummary[]>(chatInboxKey(), cacheScope)?.value ?? null
+}
+
+export async function readChatInbox(): Promise<ChatSummary[]> {
+  const hit = await clientCache.get<ChatSummary[]>(chatInboxKey(), cacheScope)
+  return hit?.value ?? []
+}
+
+/**
+ * Mirror the live list (which realtime and the component already keep correct)
+ * so switching tabs never shows an empty inbox again.
+ */
+export function writeChatInbox(rows: ChatSummary[]): void {
+  void clientCache.set(chatInboxKey(), rows, cacheScope)
+}
+
+export function peekChatThread(conversationId: string): ChatMessage[] | null {
+  if (!conversationId) return null
+  return clientCache.peek<ChatMessage[]>(chatThreadKey(conversationId), cacheScope)?.value ?? null
+}
+
+export async function readChatThread(conversationId: string): Promise<ChatMessage[]> {
+  if (!conversationId) return []
+  const hit = await clientCache.get<ChatMessage[]>(chatThreadKey(conversationId), cacheScope)
+  return hit?.value ?? []
+}
+
+/** Keep the newest rows only, and retire the oldest threads on the device. */
+export function writeChatThread(conversationId: string, rows: ChatMessage[]): void {
+  if (!conversationId) return
+  void clientCache.set(chatThreadKey(conversationId), rows.slice(-CHAT_THREAD_MAX_ROWS), cacheScope)
+  touchThreadIndex(conversationId)
+}
+
+type ThreadIndexEntry = { id: string; t: number }
+
+function touchThreadIndex(conversationId: string): void {
+  try {
+    const raw = localStorage.getItem(CHAT_THREAD_INDEX)
+    const list = raw ? (JSON.parse(raw) as ThreadIndexEntry[]) : []
+    const next = [{ id: conversationId, t: Date.now() }, ...list.filter(entry => entry.id !== conversationId)]
+    for (const stale of next.slice(CHAT_THREAD_KEEP)) {
+      void clientCache.drop(chatThreadKey(stale.id), cacheScope)
+    }
+    localStorage.setItem(CHAT_THREAD_INDEX, JSON.stringify(next.slice(0, CHAT_THREAD_KEEP)))
+  } catch {
+    /* best effort: a full quota just means no pruning */
+  }
+}
+
+/**
+ * Merge a fresh server page with any older paged messages already on screen and
+ * any realtime/local mutations that arrived while the fetch was in flight.
+ *
+ * Crucially:
+ * - Messages inside the fetched latest window that are absent from `serverPage`
+ *   (and were not touched by realtime during the fetch) are DROPPED so deleted
+ *   or cleared messages never resurrect from cache.
+ * - Messages strictly older than `serverPage[0]` (from "Load earlier") are kept
+ *   when `serverPage.length >= pageSize`, subject to `clearedAt`.
+ */
+export function reconcileChatThreadRows(
+  existing: ChatMessage[],
+  serverPage: ChatMessage[],
+  options: {
+    pageSize?: number
+    clearedAt?: string | null
+    realtimeTouched?: Map<string, ChatMessage>
+  } = {},
+): ChatMessage[] {
+  const pageSize = options.pageSize ?? 40
+  const cutoff = options.clearedAt ?? null
+  const touched = options.realtimeTouched
+  const inWindow = (m: ChatMessage) => !cutoff || m.createdAt > cutoff
+  const serverVisible = serverPage.filter(inWindow)
+  const existingMap = new Map(existing.map(item => [item.id, item]))
+  const map = new Map<string, ChatMessage>()
+
+  if (serverPage.length >= pageSize && serverPage[0]) {
+    const floor = serverPage[0].createdAt
+    for (const item of existing) {
+      if (inWindow(item) && item.createdAt < floor) map.set(item.id, item)
+    }
+  }
+
+  for (const row of serverVisible) {
+    const held = existingMap.get(row.id)
+    const merged = held ? { ...held, ...row } : row
+    const rt = touched?.get(row.id)
+    if (rt) {
+      const rtDeleted = Boolean(rt.deletedAt) && !row.deletedAt
+      const rtNewerEdit = (rt.editedAt ?? '') > (row.editedAt ?? '')
+      map.set(row.id, {
+        ...merged,
+        ...(rtDeleted ? { body: '', deletedAt: rt.deletedAt, deletedBy: rt.deletedBy, attachments: [], reactions: {}, pinnedAt: null } : {}),
+        ...(rtNewerEdit ? { body: rt.body, editedAt: rt.editedAt } : {}),
+      })
+    } else {
+      map.set(row.id, merged)
+    }
+  }
+
+  if (touched) {
+    for (const [id, rt] of touched) {
+      if (!map.has(id) && inWindow(rt)) {
+        const held = existingMap.get(id)
+        map.set(id, held ? { ...held, ...rt } : rt)
+      }
+    }
+  }
+
+  return [...map.values()].sort((a, b) =>
+    a.createdAt === b.createdAt ? (a.id < b.id ? -1 : 1) : a.createdAt.localeCompare(b.createdAt),
+  )
+}
+
+/** First page of a conversation, written through so the next open is instant. */
+export async function fetchChatThreadPage(conversationId: string): Promise<ChatMessage[]> {
+  const rows = await fetchChatMessages(conversationId)
+  const cached = peekChatThread(conversationId) ?? await readChatThread(conversationId)
+  const next = cached.length ? reconcileChatThreadRows(cached, rows) : rows
+  writeChatThread(conversationId, next)
+  return rows
+}
+
+/** Update a cached thread in memory or IDB (only if a cached thread exists). */
+async function patchCachedThread(
+  conversationId: string,
+  mutate: (rows: ChatMessage[]) => ChatMessage[],
+): Promise<void> {
+  if (!conversationId) return
+  const hot = clientCache.peek<ChatMessage[]>(chatThreadKey(conversationId), cacheScope)
+  if (hot) {
+    writeChatThread(conversationId, mutate(hot.value))
+    return
+  }
+  const hit = await clientCache.get<ChatMessage[]>(chatThreadKey(conversationId), cacheScope)
+  if (hit) writeChatThread(conversationId, mutate(hit.value))
+}
+
+/** Update the cached inbox if present (keeps Chats list warm from outside). */
+async function patchCachedChatInbox(mutate: (rows: ChatSummary[]) => ChatSummary[]): Promise<void> {
+  const hot = clientCache.peek<ChatSummary[]>(chatInboxKey(), cacheScope)
+  if (hot) {
+    writeChatInbox(mutate(hot.value))
+    return
+  }
+  const hit = await clientCache.get<ChatSummary[]>(chatInboxKey(), cacheScope)
+  if (hit) writeChatInbox(mutate(hit.value))
+}
+
+/** A just-sent or forwarded message joins the cached thread immediately. */
+function mergeIntoCachedThread(conversationId: string, message: ChatMessage): void {
+  void patchCachedThread(conversationId, list => {
+    const exists = list.some(item => item.id === message.id)
+    return exists
+      ? list.map(item => (item.id === message.id ? { ...item, ...message } : item))
+      : [...list, message]
+  })
+}
+
+/** A cleared conversation must not be repainted from its cached copy. */
+export function dropChatThreadCache(conversationId: string): void {
+  if (!conversationId) return
+  void clientCache.drop(chatThreadKey(conversationId), cacheScope)
+  try {
+    const raw = localStorage.getItem(CHAT_THREAD_INDEX)
+    if (!raw) return
+    const list = (JSON.parse(raw) as ThreadIndexEntry[]).filter(entry => entry.id !== conversationId)
+    localStorage.setItem(CHAT_THREAD_INDEX, JSON.stringify(list))
+  } catch { /* ignore */ }
+}
+
 /**
  * Send one message through the trusted send_chat_message RPC: validates
  * membership, body length, burst limit (8/30s), attachment metadata, reply
@@ -2102,22 +2511,51 @@ export async function sendChatMessage(
   const rows = (data ?? []) as unknown as ChatMessageRow[]
   const row = rows[0]
   if (!row) throw new Error('The message did not come back — reload the chat.')
-  return mapChatMessage(row)
+  const message = mapChatMessage(row)
+  // If this thread has a cached copy (sent from a share sheet or another
+  // screen), keep it current. The open thread is still driven by realtime.
+  mergeIntoCachedThread(conversationId, message)
+  const preview = message.sharedKind
+    ? `Sent a ${message.sharedKind}`
+    : message.attachments.length > 0 && !message.body
+      ? (message.attachments[0].mime.startsWith('image/') ? 'Sent a photo'
+        : message.attachments[0].mime.startsWith('video/') ? 'Sent a video'
+        : message.attachments[0].mime.startsWith('audio/') ? 'Sent a voice message'
+        : `Sent ${message.attachments[0].name}`)
+      : message.body
+  void patchCachedChatInbox(list => list.map(c => c.id === conversationId
+    ? { ...c, lastPreview: preview, lastSenderId: message.senderId, lastAt: message.createdAt, lastSeen: false }
+    : c))
+  return message
 }
 
 /** Edit one of your own sent messages (server rule: sender only, within 24h). */
-export async function editChatMessage(messageId: string, body: string): Promise<string | null> {
+export async function editChatMessage(messageId: string, body: string, conversationId?: string): Promise<string | null> {
   if (!supabase) throw new Error('CAMPUS is not connected.')
   const { data, error } = await supabase.rpc('edit_chat_message', { p_message: messageId, p_body: body })
   if (error) throw new Error(friendlyMessage(error))
+  const editedAt = (data as string | null) ?? new Date().toISOString()
+  if (conversationId) {
+    void patchCachedThread(conversationId, list =>
+      list.map(item => (item.id === messageId ? { ...item, body, editedAt } : item)),
+    )
+  }
   return (data as string | null) ?? null
 }
 
 /** Unsend one of your own messages — the text leaves the DB, a tombstone stays. */
-export async function unsendChatMessage(messageId: string): Promise<string | null> {
+export async function unsendChatMessage(messageId: string, conversationId?: string): Promise<string | null> {
   if (!supabase) throw new Error('CAMPUS is not connected.')
   const { data, error } = await supabase.rpc('unsend_chat_message', { p_message: messageId })
   if (error) throw new Error(friendlyMessage(error))
+  const deletedAt = (data as string | null) ?? new Date().toISOString()
+  if (conversationId) {
+    void patchCachedThread(conversationId, list =>
+      list.map(item => (item.id === messageId
+        ? { ...item, body: '', deletedAt, attachments: [], reactions: {}, pinnedAt: null }
+        : item)),
+    )
+  }
   return (data as string | null) ?? null
 }
 
@@ -2191,27 +2629,55 @@ export async function fetchChatPins(conversationId: string): Promise<ChatMessage
 }
 
 /** Toggle one emoji on one message; returns the message's new reaction map. */
-export async function toggleChatReaction(messageId: string, emoji: string): Promise<Record<string, string[]>> {
+export async function toggleChatReaction(
+  messageId: string,
+  emoji: string,
+  conversationId?: string,
+): Promise<Record<string, string[]>> {
   if (!supabase) throw new Error('CAMPUS is not connected.')
   const { data, error } = await supabase.rpc('toggle_chat_reaction', { p_message: messageId, p_emoji: emoji })
   if (error) throw new Error(friendlyMessage(error))
-  return ((data ?? {}) as Record<string, string[]>) ?? {}
+  const nextReactions = ((data ?? {}) as Record<string, string[]>) ?? {}
+  if (conversationId) {
+    void patchCachedThread(conversationId, list =>
+      list.map(item => (item.id === messageId ? { ...item, reactions: nextReactions } : item)),
+    )
+  }
+  return nextReactions
 }
 
 /** Sender self-removal or community-moderator removal (same tombstone path). */
-export async function removeChatMessage(messageId: string): Promise<string | null> {
+export async function removeChatMessage(messageId: string, conversationId?: string): Promise<string | null> {
   if (!supabase) throw new Error('CAMPUS is not connected.')
   const { data, error } = await supabase.rpc('moderate_delete_chat_message', { p_message: messageId })
   if (error) throw new Error(friendlyMessage(error))
+  const deletedAt = (data as string | null) ?? new Date().toISOString()
+  if (conversationId) {
+    void patchCachedThread(conversationId, list =>
+      list.map(item => (item.id === messageId
+        ? { ...item, body: '', deletedAt, attachments: [], reactions: {}, pinnedAt: null }
+        : item)),
+    )
+  }
   return (data as string | null) ?? null
 }
 
 /** Moderators pin / unpin a message; returns the new pinned_at (or null). */
-export async function setChatMessagePin(messageId: string, pinned: boolean): Promise<string | null> {
+export async function setChatMessagePin(
+  messageId: string,
+  pinned: boolean,
+  conversationId?: string,
+): Promise<string | null> {
   if (!supabase) throw new Error('CAMPUS is not connected.')
   const { data, error } = await supabase.rpc('set_chat_message_pin', { p_message: messageId, p_pinned: pinned })
   if (error) throw new Error(friendlyMessage(error))
-  return (data as string | null) ?? null
+  const pinnedAt = (data as string | null) ?? null
+  if (conversationId) {
+    void patchCachedThread(conversationId, list =>
+      list.map(item => (item.id === messageId ? { ...item, pinnedAt } : item)),
+    )
+  }
+  return pinnedAt
 }
 
 export type MentionTarget = { id: string; username: string; displayName: string; avatarUrl: string | null }
@@ -2276,6 +2742,10 @@ export async function uploadChatAttachment(conversationId: string, file: File): 
 const attachmentUrlCache = new Map<string, { url: string; exp: number }>()
 const ATTACHMENT_URL_TTL_MS = 45 * 60 * 1000 // re-mint before the 60 min expiry
 
+function isCacheableChatAttachment(path: string): boolean {
+  return /\.(jpe?g|png|webp|gif|webm|m4a|mp3|ogg|wav)(\?|$)/i.test(path)
+}
+
 export async function chatAttachmentUrls(paths: string[]): Promise<Record<string, string>> {
   if (!supabase || paths.length === 0) return {}
   const now = Date.now()
@@ -2304,6 +2774,17 @@ export async function chatAttachmentUrls(paths: string[]): Promise<Record<string
       }
     }
   }
+  // Signed URL acts as authorization; once authorized, serve or warm bytes on
+  // disk so chat photos and voice notes stay instant across APK restarts.
+  const cacheable = Object.entries(out).filter(([path]) => isCacheableChatAttachment(path))
+  if (cacheable.length > 0) {
+    await Promise.all(cacheable.map(async ([path, signedUrl]) => {
+      const key = `chat:${path}`
+      const local = await cachedMediaUrl(key)
+      if (local) out[path] = local
+      else void warmMedia(key, signedUrl, { allowAudio: true })
+    }))
+  }
   return out
 }
 
@@ -2319,6 +2800,7 @@ const personaCache = new Map<string, { username: string; name: string; avatar: s
 export function subscribeChatMessages(
   conversationId: string,
   onChange: (message: ChatMessage, type: 'insert' | 'update') => void,
+  onStatus?: (status: string) => void,
 ): () => void {
   if (!supabase) return () => {}
   const client = supabase
@@ -2413,7 +2895,7 @@ export function subscribeChatMessages(
       { event: 'UPDATE', schema: 'public', table: 'chat_messages', filter: `conversation_id=eq.${conversationId}` },
       payload => handle(payload.new as Record<string, unknown>, 'update'),
     )
-    .subscribe()
+    .subscribe(status => { onStatus?.(status) })
   return () => {
     void client.removeChannel(channel)
   }
@@ -2425,7 +2907,10 @@ export function subscribeChatMessages(
  * previews and unread badges without any navigation or polling. The server
  * already applies RLS to deliver only rows you may read.
  */
-export function subscribeChatActivity(onChange: (conversationId: string) => void): () => void {
+export function subscribeChatActivity(
+  onChange: (conversationId: string) => void,
+  onStatus?: (status: string) => void,
+): () => void {
   if (!supabase) return () => {}
   const client = supabase
   const channel = client
@@ -2446,7 +2931,7 @@ export function subscribeChatActivity(onChange: (conversationId: string) => void
         onChange((row?.conversation_id as string) ?? '')
       },
     )
-    .subscribe()
+    .subscribe(status => { onStatus?.(status) })
   return () => {
     void client.removeChannel(channel)
   }
@@ -2498,6 +2983,25 @@ export async function setConversationPrefs(
     p_action: action,
   })
   if (error) throw new Error(friendlyMessage(error))
+  if (action === 'clear') {
+    dropChatThreadCache(conversationId)
+    const now = new Date().toISOString()
+    void patchCachedChatInbox(list => list.map(c => c.id === conversationId
+      ? { ...c, clearedAt: now, lastPreview: null, unread: 0 }
+      : c))
+  } else {
+    void patchCachedChatInbox(list => list.map(c => {
+      if (c.id !== conversationId) return c
+      if (action === 'pin') return { ...c, pinned: true }
+      if (action === 'unpin') return { ...c, pinned: false }
+      if (action === 'mute') return { ...c, muted: true }
+      if (action === 'unmute') return { ...c, muted: false }
+      if (action === 'archive') return { ...c, archived: true }
+      if (action === 'unarchive') return { ...c, archived: false }
+      if (action === 'mark_unread') return { ...c, unread: Math.max(1, c.unread) }
+      return c
+    }))
+  }
 }
 
 export type ConversationMember = {
@@ -2546,6 +3050,8 @@ export async function leaveGroup(conversationId: string): Promise<void> {
   if (!supabase) throw new Error('CAMPUS is not connected.')
   const { error } = await supabase.rpc('leave_group', { p_conversation: conversationId })
   if (error) throw new Error(friendlyMessage(error))
+  dropChatThreadCache(conversationId)
+  void patchCachedChatInbox(list => list.filter(c => c.id !== conversationId))
 }
 
 export async function renameGroup(conversationId: string, title: string): Promise<string | null> {
@@ -2555,7 +3061,13 @@ export async function renameGroup(conversationId: string, title: string): Promis
     p_title: title,
   })
   if (error) throw new Error(friendlyMessage(error))
-  return (data as string | null) ?? null
+  const nextTitle = (data as string | null) ?? null
+  if (nextTitle) {
+    void patchCachedChatInbox(list => list.map(c => c.id === conversationId
+      ? { ...c, title: nextTitle, peerName: nextTitle }
+      : c))
+  }
+  return nextTitle
 }
 
 /**
@@ -2626,7 +3138,9 @@ export async function forwardChatMessage(
   const rows = (data ?? []) as unknown as ChatMessageRow[]
   const row = rows[0]
   if (!row) throw new Error('The message did not come back — reload the chat.')
-  return mapChatMessage(row)
+  const message = mapChatMessage(row)
+  mergeIntoCachedThread(targetConversationId, message)
+  return message
 }
 
 /** Copy ONE chat attachment into another conversation's folder, file by file. */
@@ -2792,6 +3306,10 @@ export async function setProfileVerified(targetId: string, verified: boolean): P
     p_verified: verified,
   })
   if (error) throw new Error(friendlyMessage(error))
+  patchCachedProfileView(targetId, view => ({
+    ...view,
+    profile: { ...view.profile, is_verified: verified },
+  }))
 }
 
 /** Find published posts whose body matches; authors stay hidden if anonymous. */
@@ -3050,7 +3568,7 @@ export async function createPost(input: CreatePostInput): Promise<CampusPost> {
   const name = input.isAnonymous ? 'Anonymous' : input.authorName || 'Student'
   const username = input.isAnonymous ? '' : input.authorUsername
   const kind: PostKind = row.kind === 'confession' || row.kind === 'poll' || row.kind === 'reel' ? row.kind : 'post'
-  return {
+  const created: CampusPost = {
     id: row.id,
     author: name,
     handle: username ? `@${username}` : '',
@@ -3073,6 +3591,10 @@ export async function createPost(input: CreatePostInput): Promise<CampusPost> {
     reposted: false,
     tag: input.isAnonymous ? input.collegeShort : '',
   }
+  // A public post joins the cached feed immediately; a college-only one stays
+  // out of it, because that cache is the public feed's page.
+  if (!audienceEnforced) prependCachedPost(created)
+  return created
 }
 
 /* -------------------------------------------------------------------------- */
@@ -3187,7 +3709,7 @@ export async function createPoll(input: CreatePollInput): Promise<CampusPost> {
   if (!row?.id) throw new Error('The poll server did not return a post id — try again.')
   const name = input.authorName || 'Student'
   const username = input.authorUsername
-  return {
+  const created: CampusPost = {
     id: row.id,
     author: name,
     handle: username ? `@${username}` : '',
@@ -3211,6 +3733,8 @@ export async function createPoll(input: CreatePollInput): Promise<CampusPost> {
     poll: undefined,
     audience: input.audience === 'college' ? 'college' : 'public',
   }
+  if (created.audience !== 'college') prependCachedPost(created)
+  return created
 }
 
 /** hydrate + merge a poll map into posts; failed lookups mark `poll: null` */
@@ -3278,6 +3802,9 @@ export async function toggleLike(postId: string, userId: string, liked: boolean)
     const { error } = await supabase.from('post_likes').delete().eq('user_id', userId).eq('post_id', postId)
     if (error) throw new Error(friendlyMessage(error))
   }
+  // The server accepted the change; mirror it into the cached feed so the next
+  // cold start does not show the old heart.
+  patchCachedPost(postId, { liked })
 }
 
 /* -------------------------------------------------------------------------- */
@@ -3499,6 +4026,9 @@ export async function updatePost(
     .single()
   if (error) throw new Error(friendlyMessage(error))
   if (!data) throw new Error('CAMPUS could not save your edit. You can only edit your own posts.')
+  // Edited bodies must not survive in a cached page or profile grid.
+  patchCachedPost(postId, { body, editedAt: data.edited_at ?? null })
+  invalidateProfilePostCaches()
   return data.edited_at ?? null
 }
 
@@ -3517,6 +4047,10 @@ export async function deletePost(postId: string): Promise<void> {
   if (!data || data.length === 0) {
     throw new Error('CAMPUS could not delete that post. You can only delete your own posts.')
   }
+  // Gone from the server means gone from the device too: a deleted post must
+  // never be painted from cache, on this launch or the next one.
+  removeCachedPost(postId)
+  invalidateProfilePostCaches()
 }
 
 /* -------------------------------------------------------------------------- */
