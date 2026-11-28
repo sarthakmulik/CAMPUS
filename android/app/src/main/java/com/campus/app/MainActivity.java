@@ -124,6 +124,12 @@ public class MainActivity extends BridgeActivity {
     private void dismissSourceNotification(Intent intent) {
         Uri data = intent == null ? null : intent.getData();
         if (data == null) return;
+        if ("chat".equalsIgnoreCase(data.getHost())) {
+            String chatPath = data.getPath();
+            if (chatPath != null && chatPath.length() > 1) {
+                CampusMessagingService.clearChatHistory(chatPath.substring(1));
+            }
+        }
         String nid = data.getQueryParameter("nid");
         if (nid == null || nid.isEmpty()) return;
         String tag = data.getQueryParameter("tag");

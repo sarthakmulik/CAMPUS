@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useOverlayBackGuard } from '../lib/navHistory'
 import {
-  ArrowLeft, Bell, BellOff, Camera, Check, ChevronsDown, Download, FileText, Heart,
+  ArrowLeft, Bell, BellOff, Camera, Check, ChevronsDown, CornerUpLeft, Download, Eye, EyeOff, FileText, Heart,
   MessageCircle, Mic, MoreHorizontal, Paperclip, Pause, Pencil, Play, Plus, Search, Send,
   Square, Trash2, Users, X,
 } from 'lucide-react'
@@ -132,8 +132,9 @@ export default function Chats({
   const [confirmAsk, setConfirmAsk] = useState<ConfirmKind | null>(null)
   /* camera capture & full-screen media lightbox */
   const [cameraOpen, setCameraOpen] = useState(false)
-  const [lightbox, setLightbox] = useState<{ url: string; name: string; senderName?: string; createdAt?: string } | null>(null)
+  const [lightbox, setLightbox] = useState<{ url: string; name: string; senderName?: string; createdAt?: string; viewOnce?: boolean } | null>(null)
   const [lightboxZoomed, setLightboxZoomed] = useState(false)
+  const [viewOnceReceipts, setViewOnceReceipts] = useState<Record<string, string>>({})
   /* keyboard + scroll-to-latest + desktop drag/drop */
   const [kbOpen, setKbOpen] = useState(false)
   const [scrolledUp, setScrolledUp] = useState(false)
@@ -444,6 +445,9 @@ export default function Chats({
       }
       void db.markConversationRead(conversationId, identity?.id)
       setConversations(list => list.map(c => c.id === conversationId ? { ...c, unread: 0 } : c))
+      void db.fetchViewOnceReceipts(conversationId).then(r => {
+        if (openIdRef.current === conversationId) setViewOnceReceipts(r)
+      }).catch(() => undefined)
     } catch (error) {
       serverDone = true
       if (!isCurrent() || openIdRef.current !== conversationId) return
@@ -474,6 +478,9 @@ export default function Chats({
       })
       db.writeChatThread(conversationId, nextSnapshot)
       threadHydratedRef.current = conversationId
+      void db.fetchViewOnceReceipts(conversationId).then(r => {
+        if (openIdRef.current === conversationId) setViewOnceReceipts(r)
+      }).catch(() => undefined)
     } catch { /* the thread keeps its last honest state */ }
   }, [])
 
@@ -653,9 +660,11 @@ export default function Chats({
     }
     const offResume = onAppResume(resync)
     window.addEventListener('online', resync)
+    window.addEventListener('campus:chat-updated', resync)
     return () => {
       offResume()
       window.removeEventListener('online', resync)
+      window.removeEventListener('campus:chat-updated', resync)
     }
   }, [identity?.id, scheduleRefresh, syncOpenThread])
 
@@ -945,8 +954,8 @@ export default function Chats({
     void kind
   }, [openId, pendingAttachments.length])
 
-  /** Direct camera capture -> upload & send immediately (+ optional caption). */
-  const sendCapturedPhoto = useCallback(async (file: File, caption: string) => {
+  /** Direct camera capture -> upload & send immediately (+ optional caption & view-once). */
+  const sendCapturedPhoto = useCallback(async (file: File, caption: string, viewOnce: boolean) => {
     if (!openId || !identity) return
     if (openStatus === 'unknown' || openStatus === 'declined' || (openStatus === 'pending' && !openMine) || myPendingUsed) {
       throw new Error('This conversation is closed for sending right now.')
@@ -956,7 +965,7 @@ export default function Chats({
     sendingRef.current = true
     setSending(true)
     try {
-      const attachment = await db.uploadChatAttachment(openId, file)
+      const attachment = await db.uploadChatAttachment(openId, file, { viewOnce })
       const sent = await db.sendChatMessage(openId, caption.trim(), identity.id, {
         parentId: replyTo?.id ?? null,
         attachments: [attachment],
@@ -981,9 +990,21 @@ export default function Chats({
     }
   }, [openId, identity, openStatus, openMine, myPendingUsed, replyTo])
 
-  const attachCapturedPhoto = useCallback(async (file: File) => {
-    await handleFiles([file], 'media')
-  }, [handleFiles])
+  const attachCapturedPhoto = useCallback(async (file: File, viewOnce: boolean) => {
+    if (!openId) return
+    setThreadError(null)
+    if (pendingAttachments.length >= 4) { setThreadError('A message can carry at most 4 attachments.'); return }
+    setUploadingName(file.name)
+    try {
+      const attachment = await db.uploadChatAttachment(openId, file, { viewOnce })
+      setPendingAttachments(list => [...list, attachment])
+    } catch (error) {
+      setThreadError(db.friendlyMessage(error))
+      throw error
+    } finally {
+      setUploadingName(null)
+    }
+  }, [openId, pendingAttachments.length])
 
   /* --------------------------------------------------------------- */
   /* voice note lifecycle: mic → recording → preview → upload/send     */
@@ -1784,6 +1805,27 @@ export default function Chats({
                       setLightboxZoomed(false)
                       setLightbox({ url: info.url, name: info.name, senderName: message.senderName, createdAt: message.createdAt })
                     }}
+                    viewOnceReceipts={viewOnceReceipts}
+                    onOpenViewOnce={async (msg, att) => {
+                      try {
+                        const url = await db.openViewOnceAttachment(msg.id, att.path)
+                        const key = `${msg.id}:${att.path}`
+                        setViewOnceReceipts(cur => ({ ...cur, [key]: new Date().toISOString() }))
+                        setLightboxZoomed(false)
+                        setLightbox({
+                          url,
+                          name: att.name,
+                          senderName: msg.senderName,
+                          createdAt: msg.createdAt,
+                          viewOnce: true,
+                        })
+                      } catch (err) {
+                        setThreadError(db.friendlyMessage(err))
+                        if (openId) {
+                          void db.fetchViewOnceReceipts(openId).then(setViewOnceReceipts).catch(() => undefined)
+                        }
+                      }
+                    }}
                     onForward={m => setForwardFor(m)}
                     onEdit={(m) => { setEditing({ id: m.id, original: m.body }); setDraft(m.body); setActionsFor(null) }}
                     onUnsend={(id) => { setActionsFor(null); setConfirmAsk({ kind: 'unsend', messageId: id }) }}
@@ -1872,11 +1914,12 @@ export default function Chats({
                 <div className="chat-attach-strip" aria-label="Attachments to send">
                   {pendingAttachments.map(att => (
                     <span key={att.path} className={`chat-attach-chip ${att.mime.startsWith('image/') ? 'image' : att.mime.startsWith('audio/') ? 'audio' : att.mime.startsWith('video/') ? 'video' : 'file'}`}>
-                      {att.mime.startsWith('image/') ? <span className="ch-icon" aria-hidden="true">🖼️</span>
+                      {att.viewOnce ? <EyeOff size={12}/>
+                        : att.mime.startsWith('image/') ? <span className="ch-icon" aria-hidden="true">🖼️</span>
                         : att.mime.startsWith('video/') ? <Play size={12}/>
                         : att.mime.startsWith('audio/') ? <Mic size={12}/>
                         : <FileText size={12}/>}
-                      <small>{att.name}</small>
+                      <small>{att.viewOnce ? `1× ${att.name}` : att.name}</small>
                       <button onClick={() => setPendingAttachments(list => list.filter(a => a.path !== att.path))} aria-label={`Remove ${att.name}`}><X size={12}/></button>
                     </span>
                   ))}
@@ -2206,15 +2249,19 @@ export default function Chats({
               {lightbox.createdAt && <small>{relativeTime(lightbox.createdAt)}</small>}
             </div>
             <div className="chat-lightbox-actions">
-              <a
-                className="chat-lightbox-btn"
-                href={lightbox.url}
-                download={lightbox.name || 'photo.jpg'}
-                aria-label="Download photo"
-                title="Download"
-              >
-                <Download size={18} />
-              </a>
+              {lightbox.viewOnce ? (
+                <span className="chat-lightbox-once-pill"><EyeOff size={13} /> 1× View once</span>
+              ) : (
+                <a
+                  className="chat-lightbox-btn"
+                  href={lightbox.url}
+                  download={lightbox.name || 'photo.jpg'}
+                  aria-label="Download photo"
+                  title="Download"
+                >
+                  <Download size={18} />
+                </a>
+              )}
               <button
                 type="button"
                 className="chat-lightbox-btn"
@@ -2254,8 +2301,10 @@ function lastPreviewFor(message: ChatMessage): string {
   if (message.deletedAt) return 'Message unsent'
   if (message.isSystem) return message.body
   if (message.sharedKind) return `Sent a ${message.sharedKind}`
-  const mime = message.attachments[0]?.mime ?? ''
+  const att0 = message.attachments[0]
+  const mime = att0?.mime ?? ''
   if (message.attachments.length > 0 && !message.body) {
+    if (att0?.viewOnce || att0?.view_once) return 'Sent a view-once photo'
     if (mime.startsWith('image/')) return 'Sent a photo'
     if (mime.startsWith('video/')) return 'Sent a video'
     if (mime.startsWith('audio/')) return 'Sent a voice message'
@@ -2290,6 +2339,8 @@ function BubbleRow({
   onReact,
   onDoubleTapHeart,
   onOpenImage,
+  viewOnceReceipts,
+  onOpenViewOnce,
   onForward,
   onEdit,
   onUnsend,
@@ -2315,6 +2366,8 @@ function BubbleRow({
   onReact: (message: ChatMessage, emoji: string) => Promise<void>
   onDoubleTapHeart?: (message: ChatMessage) => void
   onOpenImage?: (info: { url: string; name: string }) => void
+  viewOnceReceipts?: Record<string, string>
+  onOpenViewOnce?: (message: ChatMessage, attachment: ChatAttachment) => Promise<void>
   onForward: (message: ChatMessage) => void
   onEdit: (message: ChatMessage) => void
   onUnsend: (id: string) => void
@@ -2370,14 +2423,28 @@ function BubbleRow({
       if (!longPress.current.moved) onOpenContextMenu(message.id)
     }, 480)
   }
+  const [swipeDx, setSwipeDx] = useState(0)
+  const [openingOnce, setOpeningOnce] = useState<string | null>(null)
   const cancelLongPress = () => {
     if (longPress.current.timer) { window.clearTimeout(longPress.current.timer); longPress.current.timer = null }
+    if (!system && !message.deletedAt && swipeDx >= 46) {
+      tapHaptic(8)
+      onReply(message)
+    }
+    if (swipeDx !== 0) setSwipeDx(0)
   }
   const onTouchMove = (event: React.TouchEvent) => {
     const touch = event.touches[0]
-    if (touch && Math.abs(touch.clientX - longPress.current.x) + Math.abs(touch.clientY - longPress.current.y) > 10) {
-      cancelLongPress()
+    if (!touch) return
+    const dx = touch.clientX - longPress.current.x
+    const dy = touch.clientY - longPress.current.y
+    if (Math.abs(dx) + Math.abs(dy) > 10) {
+      if (longPress.current.timer) { window.clearTimeout(longPress.current.timer); longPress.current.timer = null }
       longPress.current.moved = true
+    }
+    // Swipe right on a bubble -> reply gesture
+    if (!system && !message.deletedAt && dx > 12 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+      setSwipeDx(Math.min(60, dx - 12))
     }
   }
 
@@ -2399,19 +2466,26 @@ function BubbleRow({
   const reactionRows = Object.entries(message.reactions ?? {}).filter(([, ids]) => ids.length > 0)
 
   const receiveVoice = message.attachments.filter(a => a.mime.startsWith('audio/'))
-  const images = message.attachments.filter(a => a.mime.startsWith('image/'))
-  const videos = message.attachments.filter(a => a.mime.startsWith('video/'))
-  const files = message.attachments.filter(a => !a.mime.startsWith('image/') && !a.mime.startsWith('video/') && !a.mime.startsWith('audio/'))
+  const viewOnceAttachments = message.attachments.filter(a => a.viewOnce || a.view_once)
+  const images = message.attachments.filter(a => !(a.viewOnce || a.view_once) && a.mime.startsWith('image/'))
+  const videos = message.attachments.filter(a => !(a.viewOnce || a.view_once) && a.mime.startsWith('video/'))
+  const files = message.attachments.filter(a => !(a.viewOnce || a.view_once) && !a.mime.startsWith('image/') && !a.mime.startsWith('video/') && !a.mime.startsWith('audio/'))
 
   return (
     <div
       ref={rowRef}
-      className={`chat-bubble-row ${mine ? 'mine' : 'theirs'} ${highlightId === message.id ? 'highlighted' : ''}`}
+      className={`chat-bubble-row ${mine ? 'mine' : 'theirs'} ${highlightId === message.id ? 'highlighted' : ''}${swipeDx > 0 ? ' swiping-reply' : ''}`}
+      style={swipeDx > 0 ? { transform: `translateX(${swipeDx}px)` } : undefined}
       onTouchStart={startLongPress}
       onTouchMove={onTouchMove}
       onTouchEnd={cancelLongPress}
       onTouchCancel={cancelLongPress}
     >
+      {swipeDx >= 26 && (
+        <span className="chat-swipe-reply-badge" aria-hidden="true">
+          <CornerUpLeft size={13} />
+        </span>
+      )}
       {!mine && <span className="avatar small">{initialsFor(message.senderName, '')}</span>}
 
       {mine && hasMenu && (
@@ -2498,6 +2572,41 @@ function BubbleRow({
                 onOpen={onOpenShared}
               />
             ) : null}
+
+            {viewOnceAttachments.map(att => {
+              const receipt = viewOnceReceipts?.[`${message.id}:${att.path}`]
+              const opened = Boolean(receipt)
+              if (mine) {
+                return (
+                  <div key={att.path} className={`chat-view-once-pill${opened ? ' opened' : ''}`}>
+                    {opened ? <Eye size={15}/> : <EyeOff size={15}/>}
+                    <div>
+                      <b>1× Photo</b>
+                      <small>{opened ? 'Opened' : 'Sent · View once'}</small>
+                    </div>
+                  </div>
+                )
+              }
+              return (
+                <button
+                  key={att.path}
+                  type="button"
+                  className={`chat-view-once-pill${opened ? ' opened' : ''}`}
+                  disabled={opened || openingOnce === att.path}
+                  onClick={() => {
+                    if (opened || !onOpenViewOnce) return
+                    setOpeningOnce(att.path)
+                    void onOpenViewOnce(message, att).finally(() => setOpeningOnce(null))
+                  }}
+                >
+                  {opened ? <Eye size={15}/> : <EyeOff size={15}/>}
+                  <div>
+                    <b>{opened ? 'Opened' : (openingOnce === att.path ? 'Opening…' : 'View photo (1×)')}</b>
+                    <small>{opened ? 'View-once photo expired' : 'Tap to open once'}</small>
+                  </div>
+                </button>
+              )
+            })}
 
             {images.length > 0 && (
               <div className={`chat-att-grid count-${Math.min(images.length, 4)}`}>
@@ -2773,6 +2882,13 @@ function VoiceBubble({ attachment }: { attachment: ChatAttachment }) {
   const [fraction, setFraction] = useState(0)
   const [duration, setDuration] = useState<number | null>(null)
   const [wave, setWave] = useState<number[] | null>(null)
+  const [rate, setRate] = useState<1 | 1.5 | 2>(1)
+
+  const cycleRate = () => {
+    const next: 1 | 1.5 | 2 = rate === 1 ? 1.5 : rate === 1.5 ? 2 : 1
+    setRate(next)
+    if (audioRef.current) audioRef.current.playbackRate = next
+  }
 
   useEffect(() => {
     let alive = true
@@ -2858,12 +2974,21 @@ function VoiceBubble({ attachment }: { attachment: ChatAttachment }) {
           : <span className="chat-voice-track"><i style={{ width: `${Math.round(fraction * 100)}%` }}/></span>}
       </button>
       <small>{voiceDurationLabel(duration ?? undefined)}</small>
+      <button
+        type="button"
+        className="chat-voice-speed"
+        aria-label={`Playback speed ${rate}x`}
+        onClick={cycleRate}
+      >
+        {rate}×
+      </button>
       <audio
         ref={audioRef}
         src={src}
         preload="metadata"
         onPlay={event => {
           const audio = event.currentTarget
+          audio.playbackRate = rate
           pauseOtherVoices(audio)
           setPlaying(true)
           void ensureDuration()

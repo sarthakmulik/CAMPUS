@@ -9,12 +9,12 @@ import androidx.core.app.NotificationManagerCompat;
 import androidx.core.app.RemoteInput;
 
 /**
- * Inline chat reply from the notification shade. Manifest-registered, so it
- * runs even when the CAMPUS process was dead. It clears the notification and
- * hands the typed text to the app through the same campus:// deep link the
- * notification system already routes — the webview then sends the message
- * under the user's own Supabase session, so credentials never leave the app
- * layer.
+ * Handles inline notification actions for Chats:
+ *  - Inline Reply (RemoteInput)
+ *  - ❤️ Like on the incoming message
+ *  - Mark Read
+ * Clears the stacked notification & delegates through the authenticated
+ * campus:// deep link so all actions stay RLS-enforced under the user session.
  */
 public class ReplyReceiver extends BroadcastReceiver {
 
@@ -23,36 +23,52 @@ public class ReplyReceiver extends BroadcastReceiver {
         NotificationManagerCompat manager = NotificationManagerCompat.from(context);
         String nid = intent.getStringExtra("nid");
         String tag = intent.getStringExtra("tag");
-        if (nid != null && !nid.isEmpty()) {
-            try {
-                manager.cancel(tag == null || tag.isEmpty() ? "campus" : tag, nid.hashCode());
-            } catch (SecurityException ignored) {
-            }
-        }
-
-        Bundle results = RemoteInput.getResultsFromIntent(intent);
-        CharSequence text = results == null
-                ? null
-                : results.getCharSequence(CampusMessagingService.KEY_REPLY_TEXT);
         String chat = intent.getStringExtra("chat");
-        if (text == null || text.toString().trim().isEmpty()
-                || chat == null || !chat.matches("(?i)[0-9a-f-]{32,36}")) {
+        int notifId = intent.getIntExtra("notif_id", 0);
+
+        String resolvedTag = (tag == null || tag.isEmpty()) ? "campus" : tag;
+        int cancelId = notifId != 0
+                ? notifId
+                : (nid != null && !nid.isEmpty() ? nid.hashCode() : resolvedTag.hashCode());
+        try {
+            manager.cancel(resolvedTag, cancelId);
+        } catch (SecurityException ignored) {
+        }
+        CampusMessagingService.clearChatHistory(chat);
+
+        if (chat == null || !chat.matches("(?i)[0-9a-f-]{32,36}")) {
             return;
         }
 
-        Uri uri = new Uri.Builder()
+        String action = intent.getAction();
+        Uri.Builder builder = new Uri.Builder()
                 .scheme("campus")
                 .authority("chat")
-                .appendPath(chat)
-                .appendQueryParameter("send", text.toString())
-                .build();
-        Intent open = new Intent(Intent.ACTION_VIEW, uri);
+                .appendPath(chat);
+
+        if (CampusMessagingService.ACTION_LIKE_CHAT.equals(action)) {
+            String messageId = intent.getStringExtra("message_id");
+            if (messageId == null || !messageId.matches("(?i)[0-9a-f-]{32,36}")) return;
+            builder.appendQueryParameter("like_msg", messageId);
+        } else if (CampusMessagingService.ACTION_MARK_READ.equals(action)) {
+            builder.appendQueryParameter("read", "1");
+        } else {
+            Bundle results = RemoteInput.getResultsFromIntent(intent);
+            CharSequence text = results == null
+                    ? null
+                    : results.getCharSequence(CampusMessagingService.KEY_REPLY_TEXT);
+            if (text == null || text.toString().trim().isEmpty()) {
+                return;
+            }
+            builder.appendQueryParameter("send", text.toString());
+        }
+
+        Intent open = new Intent(Intent.ACTION_VIEW, builder.build());
         open.setPackage(context.getPackageName());
         open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         try {
             context.startActivity(open);
         } catch (Exception ignored) {
-            // app cannot launch right now; the user can reply from the chat
         }
     }
 }

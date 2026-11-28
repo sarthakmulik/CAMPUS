@@ -1912,7 +1912,14 @@ export type ChatSummary = {
   clearedAt: string | null
 }
 
-export type ChatAttachment = { path: string; name: string; mime: string; size: number }
+export type ChatAttachment = {
+  path: string
+  name: string
+  mime: string
+  size: number
+  viewOnce?: boolean
+  view_once?: boolean
+}
 
 /** The kind of CAMPUS content a message can REFERENCE (never duplicate). */
 export type ChatSharedKind = 'reel' | 'post' | 'profile' | 'listing' | 'event'
@@ -2008,7 +2015,12 @@ export function mapChatMessage(row: ChatMessageRow): ChatMessage {
     parentMessageId: row.parent_message_id ?? null,
     parentAuthorName: row.parent_author_name ?? null,
     parentExcerpt: row.parent_excerpt ?? null,
-    attachments: unsent ? [] : (row.attachments ?? []),
+    attachments: unsent
+      ? []
+      : ((row.attachments ?? []) as ChatAttachment[]).map(a => ({
+          ...a,
+          viewOnce: Boolean(a.viewOnce || a.view_once),
+        })),
     reactions: unsent ? {} : (row.reactions ?? {}),
     pinnedAt: row.pinned_at ?? null,
     replyCount: Number(row.reply_count ?? 0),
@@ -2499,7 +2511,15 @@ export async function sendChatMessage(
     p_conversation: conversationId,
     p_body: body,
     p_parent_id: options.parentId ?? null,
-    p_attachments: options.attachments?.length ? options.attachments : null,
+    p_attachments: options.attachments?.length
+      ? options.attachments.map(a => ({
+          path: a.path,
+          name: a.name,
+          mime: a.mime,
+          size: a.size,
+          ...(a.viewOnce || a.view_once ? { view_once: true } : {}),
+        }))
+      : null,
     p_shared_kind: options.sharedKind ?? null,
     p_shared_id: options.sharedId ?? null,
   })
@@ -2514,7 +2534,9 @@ export async function sendChatMessage(
   const preview = message.sharedKind
     ? `Sent a ${message.sharedKind}`
     : message.attachments.length > 0 && !message.body
-      ? (message.attachments[0].mime.startsWith('image/') ? 'Sent a photo'
+      ? ((message.attachments[0].viewOnce || message.attachments[0].view_once)
+        ? 'Sent a view-once photo'
+        : message.attachments[0].mime.startsWith('image/') ? 'Sent a photo'
         : message.attachments[0].mime.startsWith('video/') ? 'Sent a video'
         : message.attachments[0].mime.startsWith('audio/') ? 'Sent a voice message'
         : `Sent ${message.attachments[0].name}`)
@@ -2710,7 +2732,11 @@ const CHAT_ATTACHMENT_MIMES = new Set([
 
 /** Upload one chat attachment to the PRIVATE chat-media bucket, inside this
  *  conversation's own folder. Throws with honest reasons before any upload. */
-export async function uploadChatAttachment(conversationId: string, file: File): Promise<ChatAttachment> {
+export async function uploadChatAttachment(
+  conversationId: string,
+  file: File,
+  options: { viewOnce?: boolean } = {},
+): Promise<ChatAttachment> {
   if (!supabase) throw new Error('CAMPUS is not connected.')
   if (!CHAT_ATTACHMENT_MIMES.has(file.type)) throw new Error('That file type is not supported.')
   if (file.size <= 0) throw new Error('That file is empty.')
@@ -2728,7 +2754,40 @@ export async function uploadChatAttachment(conversationId: string, file: File): 
   const path = `${conversationId}/${Date.now()}-${random}${ext}`
   const { error } = await supabase.storage.from('chat-media').upload(path, payload, { cacheControl: '3600' })
   if (error) throw new Error(friendlyMessage(error))
-  return { path, name: file.name.slice(0, 180), mime: payload.type, size: payload.size }
+  return {
+    path,
+    name: file.name.slice(0, 180),
+    mime: payload.type,
+    size: payload.size,
+    ...(options.viewOnce ? { viewOnce: true } : {}),
+  }
+}
+
+/** Open a single-view attachment cleanly (records receipt server-side first,
+ *  mints a 60s ephemeral URL, and skips local blob/URL caches). */
+export async function openViewOnceAttachment(messageId: string, path: string): Promise<string> {
+  if (!supabase) throw new Error('CAMPUS is not connected.')
+  const { error: rpcErr } = await supabase.rpc('open_view_once_attachment', {
+    p_message_id: messageId,
+    p_path: path,
+  })
+  if (rpcErr) throw new Error(friendlyMessage(rpcErr))
+  const { data, error } = await supabase.storage.from('chat-media').createSignedUrl(path, 60)
+  if (error || !data?.signedUrl) throw new Error('Could not open this view-once photo.')
+  return data.signedUrl
+}
+
+export async function fetchViewOnceReceipts(conversationId: string): Promise<Record<string, string>> {
+  if (!supabase) return {}
+  const { data, error } = await supabase.rpc('fetch_view_once_receipts', {
+    p_conversation: conversationId,
+  })
+  if (error || !Array.isArray(data)) return {}
+  const map: Record<string, string> = {}
+  for (const row of data as Array<{ message_id: string; path: string; opened_at: string }>) {
+    map[`${row.message_id}:${row.path}`] = row.opened_at
+  }
+  return map
 }
 
 /** Short-lived signed URLs for private chat attachments (1 hour).

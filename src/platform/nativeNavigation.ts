@@ -1,6 +1,8 @@
 import { App as CapacitorApp } from '@capacitor/app'
 import * as navHistory from '../lib/navHistory'
-import { currentAuthUserId, sendChatMessage, toggleCommentLike } from '../lib/db'
+import {
+  currentAuthUserId, markConversationRead, sendChatMessage, toggleChatReaction, toggleCommentLike,
+} from '../lib/db'
 import { isNativeApp, publicWebOrigin } from './platform'
 
 /**
@@ -70,24 +72,34 @@ const UUID_LIKE = /^[0-9a-f-]{32,36}$/i
 function runPushAction(url: URL): void {
   const send = url.searchParams.get('send')
   const like = url.searchParams.get('like')
+  const likeMsg = url.searchParams.get('like_msg')
+  const markRead = url.searchParams.get('read') === '1'
   const chatId = url.hostname.toLowerCase() === 'chat' ? url.pathname.replace(/^\//, '') : ''
-  if (!send && !like) return
+  if (!send && !like && !likeMsg && !markRead) return
   void (async () => {
     try {
+      // Cold launch may race session restore — wait briefly for auth token
+      let me = await currentAuthUserId()
+      for (let i = 0; i < 6 && !me; i++) {
+        await new Promise(resolve => setTimeout(resolve, 600))
+        me = await currentAuthUserId()
+      }
+      if (!me) return
+
       if (send && chatId && UUID_LIKE.test(chatId)) {
-        // A cold start can beat session restore — a few spaced retries cover it
-        for (let attempt = 0; attempt < 3; attempt++) {
-          try {
-            await sendChatMessage(chatId, send.slice(0, 2000), '')
-            return
-          } catch (error) {
-            if (attempt === 2) throw error
-            await new Promise(resolve => setTimeout(resolve, 900))
-          }
+        await sendChatMessage(chatId, send.slice(0, 2000), me)
+        window.dispatchEvent(new CustomEvent('campus:chat-updated', { detail: { chatId } }))
+      } else if (likeMsg && UUID_LIKE.test(likeMsg)) {
+        await toggleChatReaction(likeMsg, '❤️', chatId && UUID_LIKE.test(chatId) ? chatId : undefined)
+        if (chatId) {
+          await markConversationRead(chatId, me).catch(() => undefined)
+          window.dispatchEvent(new CustomEvent('campus:chat-updated', { detail: { chatId } }))
         }
+      } else if (markRead && chatId && UUID_LIKE.test(chatId)) {
+        await markConversationRead(chatId, me)
+        window.dispatchEvent(new CustomEvent('campus:chat-updated', { detail: { chatId } }))
       } else if (like && UUID_LIKE.test(like)) {
-        const me = await currentAuthUserId()
-        if (me) await toggleCommentLike(like, me, true)
+        await toggleCommentLike(like, me, true)
       }
     } catch {
       /* best-effort: the deep link still routed */

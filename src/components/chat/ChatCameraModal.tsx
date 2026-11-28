@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
-  Camera, Check, Grid3x3, Image as ImageIcon, RefreshCw, RotateCcw, Send, Sparkles, X,
+  Camera, Check, Eye, EyeOff, Grid3x3, Image as ImageIcon, RefreshCw, RotateCcw, Send, Sparkles, X,
 } from 'lucide-react'
 import { useOverlayBackGuard } from '../../lib/navHistory'
 import { tapHaptic } from '../../platform/haptics'
@@ -10,10 +10,10 @@ type Props = {
   peerName: string
   busy: boolean
   onClose: () => void
-  /** Directly upload and send the captured photo (+ optional caption). */
-  onSendPhoto: (file: File, caption: string) => Promise<void>
+  /** Directly upload and send the captured photo (+ optional caption & view-once flag). */
+  onSendPhoto: (file: File, caption: string, viewOnce: boolean) => Promise<void>
   /** Attach the captured photo into pending composer attachments without sending yet. */
-  onAttachPhoto: (file: File) => Promise<void>
+  onAttachPhoto: (file: File, viewOnce: boolean) => Promise<void>
 }
 
 /**
@@ -44,6 +44,7 @@ export default function ChatCameraModal({
   const [ready, setReady] = useState(false)
   const [captured, setCaptured] = useState<{ file: File; url: string } | null>(null)
   const [caption, setCaption] = useState('')
+  const [viewOnce, setViewOnce] = useState(false)
   const [submitting, setSubmitting] = useState(false)
 
   const stopStream = useCallback(() => {
@@ -63,6 +64,7 @@ export default function ChatCameraModal({
       return null
     })
     setCaption('')
+    setViewOnce(false)
   }, [])
 
   const handleClose = useCallback(() => {
@@ -177,7 +179,7 @@ export default function ChatCameraModal({
     setSubmitting(true)
     tapHaptic(10)
     try {
-      await onSendPhoto(captured.file, caption)
+      await onSendPhoto(captured.file, caption, viewOnce)
       clearCaptured()
       onClose()
     } catch {
@@ -192,7 +194,7 @@ export default function ChatCameraModal({
     setSubmitting(true)
     tapHaptic(8)
     try {
-      await onAttachPhoto(captured.file)
+      await onAttachPhoto(captured.file, viewOnce)
       clearCaptured()
       onClose()
     } catch {
@@ -321,45 +323,59 @@ export default function ChatCameraModal({
           </button>
         </div>
       ) : (
-        <div className="chat-cam-review">
-          <button
-            type="button"
-            className="chat-cam-side"
-            aria-label="Retake photo"
-            disabled={submitting}
-            onClick={clearCaptured}
-          >
-            <RotateCcw size={19} />
-          </button>
-          <input
-            className="chat-cam-caption"
-            placeholder="Add a caption…"
-            maxLength={400}
-            value={caption}
-            disabled={submitting}
-            onChange={e => setCaption(e.target.value)}
-            onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); void handleSend() } }}
-          />
-          <button
-            type="button"
-            className="chat-cam-attach"
-            aria-label="Attach to draft"
-            title="Attach to draft"
-            disabled={submitting || busy}
-            onClick={() => void handleAttach()}
-          >
-            <Check size={18} />
-          </button>
-          <button
-            type="button"
-            className="chat-cam-send"
-            aria-label="Send photo"
-            disabled={submitting || busy}
-            onClick={() => void handleSend()}
-          >
-            {submitting ? <span className="mini-spinner" /> : <Send size={18} />}
-          </button>
-        </div>
+        <>
+          <div className="chat-cam-once-bar">
+            <button
+              type="button"
+              className={`chat-cam-once-pill${viewOnce ? ' active' : ''}`}
+              aria-pressed={viewOnce}
+              disabled={submitting}
+              onClick={() => { tapHaptic(6); setViewOnce(v => !v) }}
+            >
+              {viewOnce ? <EyeOff size={15} /> : <Eye size={15} />}
+              <span>{viewOnce ? '1× View once (disappears after opening)' : 'Keep in chat'}</span>
+            </button>
+          </div>
+          <div className="chat-cam-review">
+            <button
+              type="button"
+              className="chat-cam-side"
+              aria-label="Retake photo"
+              disabled={submitting}
+              onClick={clearCaptured}
+            >
+              <RotateCcw size={19} />
+            </button>
+            <input
+              className="chat-cam-caption"
+              placeholder={viewOnce ? 'Add a caption (view-once)…' : 'Add a caption…'}
+              maxLength={400}
+              value={caption}
+              disabled={submitting}
+              onChange={e => setCaption(e.target.value)}
+              onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); void handleSend() } }}
+            />
+            <button
+              type="button"
+              className="chat-cam-attach"
+              aria-label="Attach to draft"
+              title="Attach to draft"
+              disabled={submitting || busy}
+              onClick={() => void handleAttach()}
+            >
+              <Check size={18} />
+            </button>
+            <button
+              type="button"
+              className="chat-cam-send"
+              aria-label="Send photo"
+              disabled={submitting || busy}
+              onClick={() => void handleSend()}
+            >
+              {submitting ? <span className="mini-spinner" /> : <Send size={18} />}
+            </button>
+          </div>
+        </>
       )}
 
       <input

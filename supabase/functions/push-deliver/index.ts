@@ -223,6 +223,9 @@ async function sendFcm(device: DeviceTokenRow, payload: QueueRow['payload']): Pr
   }
   const link = nativeLink(String(payload.url ?? ''))
   if (link) data.link = link
+  if (payload.entity_id) data.entity_id = String(payload.entity_id)
+  if (payload.message_id) data.message_id = String(payload.message_id)
+  if (payload.sender_name) data.sender_name = String(payload.sender_name)
   if (payload.post_id) data.post_id = String(payload.post_id)
   if (payload.comment_id) data.comment_id = String(payload.comment_id)
   const res = await fetch(`https://fcm.googleapis.com/v1/projects/${fcmAccount.project_id}/messages:send`, {
