@@ -22,7 +22,9 @@ import {
 import { isLikelyNetworkError } from '../offlineOutbox'
 import {
   buildQueuedSignal,
+  checkShouldPromptConsent,
   getQueuedSignalCount,
+  hasConsentDecision,
   recordBehavioralSignal,
   saveLocalConsentFallback,
   setTelemetryScope,
@@ -282,4 +284,19 @@ test('remote algorithm weights override scoring multipliers and reset cleanly', 
 test('offline outbox distinguishes network drops from server authorization errors', () => {
   assert.equal(isLikelyNetworkError(new TypeError('Failed to fetch')), true)
   assert.equal(isLikelyNetworkError(new Error('new row violates row-level security policy')), false)
+})
+
+test('checkShouldPromptConsent never re-prompts once a user has saved consent', async () => {
+  const scope = 'user-consent-test-1'
+  setTelemetryScope(scope)
+  const saved = saveLocalConsentFallback(true, false, scope)
+  assert.equal(hasConsentDecision(saved), true)
+  const res = await checkShouldPromptConsent(scope)
+  assert.equal(res.shouldPrompt, false)
+  assert.equal(res.state.personalizationEnabled, true)
+  assert.equal(res.state.trainingConsent, false)
+
+  // Unprompted / fresh offline scope without server confirmation must NOT falsely pop up either
+  const unconfirmed = await checkShouldPromptConsent('fresh-offline-user')
+  assert.equal(unconfirmed.shouldPrompt, false)
 })

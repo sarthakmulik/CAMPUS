@@ -181,42 +181,114 @@ export function setTelemetryScope(scope: string | null): void {
   }
 }
 
+export function hasConsentDecision(state: DataConsentState | null | undefined): boolean {
+  if (!state) return false
+  return Boolean(state.promptedAt || state.consentedAt || state.revokedAt || state.updatedAt)
+}
+
 export function peekConsentState(scope = activeScope): DataConsentState {
   return consentCache.get(scope) ?? readLocalConsent(scope) ?? defaultConsent()
 }
 
-export async function loadConsentState(scope = activeScope, forceServer = false): Promise<DataConsentState> {
-  if (!forceServer) {
-    const cached = consentCache.get(scope) ?? readLocalConsent(scope)
-    if (cached && cached.updatedAt) {
-      consentCache.set(scope, cached)
-      // Background refresh if Supabase is configured
-      if (supabase && scope !== 'anon') {
-        void refreshConsentFromServer(scope)
-      }
-      return cached
+async function readStoredConsent(scope: string): Promise<DataConsentState | null> {
+  const mem = consentCache.get(scope)
+  if (hasConsentDecision(mem)) return mem!
+  const ls = readLocalConsent(scope)
+  if (hasConsentDecision(ls)) {
+    consentCache.set(scope, ls!)
+    return ls
+  }
+  try {
+    const idb = await clientCache.get<DataConsentState>(CONSENT_CACHE_KEY, scope)
+    const idbVal = idb?.value ?? null
+    if (hasConsentDecision(idbVal)) {
+      notifyConsent(scope, idbVal!)
+      return idbVal
     }
+  } catch {
+    /* ignore IndexedDB read errors */
   }
-  if (!supabase || scope === 'anon') {
-    const local = readLocalConsent(scope) ?? defaultConsent()
-    consentCache.set(scope, local)
-    return local
-  }
-  return refreshConsentFromServer(scope)
+  return null
 }
 
-async function refreshConsentFromServer(scope: string): Promise<DataConsentState> {
-  if (!supabase || scope === 'anon') return peekConsentState(scope)
+export async function loadConsentState(scope = activeScope, forceServer = false): Promise<DataConsentState> {
+  const local = await readStoredConsent(scope)
+  if (!forceServer && local) {
+    if (supabase && scope !== 'anon') {
+      void refreshConsentFromServer(scope, local)
+    }
+    return local
+  }
+  if (!supabase || scope === 'anon') {
+    const fallback = local ?? defaultConsent()
+    consentCache.set(scope, fallback)
+    return fallback
+  }
+  const server = await refreshConsentFromServer(scope, local)
+  return server.state
+}
+
+async function refreshConsentFromServer(
+  scope: string,
+  knownLocal?: DataConsentState | null,
+): Promise<{ state: DataConsentState; confirmedUnprompted: boolean }> {
+  const local = knownLocal ?? await readStoredConsent(scope)
+  if (!supabase || scope === 'anon') {
+    return { state: local ?? defaultConsent(), confirmedUnprompted: false }
+  }
   try {
     const { data, error } = await supabase.rpc('get_data_consent')
     if (error || !data || typeof data !== 'object') {
-      return peekConsentState(scope)
+      // Transient boot/network error — preserve local state and do NOT claim server confirmed unprompted.
+      return { state: local ?? peekConsentState(scope), confirmedUnprompted: false }
     }
     const mapped = mapRpcConsent(data as Record<string, unknown>)
+    if (!hasConsentDecision(mapped)) {
+      if (local && hasConsentDecision(local)) {
+        // Never overwrite an already-saved local decision with empty server state; heal server instead.
+        void Promise.resolve(
+          supabase.rpc('set_data_consent', {
+            p_personalization: local.personalizationEnabled,
+            p_training: local.trainingConsent,
+            p_version: local.consentVersion || 'v1',
+          }),
+        ).then(({ data: healed }) => {
+          if (healed && typeof healed === 'object') {
+            const healedMapped = mapRpcConsent(healed as Record<string, unknown>)
+            if (hasConsentDecision(healedMapped)) notifyConsent(scope, healedMapped)
+          }
+        }).catch(() => undefined)
+        return { state: local, confirmedUnprompted: false }
+      }
+      return { state: mapped, confirmedUnprompted: true }
+    }
     notifyConsent(scope, mapped)
-    return mapped
+    return { state: mapped, confirmedUnprompted: false }
   } catch {
-    return peekConsentState(scope)
+    return { state: local ?? peekConsentState(scope), confirmedUnprompted: false }
+  }
+}
+
+/**
+ * Authoritative consent check on app boot / refresh:
+ * Only returns `shouldPrompt: true` when BOTH local caches (memory, localStorage,
+ * IndexedDB) have no saved decision AND the server cleanly responds confirming
+ * `user_data_consents` has never been set for this account.
+ */
+export async function checkShouldPromptConsent(
+  scope = activeScope,
+): Promise<{ state: DataConsentState; shouldPrompt: boolean }> {
+  const local = await readStoredConsent(scope)
+  if (local) {
+    if (supabase && scope !== 'anon') {
+      void refreshConsentFromServer(scope, local)
+    }
+    return { state: local, shouldPrompt: false }
+  }
+  const server = await refreshConsentFromServer(scope, null)
+  return {
+    state: server.state,
+    shouldPrompt: server.confirmedUnprompted && !hasConsentDecision(server.state),
   }
 }
 
@@ -262,8 +334,11 @@ export async function saveConsentState(
     }
     if (data && typeof data === 'object') {
       const mapped = mapRpcConsent(data as Record<string, unknown>)
-      notifyConsent(scope, mapped)
-      return mapped
+      const merged: DataConsentState = hasConsentDecision(mapped)
+        ? mapped
+        : { ...optimistic, collectedSignalCount: mapped.collectedSignalCount }
+      notifyConsent(scope, merged)
+      return merged
     }
   } catch {
     return optimistic

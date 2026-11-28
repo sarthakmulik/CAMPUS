@@ -1132,19 +1132,25 @@ function CAMPUSApp() {
   const [consentModalOpen, setConsentModalOpen] = useState(false)
   const [algoVersion, setAlgoVersion] = useState(0)
   const prevPersonalizationRef = useRef<boolean>(consentState.personalizationEnabled)
+  const consentPromptedScopeRef = useRef<string | null>(null)
 
   // Bind telemetry + on-device taste model to current member scope, and prompt
-  // once after onboarding for explicit personalization & training consent.
+  // strictly once when neither device storage nor Supabase holds a consent decision.
   useEffect(() => {
     const scope = user?.id ?? null
     telemetry.setTelemetryScope(scope)
     if (!scope) {
+      consentPromptedScopeRef.current = null
       setConsentModalOpen(false)
       return
     }
     const unsub = telemetry.subscribeConsent((changedScope, next) => {
       if (changedScope === scope) {
         setConsentState(next)
+        if (telemetry.hasConsentDecision(next)) {
+          consentPromptedScopeRef.current = scope
+          setConsentModalOpen(false)
+        }
         if (next.personalizationEnabled !== prevPersonalizationRef.current) {
           prevPersonalizationRef.current = next.personalizationEnabled
           setAlgoVersion(v => v + 1)
@@ -1154,13 +1160,15 @@ function CAMPUSApp() {
     void loadUserModel(scope).then(() => setAlgoVersion(v => v + 1)).catch(() => undefined)
     void telemetry.loadAlgorithmConfig().then(() => setAlgoVersion(v => v + 1)).catch(() => undefined)
     let cancelled = false
+    let promptTimer: number | null = null
     if (configured && status === 'member') {
-      void telemetry.loadConsentState(scope).then(loaded => {
+      void telemetry.checkShouldPromptConsent(scope).then(({ state: loaded, shouldPrompt }) => {
         if (cancelled) return
         setConsentState(loaded)
-        if (!loaded.promptedAt) {
+        if (shouldPrompt && consentPromptedScopeRef.current !== scope) {
+          consentPromptedScopeRef.current = scope
           // Slight delay after first paint so the home feed settles smoothly
-          window.setTimeout(() => {
+          promptTimer = window.setTimeout(() => {
             if (!cancelled) setConsentModalOpen(true)
           }, 900)
         }
@@ -1168,6 +1176,7 @@ function CAMPUSApp() {
     }
     return () => {
       cancelled = true
+      if (promptTimer !== null) window.clearTimeout(promptTimer)
       unsub()
     }
   }, [configured, status, user?.id])
