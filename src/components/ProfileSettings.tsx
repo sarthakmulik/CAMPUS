@@ -1,11 +1,12 @@
 import { useEffect, useState } from 'react'
 import {
-  ArrowLeft, BadgeCheck, Camera, Eye, FileText, KeyRound, Loader2, Lock, LogOut,
-  Search, ShieldAlert, UserCog, VolumeX, X,
+  ArrowLeft, BadgeCheck, Camera, Database, Eye, FileText, KeyRound, Loader2, Lock, LogOut,
+  Search, ShieldAlert, ShieldCheck, Sparkles, Trash2, UserCog, VolumeX, X,
 } from 'lucide-react'
 import * as db from '../lib/db'
 import type { Caps, Profile as DbProfile, RelationRow, ReportRow, UsernameCheck } from '../lib/db'
 import type { BlockedRow } from '../lib/db'
+import * as telemetry from '../lib/telemetry'
 
 type View = 'menu' | 'privacy' | 'account' | 'password' | 'data'
 
@@ -15,13 +16,14 @@ type Props = {
   caps: Caps
   patchProfile: (patch: db.ProfilePatch) => Promise<string | null>
   reloadProfile: () => void
+  onOpenConsent?: () => void
   onSignOut: () => void
   onClose: () => void
 }
 
 /** Instagram-style full-page settings: privacy, account, password, data —
  *  every item is wired to the real schema; whoever chooses it sees truth. */
-export default function ProfileSettings({ profile, userId, caps, patchProfile, reloadProfile, onSignOut, onClose }: Props) {
+export default function ProfileSettings({ profile, userId, caps, patchProfile, reloadProfile, onOpenConsent, onSignOut, onClose }: Props) {
   const [view, setView] = useState<View>('menu')
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null)
@@ -45,6 +47,92 @@ export default function ProfileSettings({ profile, userId, caps, patchProfile, r
 
   // data
   const [reports, setReports] = useState<ReportRow[] | null>(null)
+  const [consent, setConsent] = useState<telemetry.DataConsentState | null>(null)
+  useEffect(() => {
+    if (view !== 'data') return
+    if (reports === null) void db.loadMyReports().then(setReports).catch(() => setReports([]))
+    void telemetry.loadConsentState(userId).then(setConsent).catch(() => undefined)
+  }, [view, userId, reports])
+
+  async function togglePersonalization(next: boolean) {
+    setBusy(true)
+    setMessage(null)
+    try {
+      const nextTraining = next ? Boolean(consent?.trainingConsent) : false
+      const updated = await telemetry.saveConsentState(next, nextTraining, userId)
+      setConsent(updated)
+      note(true, next ? 'Feed personalization turned on.' : 'Personalization turned off — using standard campus ranking.')
+    } catch (error) {
+      note(false, db.friendlyMessage(error))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function toggleTrainingConsent(next: boolean) {
+    setBusy(true)
+    setMessage(null)
+    try {
+      const nextPers = next ? true : (consent?.personalizationEnabled ?? true)
+      const updated = await telemetry.saveConsentState(nextPers, next, userId)
+      setConsent(updated)
+      note(true, next
+        ? 'Thank you — anonymized engagement signals will help improve CAMPUS models.'
+        : 'Model training collection paused. Stored signals can be deleted below.')
+    } catch (error) {
+      note(false, db.friendlyMessage(error))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function clearServerTrainingData() {
+    setBusy(true)
+    setMessage(null)
+    try {
+      const removed = await telemetry.deleteMyTrainingData(userId)
+      const updated = await telemetry.loadConsentState(userId, true)
+      setConsent(updated)
+      note(true, removed > 0 ? `Deleted ${removed} collected training signal${removed === 1 ? '' : 's'} and paused collection.` : 'No stored training signals found — collection stays off.')
+    } catch (error) {
+      note(false, db.friendlyMessage(error))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function resetLocalTasteProfile() {
+    setBusy(true)
+    setMessage(null)
+    try {
+      await telemetry.resetOnDevicePersonalization(userId)
+      note(true, 'On-device taste profile cleared — your feed starts fresh from here.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function downloadAccountArchive() {
+    setBusy(true)
+    setMessage(null)
+    try {
+      const archive = await telemetry.exportMyAccountData()
+      const blob = new Blob([JSON.stringify(archive, null, 2)], { type: 'application/json' })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `campus-data-${new Date().toISOString().slice(0, 10)}.json`
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      window.setTimeout(() => URL.revokeObjectURL(url), 4000)
+      note(true, 'Your CAMPUS data export has downloaded.')
+    } catch (error) {
+      note(false, db.friendlyMessage(error))
+    } finally {
+      setBusy(false)
+    }
+  }
 
   // 0057: institute & class editing (existing users can change institution)
   const [instQuery, setInstQuery] = useState('')
@@ -301,7 +389,7 @@ export default function ProfileSettings({ profile, userId, caps, patchProfile, r
         <KeyRound size={17}/><span><b>Password</b><small>Change the password you sign in with</small></span>
       </button>
       <button className="settings-item" onClick={() => { setView('data'); setMessage(null) }}>
-        <FileText size={17}/><span><b>Data</b><small>The reports you filed and how your data works</small></span>
+        <FileText size={17}/><span><b>Data &amp; Algorithm</b><small>Personalization, training data consent &amp; reports</small></span>
       </button>
       <button className="settings-item danger" onClick={onSignOut}>
         <LogOut size={17}/><span><b>Sign out</b><small>End this session on CAMPUS</small></span>
@@ -525,6 +613,47 @@ export default function ProfileSettings({ profile, userId, caps, patchProfile, r
 
   const dataView = (
     <div className="settings-list">
+      <div className="settings-section-title"><Sparkles size={13}/> Algorithm &amp; training data</div>
+      <button className="settings-row" disabled={busy || !consent} onClick={() => void togglePersonalization(!(consent?.personalizationEnabled ?? true))}>
+        <Sparkles size={16}/>
+        <span>
+          <b>Personalized For You &amp; Reels</b>
+          <small>{consent?.personalizationEnabled === false ? 'Off — using general campus freshness and discussion ranking' : 'Adapts rankings from your likes, saves, topics, and watch time'}</small>
+        </span>
+        <i className={`settings-switch ${consent?.personalizationEnabled !== false ? 'on' : ''}`} aria-hidden="true"><u/></i>
+      </button>
+
+      <button className="settings-row" disabled={busy || !consent} onClick={() => void toggleTrainingConsent(!(consent?.trainingConsent ?? false))}>
+        <Database size={16}/>
+        <span>
+          <b>Contribute anonymized model training data</b>
+          <small>
+            {consent?.trainingConsent
+              ? `On · ${consent.collectedSignalCount} anonymized signal${consent.collectedSignalCount === 1 ? '' : 's'} stored (never private DMs or confession authors)`
+              : 'Off · helps train better campus recommendations when enabled'}
+          </small>
+        </span>
+        <i className={`settings-switch ${consent?.trainingConsent ? 'on' : ''}`} aria-hidden="true"><u/></i>
+      </button>
+
+      <div className="settings-note low">
+        <ShieldCheck size={13}/> Private DM chats, anonymous confession author identities, emails, and phone numbers are never collected or included in training data.
+      </div>
+
+      {onOpenConsent && (
+        <button className="settings-item" disabled={busy} onClick={() => { onClose(); onOpenConsent() }}>
+          <ShieldCheck size={17}/><span><b>Review data consent details</b><small>See the full breakdown of what is and is not collected</small></span>
+        </button>
+      )}
+
+      <button className="settings-item" disabled={busy} onClick={() => void resetLocalTasteProfile()}>
+        <Sparkles size={17}/><span><b>Reset on-device taste profile</b><small>Clear local topic and creator preferences on this phone</small></span>
+      </button>
+
+      <button className="settings-item danger" disabled={busy} onClick={() => void clearServerTrainingData()}>
+        <Trash2 size={17}/><span><b>Delete collected training data</b><small>Permanently erase your uploaded training signals and turn off collection</small></span>
+      </button>
+
       <div className="settings-section-title"><ShieldAlert size={13}/> Reports you filed</div>
       {reports === null && <div className="settings-note"><Loader2 size={14} className="spinner-ic"/>Loading…</div>}
       {reports !== null && reports.length === 0 && (
@@ -536,8 +665,11 @@ export default function ProfileSettings({ profile, userId, caps, patchProfile, r
         </div>
       ))}
       <div className="settings-note low">
-        <Camera size={13}/> Your posts, chats and reports live on CAMPUS's own database. A downloadable data archive does not exist yet — when it ships, it appears here.
+        <Camera size={13}/> Your posts, chats and reports live on CAMPUS's own database.
       </div>
+      <button className="settings-item" disabled={busy} onClick={() => void downloadAccountArchive()}>
+        <Database size={17}/><span><b>Download my CAMPUS archive (.json)</b><small>Export your profile, posts, comments, bookmarks, reports &amp; consent record</small></span>
+      </button>
       <div className="settings-note low">
         <Eye size={13}/> Private accounts keep posts from everyone except approved followers — enforced by row-level security on the server, not a UI promise.
       </div>

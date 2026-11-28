@@ -35,9 +35,10 @@ type Props = {
   onOpenPost?: (post: CampusPost) => void
   /** empty-state CTA → App's existing global composer ('post' | 'reel') */
   onCreatePost?: (kind: 'post' | 'reel') => void
+  onOpenConsent?: () => void
 }
 
-export default function Profile({ profileId, myUserId, colleges, isMember, caps, patchProfile, reloadProfile, ownProfile, onMessagePerson, onToggleFollow, onOpenMention, onOpenHashtag, onSignOut, onOpenPost, onCreatePost }: Props) {
+export default function Profile({ profileId, myUserId, colleges, isMember, caps, patchProfile, reloadProfile, ownProfile, onMessagePerson, onToggleFollow, onOpenMention, onOpenHashtag, onSignOut, onOpenPost, onCreatePost, onOpenConsent }: Props) {
   // The signed-in member's row is already in memory (AuthProvider), so your own
   // profile paints on the very first frame instead of waiting for a round trip.
   const seeded = !profileId || profileId === myUserId ? ownProfile : null
@@ -335,6 +336,7 @@ export default function Profile({ profileId, myUserId, colleges, isMember, caps,
         caps={caps}
         patchProfile={patchProfile}
         reloadProfile={reloadProfile}
+        onOpenConsent={onOpenConsent}
         onSignOut={onSignOut}
         onClose={() => { setSettingsOpen(false); void load() }}
       />

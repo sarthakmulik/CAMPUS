@@ -1,4 +1,4 @@
-﻿/* ==========================================================================
+/* ==========================================================================
    CAMPUS — explore-first onboarding layer
    Loaded after styles.css so the approved visual direction stays in charge:
    warm ivory surfaces, #6654F5 primary, violet→coral gradients, soft radius.
@@ -1796,8 +1796,10 @@
     height: 100%;
     min-height: 0;
     overflow-y: auto;
+    overflow-x: hidden;
     -webkit-overflow-scrolling: touch;
     overscroll-behavior-y: contain;
+    touch-action: pan-y;
     scrollbar-width: none;
   }
 
@@ -1990,7 +1992,11 @@
 
   /* page follow-the-finger dragging + slide-in transitions */
   .main-column {
-    transition: transform 0.26s cubic-bezier(0.22, 0.61, 0.36, 1);
+    transition: transform 0.24s cubic-bezier(0.22, 0.61, 0.36, 1);
+  }
+
+  .main-column.swiping,
+  .main-column.page-anim {
     will-change: transform;
   }
 

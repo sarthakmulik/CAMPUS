@@ -5,6 +5,8 @@ import {
   MessageCircle, MoreHorizontal, Pencil, Pin, Play, Repeat2, Share2, Sparkles, Trash2, VolumeX,
 } from 'lucide-react'
 import { relativeTime } from '../lib/db'
+import { extractPostFeatures } from '../lib/algorithm/features'
+import * as telemetry from '../lib/telemetry'
 import { useSignedMedia } from '../lib/signedMedia'
 import type { CampusPost, PollState } from '../types'
 import RichText from './RichText'
@@ -206,6 +208,53 @@ export function PostCard({
     observer.observe(node)
     return () => observer.disconnect()
   }, [seen])
+
+  // Behavioral dwell / impression / skip tracking for the ranking engine.
+  // Respects user consent internally inside telemetry.recordBehavioralSignal.
+  const enteredAtRef = useRef<number | null>(null)
+  const loggedDwellRef = useRef(false)
+  useEffect(() => {
+    const node = cardRef.current
+    if (!node || typeof IntersectionObserver === 'undefined') return
+    const flushDwell = () => {
+      const started = enteredAtRef.current
+      if (!started || loggedDwellRef.current) return
+      enteredAtRef.current = null
+      const ms = Date.now() - started
+      if (ms < 350) return
+      loggedDwellRef.current = true
+      const features = extractPostFeatures(post)
+      telemetry.recordBehavioralSignal({
+        signalType: ms >= 3500 ? 'dwell' : ms <= 950 ? 'skip' : 'impression',
+        targetKind: post.kind === 'reel' ? 'reel' : post.poll ? 'poll' : post.anonymous ? 'confession' : 'post',
+        targetId: post.id,
+        topics: features.topics,
+        hashtags: features.hashtags,
+        authorKey: post.anonymous ? null : post.handle,
+        anonymous: Boolean(post.anonymous),
+        format: features.format,
+        dwellMs: ms,
+        surface: 'for_you',
+        context: { hasMedia: (post.media?.length ?? 0) > 0 },
+      })
+    }
+    const observer = new IntersectionObserver(
+      entries => {
+        const visible = entries.some(entry => entry.isIntersecting && entry.intersectionRatio >= 0.55)
+        if (visible) {
+          if (!enteredAtRef.current) enteredAtRef.current = Date.now()
+        } else {
+          flushDwell()
+        }
+      },
+      { threshold: [0.2, 0.55] },
+    )
+    observer.observe(node)
+    return () => {
+      flushDwell()
+      observer.disconnect()
+    }
+  }, [post.id, post.kind, post.poll, post.anonymous, post.handle, post.body, post.media])
   // 0051: media sources mint signed URLs per caller; hold a skeleton until
   // resolution settles so nothing flashes a broken image on the private bucket
   const media = useSignedMedia(seen ? post.media ?? null : null)

@@ -39,6 +39,13 @@ import * as bk from './lib/bookmarks'
 import SearchPanel from './components/SearchPanel'
 import ReportDialog, { type ReportTarget } from './components/ReportDialog'
 import ShareContentSheet, { type ShareTarget } from './components/chat/ShareContentSheet'
+import ConsentModal from './components/ConsentModal'
+import { extractPostFeatures } from './lib/algorithm/features'
+import { rankForYouFeed } from './lib/algorithm/ranker'
+import { loadUserModel, peekUserModel } from './lib/algorithm/userModel'
+import * as offlineOutbox from './lib/offlineOutbox'
+import * as telemetry from './lib/telemetry'
+import { tapHaptic } from './platform/haptics'
 import type { CampusPost, PollState, PostKind } from './types'
 import * as media from './lib/media'
 import { REEL_WINDOW_SECONDS } from './lib/media'
@@ -188,13 +195,25 @@ const scaffoldNav = allNav.filter(label => !['Home', 'Discover', 'Search', 'Safe
  * panels without physically scrolling). Nested marked containers resolve
  * to the nearest ancestor, which is always the right owner. */
 const swipeOwnedSelector =
-  'input, textarea, select, .overlay, .bottom-sheet, .post-menu, .reel-more-pop, ' +
-  '.carousel-track, .carousel-dots, .picker-thumb, .mobile-bottom-nav, ' +
-  '[data-no-page-swipe]'
+  'input, textarea, select, [contenteditable="true"], .overlay, .bottom-sheet, .post-menu, .reel-more-pop, ' +
+  '.carousel, .carousel-track, .carousel-dots, .picker-thumb, .mobile-bottom-nav, .feed-tabs, ' +
+  '.chats-filters, .chat-thread-pane, .pulse-deck2, [role="tablist"], [data-no-page-swipe]'
 
-const localSwipeOwner = (target: EventTarget | null): Element | null => {
+const localSwipeOwner = (target: EventTarget | null, boundary?: HTMLElement | null): Element | null => {
   const element = target as Element | null
-  return element?.closest?.(swipeOwnedSelector) ?? null
+  const direct = element?.closest?.(swipeOwnedSelector) ?? null
+  if (direct) return direct
+  // Any horizontally scrollable ancestor (tab strips, chip rows, tables, carousels)
+  // owns horizontal touch gestures so the global pager never hijacks them.
+  let node = element
+  while (node && node !== boundary) {
+    if (node instanceof HTMLElement && node.scrollWidth > node.clientWidth + 2) {
+      const ox = window.getComputedStyle(node).overflowX
+      if (ox === 'auto' || ox === 'scroll') return node
+    }
+    node = node.parentElement
+  }
+  return null
 }
 
 /**
@@ -428,6 +447,12 @@ function CAMPUSApp() {
   const [clubs, setClubs] = useState<db.Club[]>([])
   const openCommunityIdRef = useRef<string | null>(null)
   openCommunityIdRef.current = openCommunityId
+  const openEventSlugRef = useRef<string | null>(null)
+  openEventSlugRef.current = openEventSlug
+  const openListingSlugRef = useRef<string | null>(null)
+  openListingSlugRef.current = openListingSlug
+  const confessionsOpenRef = useRef(false)
+  confessionsOpenRef.current = confessionsOpen
   const [viewingProfileId, setViewingProfileId] = useState<string | null>(null)
   const [following, setFollowing] = useState<string[]>([])
   const [blockedHandles, setBlockedHandles] = useState<string[]>([])
@@ -455,8 +480,9 @@ function CAMPUSApp() {
     if (confessionsOpen && activeNav === 'Home') view.conf = true
     if (activeNav === 'Search' && searchQuery.trim()) view.q = searchQuery.trim()
     if (dmThread && isMobileViewport()) view.dm = { id: dmThread.id }
+    if (activeNav === 'Profile' && viewingProfileId) view.pid = viewingProfileId
     return view
-  }, [activeNav, openCommunityId, communityTab, openEventSlug, openListingSlug, dmThread, confessionsOpen, searchQuery])
+  }, [activeNav, openCommunityId, communityTab, openEventSlug, openListingSlug, dmThread, confessionsOpen, searchQuery, viewingProfileId])
   const currentViewJson = JSON.stringify(currentView)
 
   /** skip the pusher exactly once after a popstate restore applied a view */
@@ -483,6 +509,7 @@ function CAMPUSApp() {
     setCommunityTab(view.ctab ?? null)
     setOpenEventSlug(view.event ?? null)
     setOpenListingSlug(view.listing ?? null)
+    setViewingProfileId(view.nav === 'Profile' ? (view.pid ?? null) : null)
     // the Search pane's query is part of the snapshot: leaving the results and
     // coming back restores them, and a Search entry without a q is the landing
     setSearchQuery(view.nav === 'Search' ? (view.q ?? '') : '')
@@ -559,7 +586,18 @@ function CAMPUSApp() {
   /* native shell: hardware back → the navHistory stack, campus:// links →
      the same hash routes the web resolves (no-op in browsers) */
   useEffect(() => {
-    initNativeNavigation(message => flash(message))
+    initNativeNavigation(
+      message => flash(message),
+      () => {
+        if (dmThreadRef.current) { setThreadCloseSeq(n => n + 1); setOpenChatId(null); return true }
+        if (openCommunityIdRef.current) { setOpenCommunityId(null); setCommunityTab(null); return true }
+        if (openEventSlugRef.current) { setOpenEventSlug(null); return true }
+        if (openListingSlugRef.current) { setOpenListingSlug(null); return true }
+        if (confessionsOpenRef.current) { setConfessionsOpen(false); return true }
+        if (activeNavRef.current !== 'Home') { navigateRef.current('Home'); return true }
+        return false
+      },
+    )
     initNativePush()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
@@ -1081,6 +1119,55 @@ function CAMPUSApp() {
   const [followPicks, setFollowPicks] = useState<db.FollowSuggestion[]>([])
   const [followPicksPending, setFollowPicksPending] = useState(true)
   const [showAllTrends, setShowAllTrends] = useState(false)
+  const [consentState, setConsentState] = useState<telemetry.DataConsentState>(() => telemetry.peekConsentState())
+  const [consentModalOpen, setConsentModalOpen] = useState(false)
+  const [algoVersion, setAlgoVersion] = useState(0)
+
+  // Bind telemetry + on-device taste model to current member scope, and prompt
+  // once after onboarding for explicit personalization & training consent.
+  useEffect(() => {
+    const scope = user?.id ?? null
+    telemetry.setTelemetryScope(scope)
+    if (!scope) {
+      setConsentModalOpen(false)
+      return
+    }
+    const unsub = telemetry.subscribeConsent((changedScope, next) => {
+      if (changedScope === scope) {
+        setConsentState(next)
+        setAlgoVersion(v => v + 1)
+      }
+    })
+    void loadUserModel(scope).then(() => setAlgoVersion(v => v + 1)).catch(() => undefined)
+    void telemetry.loadAlgorithmConfig().then(() => setAlgoVersion(v => v + 1)).catch(() => undefined)
+    let cancelled = false
+    if (configured && status === 'member') {
+      void telemetry.loadConsentState(scope).then(loaded => {
+        if (cancelled) return
+        setConsentState(loaded)
+        if (!loaded.promptedAt) {
+          // Slight delay after first paint so the home feed settles smoothly
+          window.setTimeout(() => {
+            if (!cancelled) setConsentModalOpen(true)
+          }, 900)
+        }
+      }).catch(() => undefined)
+    }
+    return () => {
+      cancelled = true
+      unsub()
+    }
+  }, [configured, status, user?.id])
+
+  // Replay buffered offline likes/saves automatically on reconnect / Android resume
+  useEffect(() => {
+    if (!configured || status !== 'member' || !user?.id) return
+    return offlineOutbox.initOutboxSync(user.id, async action => {
+      if (action.kind === 'like') {
+        await db.toggleLike(action.postId, action.userId, action.liked)
+      }
+    })
+  }, [configured, status, user?.id])
 
   useEffect(() => {
     if (!configured) return
@@ -1134,18 +1221,19 @@ function CAMPUSApp() {
     const myCollegeId = profile?.college_id ?? null
     const isMine = (post: CampusPost) => Boolean(myCollegeId) && post.collegeId === myCollegeId
     if (feedTab === 'For You') {
-      // Instagram-style: connection first, then recency, engagement and college
       const followSet = new Set(following)
-      const scored = result.map(post => ({
-        post,
-        score: db.forYouScore(
-          post,
-          followSet.has(post.handle),
-          isMine(post),
-        ),
-      }))
-      scored.sort((a, b) => b.score - a.score)
-      result = scored.map(entry => entry.post)
+      const scope = user?.id ?? 'anon'
+      const ranked = rankForYouFeed(result, {
+        model: peekUserModel(scope),
+        personalizationEnabled: consentState.personalizationEnabled,
+        followHandles: followSet,
+        viewerCollegeId: myCollegeId,
+        viewerCollege: profile?.academic?.collegeShortName ?? profile?.academic?.collegeName ?? null,
+        blockedHandles: new Set(blockedHandles),
+        mutedHandles: new Set(mutedHandles),
+        seedKey: `${scope}:${new Date().toISOString().slice(0, 10)}`,
+      })
+      return ranked.map(entry => entry.post)
     }
     if (feedTab === 'Trending') {
       result = result.sort((a, b) => {
@@ -1157,13 +1245,15 @@ function CAMPUSApp() {
     // Only rows that really belong to the member's own institution: no name
     // match, and no 'Your college' placeholder rows from the sample data.
     if (feedTab === 'My College') result = result.filter(isMine)
-    if (feedTab === 'Latest') result = result.reverse()
+    if (feedTab === 'Latest') {
+      result.sort((a, b) => (b.createdAt ?? '').localeCompare(a.createdAt ?? ''))
+    }
     if (blockedHandles.length || mutedHandles.length) {
       const hidden = new Set([...blockedHandles, ...mutedHandles])
       result = result.filter(p => !hidden.has(p.handle))
     }
     return result
-  }, [posts, feedTab, following, blockedHandles, mutedHandles, profile?.college_id])
+  }, [posts, feedTab, following, blockedHandles, mutedHandles, profile?.college_id, profile?.academic?.collegeName, profile?.academic?.collegeShortName, consentState.personalizationEnabled, algoVersion, user?.id])
 
   /* ---- first-party sponsored placements ---------------------------------- */
   /* Admin-managed ads. The SERVER decides who sees an ad (college targeting,
@@ -1214,17 +1304,44 @@ function CAMPUSApp() {
     const target = posts.find(p => p.id === id) ?? item
     if (!target) return false
     const nextLiked = !target.liked
+    if (nextLiked) tapHaptic(8)
     setPosts(current => current.map(p => p.id === id ? { ...p, liked: !p.liked, likes: p.likes + (p.liked ? -1 : 1) } : p))
     setConfessPatch({ id, liked: nextLiked, likes: target.likes + (target.liked ? -1 : 1) })
     if (feedSource === 'db' && user) {
       try {
         await db.toggleLike(id, user.id, nextLiked)
       } catch (error) {
-        setPosts(current => current.map(p => p.id === id ? { ...p, liked: target.liked, likes: target.likes } : p))
-        setConfessPatch({ id, liked: target.liked, likes: target.likes })
-        notify(db.friendlyMessage(error))
-        return false
+        if (offlineOutbox.isLikelyNetworkError(error)) {
+          await offlineOutbox.enqueueOutboxAction({
+            key: `like:${id}`,
+            kind: 'like',
+            userId: user.id,
+            postId: id,
+            liked: nextLiked,
+            queuedAt: Date.now(),
+          })
+          flash('Offline — like saved and will sync once connected.')
+        } else {
+          setPosts(current => current.map(p => p.id === id ? { ...p, liked: target.liked, likes: target.likes } : p))
+          setConfessPatch({ id, liked: target.liked, likes: target.likes })
+          notify(db.friendlyMessage(error))
+          return false
+        }
       }
+    }
+    {
+      const f = extractPostFeatures(target)
+      telemetry.recordBehavioralSignal({
+        signalType: nextLiked ? 'like' : 'unlike',
+        targetKind: target.kind === 'reel' ? 'reel' : target.poll ? 'poll' : target.anonymous ? 'confession' : 'post',
+        targetId: target.id,
+        topics: f.topics,
+        hashtags: f.hashtags,
+        authorKey: target.anonymous ? null : target.handle,
+        anonymous: Boolean(target.anonymous),
+        format: f.format,
+        surface: feedTab === 'Trending' ? 'trending' : feedTab === 'Following' ? 'following' : feedTab === 'Latest' ? 'latest' : feedTab === 'My College' ? 'my_college' : 'for_you',
+      })
     }
     return true
   }
@@ -1234,6 +1351,20 @@ function CAMPUSApp() {
     // their kind is authoritative from the record itself
     const post = posts.find(p => p.id === id) ?? item
     const kind = post?.kind === 'reel' ? 'reel' : 'post'
+    if (post) {
+      const f = extractPostFeatures(post)
+      telemetry.recordBehavioralSignal({
+        signalType: 'save',
+        targetKind: post.kind === 'reel' ? 'reel' : post.poll ? 'poll' : post.anonymous ? 'confession' : 'post',
+        targetId: post.id,
+        topics: f.topics,
+        hashtags: f.hashtags,
+        authorKey: post.anonymous ? null : post.handle,
+        anonymous: Boolean(post.anonymous),
+        format: f.format,
+        surface: 'for_you',
+      })
+    }
     // persisted through the shared saved store: optimistic flip everywhere
     // at once, honest rollback + error toast when the write fails
     bk.toggleSaved(kind, id).catch(error => notify(db.friendlyMessage(error)))
@@ -1258,10 +1389,36 @@ function CAMPUSApp() {
     if (!target) return false
     setPosts(current => current.map(p => p.id === id ? { ...p, reposted: !p.reposted, reposts: p.reposts + (p.reposted ? -1 : 1) } : p))
     setConfessPatch({ id })
+    if (!target.reposted) {
+      const f = extractPostFeatures(target)
+      telemetry.recordBehavioralSignal({
+        signalType: 'repost',
+        targetKind: target.kind === 'reel' ? 'reel' : target.poll ? 'poll' : target.anonymous ? 'confession' : 'post',
+        targetId: target.id,
+        topics: f.topics,
+        hashtags: f.hashtags,
+        authorKey: target.anonymous ? null : target.handle,
+        anonymous: Boolean(target.anonymous),
+        format: f.format,
+        surface: 'for_you',
+      })
+    }
     return true
   }
   const openComments = (post: CampusPost) => {
     if (!requireAuth('join the conversation')) return
+    const f = extractPostFeatures(post)
+    telemetry.recordBehavioralSignal({
+      signalType: 'comment',
+      targetKind: post.kind === 'reel' ? 'reel' : post.poll ? 'poll' : post.anonymous ? 'confession' : 'post',
+      targetId: post.id,
+      topics: f.topics,
+      hashtags: f.hashtags,
+      authorKey: post.anonymous ? null : post.handle,
+      anonymous: Boolean(post.anonymous),
+      format: f.format,
+      surface: 'for_you',
+    })
     setDetailOpen(false)
     setCommentTarget(post)
   }
@@ -1284,6 +1441,18 @@ function CAMPUSApp() {
    *  referencing the ORIGINAL post (deep link still copyable inside). */
   const sharePost = (post: CampusPost) => {
     if (!requireAuth('share posts')) return
+    const f = extractPostFeatures(post)
+    telemetry.recordBehavioralSignal({
+      signalType: 'share',
+      targetKind: post.kind === 'reel' ? 'reel' : post.poll ? 'poll' : post.anonymous ? 'confession' : 'post',
+      targetId: post.id,
+      topics: f.topics,
+      hashtags: f.hashtags,
+      authorKey: post.anonymous ? null : post.handle,
+      anonymous: Boolean(post.anonymous),
+      format: f.format,
+      surface: 'for_you',
+    })
     setOpenShareTarget({
       kind: 'post',
       id: post.id,
@@ -1503,12 +1672,26 @@ function CAMPUSApp() {
 
   const openMentionProfile = async (profileId: string) => {
     if (!profileId) return
+    telemetry.recordBehavioralSignal({
+      signalType: 'profile_open',
+      targetKind: 'profile',
+      targetId: profileId,
+      surface: 'profile',
+    })
     setViewingProfileId(profileId)
-    navigate('Profile')
+    navigate('Profile', { keepProfileId: true })
   }
 
   const openHashtagSearch = (query: string) => {
-    setSearchSeed(query.toLowerCase())
+    const clean = query.toLowerCase().trim()
+    telemetry.recordBehavioralSignal({
+      signalType: 'topic_click',
+      targetKind: 'topic',
+      targetId: clean.slice(0, 60),
+      hashtags: [clean.replace(/^#/, '')],
+      surface: 'search',
+    })
+    setSearchSeed(clean)
     setSearchOpen(true)
   }
   // Open (or reuse) a 1:1 chat with a member found via search, then land in Chats.
@@ -1542,6 +1725,13 @@ function CAMPUSApp() {
           ? old.filter(x => x !== handle)
           : old.includes(handle) ? old : [...old, handle])
       }
+      telemetry.recordBehavioralSignal({
+        signalType: current ? 'unfollow' : 'follow',
+        targetKind: 'profile',
+        targetId: targetId,
+        authorKey: handle || targetId,
+        surface: 'profile',
+      })
       return true
     } catch (error) {
       flash(db.friendlyMessage(error))
@@ -1561,6 +1751,19 @@ function CAMPUSApp() {
       await db.setUserRelation(table, user.id, targetId)
       const setter = isBlock ? setBlockedHandles : setMutedHandles
       setter(current => current.includes(username) ? current : [...current, username])
+      {
+        const f = extractPostFeatures(post)
+        telemetry.recordBehavioralSignal({
+          signalType: 'hide',
+          targetKind: post.kind === 'reel' ? 'reel' : post.poll ? 'poll' : 'post',
+          targetId: post.id,
+          topics: f.topics,
+          hashtags: f.hashtags,
+          authorKey: username,
+          format: f.format,
+          surface: 'for_you',
+        })
+      }
       notify(isBlock ? `Blocked @${username}. Their posts are hidden from your feed.` : `Muted @${username}. You will not see their posts.`)
     } catch (error) {
       notify(db.friendlyMessage(error))
@@ -1839,7 +2042,7 @@ function CAMPUSApp() {
    * nav visibly slide. Restoring the previous depth keeps switching calm. */
   const pageScrollMemory = useRef<Record<string, number>>({})
 
-  const navigate = (label: string) => {
+  const navigate = (label: string, options?: { keepProfileId?: boolean }) => {
     setMobileMenu(false)
     if (restrictedNav.includes(label) && status !== 'member') {
       setPendingNav(label)
@@ -1866,11 +2069,11 @@ function CAMPUSApp() {
     else if (label === activeNav) setConfessionsOpen(false)
     // leaving the Chats pane unmounts the thread screen with it
     if (label !== 'Chats') setDmThread(null)
+    if (label === 'Profile' && !options?.keepProfileId) setViewingProfileId(null)
     setActiveNav(label)
     // any navigation leaves the search overlay behind (it re-opens on demand)
     if (label !== 'Search') { setSearchOpen(false); setSearchSeed('') }
     else setSearchOpen(false)
-    if (label === 'Profile' && label === activeNav) setViewingProfileId(null)
     // "coming soon" only for genuinely scaffolded pages; Chats, Bookmarks,
     // Leaderboard, Notifications, Profile and My College are live (the last
     // three render real backends — verified in the M9–M16 probes)
@@ -1898,6 +2101,13 @@ function CAMPUSApp() {
     setSearchQuery(value)
     setSearchOpen(false)
     if (value) {
+      telemetry.recordBehavioralSignal({
+        signalType: 'search',
+        targetKind: 'search',
+        hashtags: value.startsWith('#') ? [value.slice(1).toLowerCase()] : undefined,
+        surface: 'search',
+        context: { queryLen: value.length },
+      })
       if (activeNav !== 'Search') navigate('Search')
       try {
         const url = new URL(window.location.href)
@@ -1985,10 +2195,15 @@ function CAMPUSApp() {
     if (!window.matchMedia('(max-width: 650px)').matches) return
     const scroller = mainRef.current
     if (!scroller) return
+    if (activeNav === 'Discover' || dmThread) {
+      scroller.scrollTop = 0
+      updateChrome(true)
+      return
+    }
     const saved = pageScrollMemory.current[activeNav]
     scroller.scrollTop = typeof saved === 'number' ? saved : 0
     updateChrome(true)
-  }, [activeNav])
+  }, [activeNav, dmThread])
   const slideTimer = useRef<number | null>(null)
   const swipe = useRef({
     startX: 0, startY: 0, lastX: 0, lastT: 0, prevX: 0, prevT: 0,
@@ -2033,13 +2248,12 @@ function CAMPUSApp() {
   const neighborPage = (dx: number): string | null => {
     const current = activeNavRef.current
     const index = swipePageOrder.indexOf(current)
+    if (index === -1) return null
     if (dx < 0) { // finger right → left: next page
-      if (index === -1) return 'Home'
       return index < swipePageOrder.length - 1 ? swipePageOrder[index + 1] : null
     }
-    // finger left → right: previous page (the left edge already opens the drawer)
-    if (index <= 0) return null
-    return swipePageOrder[index - 1]
+    // finger left → right: previous page
+    return index > 0 ? swipePageOrder[index - 1] : null
   }
 
   // The shell (main + drawer) mounts after the boot screens clear, so the
@@ -2054,21 +2268,42 @@ function CAMPUSApp() {
     if (!el) return
     const isMobile = () => window.matchMedia('(max-width: 650px)').matches
     const main = el
+    const canPageSwipe = () => (
+      isMobile()
+      && !mobileMenuRef.current
+      && !searchOpenRef.current
+      && !dmThreadRef.current
+      && !confessionsOpenRef.current
+      && !openCommunityIdRef.current
+      && !openEventSlugRef.current
+      && !openListingSlugRef.current
+      && swipePageOrder.includes(activeNavRef.current)
+    )
 
     const onSwipeStart = (event: TouchEvent) => {
-      if (!isMobile() || mobileMenuRef.current || event.touches.length > 1) return
+      if (!canPageSwipe() || event.touches.length > 1) {
+        swipe.current.active = false
+        return
+      }
+      const touch = event.touches[0]
+      // Respect Android's edge-back system gesture zone (outermost 20px) so
+      // OS navigation and app horizontal paging never fight each other.
+      const vw = window.innerWidth || main.clientWidth
+      if (touch.clientX < 20 || touch.clientX > vw - 20) {
+        swipe.current.active = false
+        return
+      }
       const target = event.target as Element
       // This gesture may already belong to something local (an input, an
       // overlay, or a horizontally scrollable/tab region). Resolve the owner
       // from the touch origin and step aside for the whole gesture — the
       // decision is never revisited on move/end.
-      if (localSwipeOwner(target)) {
+      if (localSwipeOwner(target, main)) {
         swipe.current.active = false
         return
       }
       // every new touch starts from a guaranteed-clean visual state
       resetDragAndAnimations()
-      const touch = event.touches[0]
       swipe.current = {
         startX: touch.clientX, startY: touch.clientY,
         lastX: touch.clientX, lastT: performance.now(),
@@ -2085,19 +2320,35 @@ function CAMPUSApp() {
       const dy = touch.clientY - state.startY
 
       if (!state.mode) {
-        if (Math.abs(dx) > 12 && Math.abs(dx) > Math.abs(dy) * 1.5) {
-          // rightward pulls belong to the nav drawer on Home; every other
-          // page flip is handled as paging (so back-swipes work from the edge)
-          state.mode = dx > 0 && activeNavRef.current === 'Home' ? 'sidebar' : 'page'
-        } else if (dx > 14 && dx > Math.abs(dy) && activeNavRef.current === 'Home') {
-          // eased pull so the drawer opens even from a sloppier horizontal drag
-          state.mode = 'sidebar'
-        } else if (Math.abs(dy) > 14) {
+        if (Math.abs(dy) > 12 && Math.abs(dy) >= Math.abs(dx)) {
           state.active = false // vertical scroll — never hijack
           return
+        }
+        if (Math.abs(dx) > 16 && Math.abs(dx) > Math.abs(dy) * 1.75) {
+          if (dx > 0 && activeNavRef.current === 'Home') {
+            // Drawer swipe only from the left side, never from mid-card drags.
+            if (state.startX <= 64) {
+              state.mode = 'sidebar'
+            } else {
+              state.active = false
+              return
+            }
+          } else if (neighborPage(dx)) {
+            state.mode = 'page'
+          } else {
+            // At a boundary (e.g. Profile swiping left): nothing to reveal.
+            state.active = false
+            return
+          }
         } else {
           return
         }
+      }
+
+      if (!event.cancelable) {
+        state.active = false
+        clearDragStyles()
+        return
       }
 
       const now = performance.now()
@@ -2115,7 +2366,7 @@ function CAMPUSApp() {
       const width = main.clientWidth
       if (state.mode === 'page') {
         main.classList.add('swiping')
-        const shift = Math.max(-width * 0.8, Math.min(width * 0.8, dx * 0.9))
+        const shift = Math.max(-width * 0.85, Math.min(width * 0.85, dx * 0.88))
         main.style.transform = `translateX(${shift}px)`
       } else if (state.mode === 'sidebar') {
         const sidebar = sidebarRef.current
@@ -2128,6 +2379,7 @@ function CAMPUSApp() {
     }
 
     const finishOrCancel = (event: TouchEvent) => {
+      void event
       const state = swipe.current
       if (!state.active) return
       state.active = false
@@ -2135,7 +2387,7 @@ function CAMPUSApp() {
 
       const width = main.clientWidth
       if (state.mode === 'page') {
-        const commit = Math.abs(state.dx) > width * 0.24 || Math.abs(state.vel) > 0.55
+        const commit = Math.abs(state.dx) > width * 0.24 || Math.abs(state.vel) > 0.52
         const target = commit ? neighborPage(state.dx) : null
         if (target) {
           // synchronous commit: clear drag state and navigate in one go.
@@ -2150,19 +2402,24 @@ function CAMPUSApp() {
         }
       } else {
         const sidebar = sidebarRef.current
-        const open = state.dx > width * 0.28 || state.vel > 0.55
+        const open = state.dx > width * 0.28 || state.vel > 0.52
         if (open && sidebar) {
           // keep the dragged position, hand control back to the CSS
           // transition so the drawer glides the last bit instead of snapping
           sidebar.classList.remove('swiping')
-          sidebar.style.transition = 'transform 0.3s cubic-bezier(0.22, 0.61, 0.36, 1)'
+          sidebar.style.transition = 'transform 0.28s cubic-bezier(0.22, 0.61, 0.36, 1)'
           setMobileMenu(true)
           queueDragCleanup(() => {
             if (sidebarRef.current === sidebar) sidebar.style.transform = ''
-            queueDragCleanup(() => clearDragStyles(), 360)
-          }, 30)
+            queueDragCleanup(() => clearDragStyles(), 340)
+          }, 24)
+        } else if (sidebar) {
+          sidebar.classList.remove('swiping')
+          sidebar.style.transition = 'transform 0.24s cubic-bezier(0.22, 0.61, 0.36, 1)'
+          sidebar.style.transform = ''
+          queueDragCleanup(() => clearDragStyles(), 260)
         } else {
-          clearDragStyles() // slides back under its own transition
+          clearDragStyles()
         }
       }
     }
@@ -2321,6 +2578,20 @@ function CAMPUSApp() {
     try {
       const state = await db.castPollVote(post.id, optionIds)
       setPollStateMap(current => ({ ...current, [post.id]: state }))
+      {
+        const f = extractPostFeatures(post)
+        telemetry.recordBehavioralSignal({
+          signalType: 'poll_vote',
+          targetKind: 'poll',
+          targetId: post.id,
+          topics: f.topics,
+          hashtags: f.hashtags,
+          authorKey: post.anonymous ? null : post.handle,
+          anonymous: Boolean(post.anonymous),
+          format: 'poll',
+          surface: 'for_you',
+        })
+      }
       return true
     } catch (error) {
       flash(db.friendlyMessage(error))
@@ -2682,6 +2953,25 @@ function CAMPUSApp() {
           onSent={count => flash(count === 1 ? 'Sent to 1 chat.' : `Sent to ${count} chats.`)}
         />
       )}
+      {user && (
+        <ConsentModal
+          open={consentModalOpen}
+          scope={user.id}
+          onDone={saved => {
+            setConsentState(saved)
+            setConsentModalOpen(false)
+            setAlgoVersion(v => v + 1)
+            flash(
+              saved.trainingConsent
+                ? 'Personalization & model training enabled — thank you!'
+                : saved.personalizationEnabled
+                  ? 'On-device personalization active (no training uploads).'
+                  : 'Standard non-personalized campus ranking enabled.',
+            )
+          }}
+          onClose={() => setConsentModalOpen(false)}
+        />
+      )}
     </>
   )
 
@@ -2745,7 +3035,7 @@ function CAMPUSApp() {
       suggested={trends}
       onClose={() => { setSearchOpen(false); setSearchSeed('') }}
       onSubmit={submitSearch}
-      onOpenProfile={personId => { setViewingProfileId(personId); navigate('Profile') }}
+      onOpenProfile={personId => void openMentionProfile(personId)}
       onMessagePerson={personId => void messagePerson(personId)}
       onOpenCommunity={clubId => { navigate('Communities'); setOpenCommunityId(clubId); setCommunityTab(null) }}
       onExploreCollege={hit => {
@@ -3030,6 +3320,7 @@ function CAMPUSApp() {
                   onSignOut={signOut}
                   onOpenPost={openPostDetail}
                   onCreatePost={kind => { openComposer(kind) }}
+                  onOpenConsent={() => setConsentModalOpen(true)}
                 />
               : activeNav === 'Communities'
                 ? <Communities

@@ -15,6 +15,7 @@ import {
   formatInsight, rankQuizzes, quizDurationLabel, nextInterestScore,
   NEUTRAL_PROFILE, type InterestProfile,
 } from '../lib/pulse/engine'
+import { syncExplicitTopicsToScope } from '../lib/algorithm/userModel'
 import ReportDialog from './ReportDialog'
 
 type Identity = { id: string; name: string; username: string; initials: string }
@@ -337,6 +338,9 @@ export default function Pulse({ identity, configured, isMember, requireAuth, not
       const explicit: Record<string, boolean> = {}
       for (const row of p.interests) { interests[row.topic] = Number(row.score); explicit[row.topic] = row.explicit }
       setProfile({ personalization: p.personalization, interests, explicit })
+      if (identity?.id && p.personalization) {
+        syncExplicitTopicsToScope(identity.id, interests as Partial<Record<TopicKey, number>>)
+      }
     }
     setSectionErrors({
       deck: deckRes.status === 'rejected' ? reasonOf(deckRes) : undefined,
@@ -578,8 +582,12 @@ export default function Pulse({ identity, configured, isMember, requireAuth, not
       if (!p) return p
       const interests = { ...p.interests }
       const explicit = { ...p.explicit }
-      if (next === 'neutral') { delete interests[topic]; explicit[topic] = false }
-      else { interests[topic] = nextInterestScore(interests[topic] ?? null, next); explicit[topic] = true }
+      const nextScore = next === 'neutral' ? undefined : nextInterestScore(interests[topic] ?? null, next)
+      if (nextScore === undefined) { delete interests[topic]; explicit[topic] = false }
+      else { interests[topic] = nextScore; explicit[topic] = true }
+      if (identity?.id) {
+        syncExplicitTopicsToScope(identity.id, { [topic]: nextScore ?? 0.2 } as Partial<Record<TopicKey, number>>)
+      }
       return { ...p, interests, explicit }
     })
     try {

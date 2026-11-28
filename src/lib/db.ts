@@ -4,6 +4,7 @@ import { publicWebOrigin } from '../platform/platform'
 import * as clientCache from './cache'
 import { cachedMediaUrl, warmMedia } from './mediaCache'
 import { clearSignedMediaSession } from './signedMedia'
+import { computeCompatibleForYouScore } from './algorithm/ranker'
 
 /**
  * Cache namespace for per-user rows. AuthProvider sets this as soon as a
@@ -690,7 +691,11 @@ export async function clearUserCaches(userId: string): Promise<void> {
   personaCache.clear()
   clearSignedMediaSession()
   try { localStorage.removeItem(CHAT_THREAD_INDEX) } catch { /* ignore */ }
-  await clientCache.clearScope(userId)
+  await Promise.all([
+    clientCache.clearScope(userId),
+    import('./algorithm/userModel').then(m => m.clearUserModel(userId)).catch(() => undefined),
+    import('./telemetry').then(m => m.clearTelemetryScope(userId)).catch(() => undefined),
+  ])
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1849,19 +1854,10 @@ export async function fetchTrendingTags(limit = 8): Promise<[string, number][]> 
 export type FollowSuggestion = { id: string; username: string; name: string; avatarUrl: string | null }
 
 /**
- * Instagram-style For You ranking. Recency dominates: the ranking only gets
- * to shuffle posts once engagement or affinity is genuinely large, so a
- * "just now" post already outranks an old, mildly-liked one. Heavy virality
- * (dozens of likes) can still cut through a day later, like Instagram's.
+ * Multi-signal For You compatibility helper (delegates to the ranking engine).
  */
 export function forYouScore(post: CampusPost, viewerFollowed: boolean, sameCollege: boolean): number {
-  const ageHours = post.createdAt
-    ? Math.max(0, (Date.now() - new Date(post.createdAt).getTime()) / 3_600_000)
-    : 24
-  const recency = Math.exp(-ageHours / 12) // fresh ≈ 1, 12h ≈ 0.37, a day ≈ 0.14, a week ≈ 0
-  const engagement = Math.log2(1 + post.likes * 2 + post.comments * 3)
-  const affinity = (viewerFollowed ? 0.6 : 0) + (sameCollege ? 0.3 : 0)
-  return 8 * recency + 1.2 * engagement + affinity
+  return computeCompatibleForYouScore(post, viewerFollowed, sameCollege)
 }
 
 /** Resolve a @username to a profile id for mention links (cached per session). */

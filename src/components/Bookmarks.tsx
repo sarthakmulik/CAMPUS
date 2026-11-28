@@ -6,6 +6,7 @@ import {
 import * as bk from '../lib/bookmarks'
 import { SAVED_KIND_LABEL } from '../lib/bookmarks'
 import type { SavedFilter, SavedItem, SavedKind } from '../lib/bookmarks'
+import * as clientCache from '../lib/cache'
 import { relativeTime } from '../lib/db'
 import { useSignedMedia } from '../lib/signedMedia'
 
@@ -67,8 +68,34 @@ export default function Bookmarks({ identity, configured, requireAuth, notify, o
 
   const fetchPage = useCallback(async (replace: boolean, nextCursor: bk.SavedPage['next']) => {
     const id = ++requestId.current
-    if (replace) setLoading(true)
-    else setLoadingMore(true)
+    const cacheKey = `bookmarks:${filter}`
+    const canCache = replace && !query && Boolean(identity?.id)
+    let hadCached = false
+    if (canCache && identity?.id) {
+      const mem = clientCache.peek<bk.SavedPage>(cacheKey, identity.id)
+      if (mem?.value) {
+        hadCached = true
+        setRows(mem.value.items.map(item => ({ item, key: `${item.kind}:${item.id}:${item.savedAt}` })))
+        setCursor(mem.value.next)
+        setEverLoaded(true)
+        setLoading(false)
+        firstLoadDone.current = true
+      } else {
+        setLoading(true)
+        void clientCache.get<bk.SavedPage>(cacheKey, identity.id).then(disk => {
+          if (requestId.current !== id || !disk?.value || firstLoadDone.current) return
+          setRows(disk.value.items.map(item => ({ item, key: `${item.kind}:${item.id}:${item.savedAt}` })))
+          setCursor(disk.value.next)
+          setEverLoaded(true)
+          setLoading(false)
+          firstLoadDone.current = true
+        }).catch(() => undefined)
+      }
+    } else if (replace) {
+      setLoading(true)
+    } else {
+      setLoadingMore(true)
+    }
     setError(null)
     try {
       const result = await bk.fetchSavedPage(filter, query, replace ? null : nextCursor)
@@ -82,19 +109,24 @@ export default function Bookmarks({ identity, configured, requireAuth, notify, o
       setCursor(result.next)
       setEverLoaded(true)
       firstLoadDone.current = true
+      if (canCache && identity?.id) {
+        void clientCache.set(cacheKey, result, identity.id).catch(() => undefined)
+      }
     } catch (err) {
       if (requestId.current !== id) return
-      setRows([])
-      setEverLoaded(false)
-      firstLoadDone.current = false
-      setError(err instanceof Error ? err.message : 'Could not load your saved items.')
+      if (!hadCached) {
+        setRows([])
+        setEverLoaded(false)
+        firstLoadDone.current = false
+        setError(err instanceof Error ? err.message : 'Could not load your saved items.')
+      }
     } finally {
       if (requestId.current === id) {
         setLoading(false)
         setLoadingMore(false)
       }
     }
-  }, [filter, query])
+  }, [filter, query, identity?.id])
 
   /** initial load + every filter / search change */
   useEffect(() => {

@@ -51,6 +51,8 @@ export type CampusView = {
   q?: string | null
   /** a direct/group conversation occupies the screen on mobile */
   dm?: { id: string } | null
+  /** viewing a specific member profile (null/omitted = own profile) */
+  pid?: string | null
 }
 
 type CampusState = {
@@ -84,6 +86,7 @@ function normaliseView(view: CampusView): CampusView {
   if (view.conf && view.nav === 'Home') next.conf = true
   if (view.q) next.q = view.q
   if (view.dm?.id) next.dm = { id: view.dm.id }
+  if (view.pid && view.nav === 'Profile') next.pid = view.pid
   return next
 }
 
@@ -92,6 +95,20 @@ function normaliseView(view: CampusView): CampusView {
 type OverlayCloser = () => void
 const overlayClosers = new Map<string, OverlayCloser>()
 let overlaySeq = 0
+
+export function hasOpenOverlays(): boolean {
+  return overlayClosers.size > 0
+}
+
+export function closeTopOverlay(): boolean {
+  if (overlayClosers.size === 0) return false
+  const openKeys = [...overlayClosers.keys()]
+  const topKey = openKeys[openKeys.length - 1]
+  const closer = overlayClosers.get(topKey)
+  overlayClosers.delete(topKey)
+  if (closer) closer()
+  return true
+}
 
 /* ---- listener ---------------------------------------------------------- */
 
@@ -106,21 +123,8 @@ let installed = false
 let myDepth = 0
 /** the view the shell currently believes is the top history entry */
 let lastPushedView: CampusView | null = null
-
-function drainStaleOverlay(maxSteps = 12): boolean {
-  /* The current entry is an overlay whose closer is gone (it was closed as
-     a side effect). Keep popping until a live view surfaces. Bounded. */
-  for (let i = 0; i < maxSteps; i++) {
-    const entry = decodeState(window.history.state)
-    if (!entry) return false // left our stack entirely
-    if (entry.overlay && !overlayClosers.has(entry.overlay)) {
-      window.history.back()
-      continue
-    }
-    return true // a live entry is on top now; popstate will apply it
-  }
-  return false // pathological stack; stop consuming Back presses
-}
+/** bounded hop counter for asynchronous stale-overlay draining */
+let staleDrainRemaining = 12
 
 function onPopState(event: PopStateEvent) {
   if (!handlers) return
@@ -129,28 +133,27 @@ function onPopState(event: PopStateEvent) {
   myDepth = typeof entry.d === 'number' ? entry.d : myDepth
   if (entry.overlay) {
     // destination is an overlay entry. Forward into an open one: nothing to
-    // do. A stale one (closed elsewhere) is drained silently so abandoned
-    // entries never become dead Back presses.
-    if (!overlayClosers.has(entry.overlay) && !drainStaleOverlay()) {
-      handlers.onView(entry.view ?? { nav: 'Home' })
+    // do. A stale one (closed elsewhere) steps back ONCE per popstate event
+    // so history.back() (which is asynchronous) never queues 12 exits at once.
+    if (!overlayClosers.has(entry.overlay)) {
+      if (staleDrainRemaining > 0 && entry.d > 0) {
+        staleDrainRemaining -= 1
+        window.history.back()
+      } else {
+        staleDrainRemaining = 12
+        handlers.onView(entry.view ?? { nav: 'Home' })
+      }
+    } else {
+      staleDrainRemaining = 12
     }
     return
   }
+  staleDrainRemaining = 12
   // Destination is a plain view. If an overlay is open ABOVE it, this Back
   // press means "close the overlay" — the view underneath already matches.
   // (popstate carries the DESTINATION's state, so the just-left overlay's
   // entry can never be seen here; the open-registry is the only signal.)
-  if (overlayClosers.size > 0) {
-    const openKeys = [...overlayClosers.keys()]
-    const topKey = openKeys[openKeys.length - 1]
-    const closer = overlayClosers.get(topKey)
-    if (closer) {
-      overlayClosers.delete(topKey)
-      closer()
-      return
-    }
-    overlayClosers.delete(topKey)
-  }
+  if (closeTopOverlay()) return
   if (entry.view) {
     const view = normaliseView(entry.view)
     lastPushedView = view
@@ -210,6 +213,7 @@ export function viewCoreKey(view: CampusView): string {
     conf: view.conf ?? null,
     q: view.q ?? null,
     dm: view.dm?.id ?? null,
+    pid: view.pid ?? null,
   })
 }
 

@@ -4,6 +4,7 @@ import {
   Repeat2, Settings2, ShieldCheck, Sparkles, Store, Tag, UserPlus, Users, X,
 } from 'lucide-react'
 import * as db from '../lib/db'
+import * as clientCache from '../lib/cache'
 import type { NotificationFilter, NotificationItem } from '../lib/db'
 import { initialsFor, relativeTime } from '../lib/db'
 import NotificationSettings from './NotificationSettings'
@@ -292,7 +293,32 @@ export default function NotificationCenter({
   const fetchPage = useCallback((replace: boolean, offset: number) => {
     if (!configured) { setLoading(false); return }
     const id = ++requestId.current
-    if (replace) { setLoading(true); itemsRef.current = [] } else setLoadingMore(true)
+    const cacheKey = `notif:${filter}`
+    let hadCache = false
+    if (replace) {
+      const mem = clientCache.peek<NotificationItem[]>(cacheKey, identity.id)
+      if (mem?.value?.length) {
+        hadCache = true
+        itemsRef.current = mem.value
+        setRows(decorate(mem.value))
+        setEverLoaded(true)
+        setLoading(false)
+      } else {
+        setLoading(true)
+        itemsRef.current = []
+        void clientCache.get<NotificationItem[]>(cacheKey, identity.id).then(disk => {
+          if (requestId.current !== id || !disk?.value?.length) return
+          if (itemsRef.current.length === 0) {
+            itemsRef.current = disk.value
+            setRows(decorate(disk.value))
+            setEverLoaded(true)
+            setLoading(false)
+          }
+        }).catch(() => undefined)
+      }
+    } else {
+      setLoadingMore(true)
+    }
     setError(null)
     db.fetchNotifications(filter, PAGE_SIZE, offset)
       .then(fetched => {
@@ -306,19 +332,27 @@ export default function NotificationCenter({
         setRows(decorate(keep))
         setEverLoaded(true)
         setMore(fetched.length === PAGE_SIZE)
+        if (replace) {
+          void clientCache.set(cacheKey, fetched, identity.id).catch(() => undefined)
+        }
       })
       .catch(err => {
         if (requestId.current !== id) return
-        setError(err instanceof Error ? err.message : 'Could not load notifications.')
-        if (replace) { setRows([]); itemsRef.current = [] }
+        if (!hadCache && itemsRef.current.length === 0) {
+          setError(err instanceof Error ? err.message : 'Could not load notifications.')
+          if (replace) { setRows([]); itemsRef.current = [] }
+        }
       })
       .finally(() => {
         if (requestId.current === id) { setLoading(false); setLoadingMore(false) }
       })
-  }, [filter, configured, decorate])
+  }, [filter, configured, decorate, identity.id])
 
   useEffect(() => {
-    setRows([]); setEverLoaded(false); setMore(false); itemsRef.current = []
+    const cached = clientCache.peek<NotificationItem[]>(`notif:${filter}`, identity.id)
+    if (!cached?.value?.length) {
+      setRows([]); setEverLoaded(false); setMore(false); itemsRef.current = []
+    }
     fetchPage(true, 0)
   }, [filter, configured, identity.id, fetchPage])
 

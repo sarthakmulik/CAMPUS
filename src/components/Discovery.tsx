@@ -7,6 +7,9 @@ import * as cm from '../lib/communities'
 import * as db from '../lib/db'
 import * as ev from '../lib/events'
 import * as bk from '../lib/bookmarks'
+import { rankDiscoveryPosts } from '../lib/algorithm/ranker'
+import { peekUserModel } from '../lib/algorithm/userModel'
+import * as telemetry from '../lib/telemetry'
 import { useSignedMediaUrl } from '../lib/signedMedia'
 import { MIN_QUERY, useCampusSearch } from '../lib/useCampusSearch'
 import type { CampusPost, PollState } from '../types'
@@ -313,12 +316,19 @@ const FEED_FILTERS: { key: PostFilter; label: string }[] = [
 ]
 
 /**
- * Engagement rank for a loaded page: likes plus replies, weighted 2:1, both
- * taken from the RPC's own columns. Per-page only — this is not a global
- * popularity claim, so nothing is inferred for posts never loaded.
+ * Multi-signal Discovery feed ranking for a loaded page: combines breakout
+ * engagement velocity, topic/format affinity, and creator diversity.
  */
-function rankByEngagement(rows: CampusPost[]): CampusPost[] {
-  return [...rows].sort((a, b) => (b.likes + b.comments * 2) - (a.likes + a.comments * 2))
+function rankByEngagement(rows: CampusPost[], viewerCollegeId?: string | null, following?: string[]): CampusPost[] {
+  const consent = telemetry.peekConsentState()
+  const model = peekUserModel(db.getCacheScope())
+  return rankDiscoveryPosts(rows, {
+    model,
+    personalizationEnabled: consent.personalizationEnabled,
+    followHandles: following ? new Set(following) : undefined,
+    viewerCollegeId: viewerCollegeId ?? null,
+    seedKey: `discover:${new Date().toISOString().slice(0, 10)}`,
+  })
 }
 
 export default function Discovery(props: DiscoveryProps) {
@@ -442,7 +452,7 @@ export default function Discovery(props: DiscoveryProps) {
     // are actually moving; `loadMore` appends the next page the same way, and
     // nothing here is estimated, duplicated or invented.
     const posts = db.fetchFeedPage(0, FEED_PAGE)
-      .then(rows => rankByEngagement(rows))
+      .then(rows => rankByEngagement(rows, myCollegeId, following))
       .catch(() => [] as CampusPost[])
 
     const communities = cm.listCommunities({ sort: 'popular', limit: 5 }).catch(() => [])
@@ -504,7 +514,7 @@ export default function Discovery(props: DiscoveryProps) {
     setFeedError(null)
     db.fetchFeedPage(feedOffset, FEED_PAGE)
       .then(rows => {
-        const next = rankByEngagement(rows)
+        const next = rankByEngagement(rows, myCollegeId, following)
         setPopularPosts(current => {
           const seen = new Set(current.map(post => post.id))
           return [...current, ...next.filter(post => !seen.has(post.id))]

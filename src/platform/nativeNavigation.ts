@@ -19,16 +19,21 @@ import { isNativeApp, publicWebOrigin } from './platform'
 let installed = false
 let lastBackPress = 0
 
-export function initNativeNavigation(onExitHint: (message: string) => void): void {
+export function initNativeNavigation(
+  onExitHint: (message: string) => void,
+  onRootBack?: () => boolean,
+): void {
   if (!isNativeApp || installed) return
   installed = true
 
   void CapacitorApp.addListener('backButton', () => {
+    if (navHistory.closeTopOverlay()) return
     const entry = navHistory.decodeState(window.history.state)
     if (entry && entry.d > 0) {
       window.history.back()
       return
     }
+    if (onRootBack?.()) return
     const now = Date.now()
     if (now - lastBackPress < 2000) {
       void CapacitorApp.exitApp()

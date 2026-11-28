@@ -4,11 +4,13 @@ import { supabase } from '../lib/supabase'
 import {
   ShieldCheck, LayoutDashboard, Users, Building2, Megaphone, ScrollText,
   Ban, RotateCcw, Crown, Search, UserCog, AlertCircle, Clock,
-  Flag, AlertTriangle, EyeOff, Eye, Check, X, Sparkles,
-  FileSearch, Image as ImageIcon,
+  Flag, AlertTriangle, EyeOff, Eye, Check, X, Sparkles, SlidersHorizontal,
+  FileSearch, Image as ImageIcon, Download, Trash2,
 } from 'lucide-react'
 import { AdsAdmin } from './AdsAdmin'
 import { useSignedMedia } from '../lib/signedMedia'
+import * as telemetry from '../lib/telemetry'
+import { DEFAULT_ALGORITHM_WEIGHTS } from '../lib/algorithm/ranker'
 import {
   StaffAccountRow, StaffAuditRow, Profile, ModerationReportRow,
   loadStaffRoster, loadStaffAudit, findStaffTargets, staffRpc,
@@ -36,6 +38,7 @@ const TABS = [
   { key: 'moderation', label: 'Moderation', icon: Flag },
   { key: 'advertising', label: 'Advertising', icon: Megaphone },
   { key: 'pulse', label: 'Pulse', icon: Sparkles },
+  { key: 'algorithm', label: 'Algorithm & AI', icon: SlidersHorizontal },
   { key: 'colleges', label: 'Colleges', icon: Building2 },
   { key: 'staff', label: 'Staff & Audit', icon: ScrollText },
 ] as const
@@ -144,6 +147,9 @@ export function StaffConsole({ flash }: { flash: (message: string) => void }) {
       {tab === 'pulse' && (ops?.pulse
         ? <div className="staff-embed"><PulseAdminTab busy={busy} setBusy={setBusy} flash={flash} bump={() => setRefreshTick(t => t + 1)}/></div>
         : <div className="staff-empty">Your staff scopes do not include the pulse namespace.</div>)}
+      {tab === 'algorithm' && (
+        <AlgorithmAdminTab busy={busy} setBusy={setBusy} flash={flash}/>
+      )}
       {tab === 'colleges' && <CollegesTab flash={flash}/>}
       {tab === 'staff' && (ops?.provision || ops
         ? <StaffTab
@@ -1514,3 +1520,184 @@ function PulseAdminTab({ busy, setBusy, flash, bump }: {
     </div>
   )
 }
+
+/* ---- Algorithm & Training Dataset tab (0075 + 0076) ---------------------- */
+
+const WEIGHT_FIELDS: Array<{ key: keyof telemetry.RemoteAlgorithmConfig; label: string; hint: string; min: number; max: number; step: number }> = [
+  { key: 'recency_weight', label: 'Recency impulse', hint: 'Freshness priority (default 1.0)', min: 0.1, max: 5, step: 0.1 },
+  { key: 'engagement_weight', label: 'Discussion & engagement', hint: 'Comments, reposts, likes quality', min: 0.1, max: 5, step: 0.1 },
+  { key: 'social_weight', label: 'Follow & creator affinity', hint: 'Followed + interacted creators', min: 0.1, max: 5, step: 0.1 },
+  { key: 'topic_weight', label: 'Topic & hashtag match', hint: 'Learned + Pulse topic alignment', min: 0, max: 5, step: 0.1 },
+  { key: 'format_weight', label: 'Format preference', hint: 'Reels / carousels / polls / text', min: 0, max: 5, step: 0.1 },
+  { key: 'campus_weight', label: 'College proximity & season', hint: 'Same-campus & seasonal lift', min: 0, max: 5, step: 0.1 },
+  { key: 'exploration_weight', label: 'Discovery exploration', hint: 'New voices & unseen creator slots', min: 0, max: 3, step: 0.1 },
+  { key: 'fatigue_weight', label: 'Repetition damping', hint: 'Down-ranks already seen posts', min: 0, max: 4, step: 0.1 },
+]
+
+function AlgorithmAdminTab({ busy, setBusy, flash }: {
+  busy: boolean; setBusy: (b: boolean) => void; flash: (message: string) => void
+}) {
+  const [stats, setStats] = useState<telemetry.TrainingDatasetStats | null>(null)
+  const [weights, setWeights] = useState<telemetry.RemoteAlgorithmConfig>({
+    ...DEFAULT_ALGORITHM_WEIGHTS,
+    retention_days: 180,
+  })
+  const [error, setError] = useState<string | null>(null)
+
+  const loadAll = useCallback(async () => {
+    setError(null)
+    try {
+      const [s, cfg] = await Promise.all([
+        telemetry.adminTrainingDatasetStats(),
+        telemetry.loadAlgorithmConfig(),
+      ])
+      setStats(s)
+      setWeights(cfg)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Algorithm metrics failed to load (ensure migrations 0075 & 0076 are applied).')
+    }
+  }, [])
+
+  useEffect(() => { void loadAll() }, [loadAll])
+
+  const saveWeights = async () => {
+    if (busy) return
+    setBusy(true)
+    try {
+      const saved = await telemetry.adminSetAlgorithmConfig(weights)
+      setWeights(saved)
+      flash('Algorithm ranking weights updated live.')
+    } catch (err) {
+      flash(err instanceof Error ? err.message : 'Could not update weights.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const resetWeights = () => {
+    setWeights({ ...DEFAULT_ALGORITHM_WEIGHTS, retention_days: 180 })
+  }
+
+  const exportJsonl = async () => {
+    if (busy) return
+    setBusy(true)
+    try {
+      const rows = await telemetry.adminExportTrainingSignals(5000)
+      if (rows.length === 0) {
+        flash('No consented training signals collected yet.')
+        return
+      }
+      const jsonl = rows.map(row => JSON.stringify(row)).join('\n')
+      const blob = new Blob([jsonl], { type: 'application/x-ndjson' })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `campus-training-signals-${new Date().toISOString().slice(0, 10)}.jsonl`
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      window.setTimeout(() => URL.revokeObjectURL(url), 4000)
+      flash(`Exported ${rows.length} anonymized training signal${rows.length === 1 ? '' : 's'} (.jsonl).`)
+    } catch (err) {
+      flash(err instanceof Error ? err.message : 'Export failed.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const pruneOld = async () => {
+    if (busy) return
+    setBusy(true)
+    try {
+      const removed = await telemetry.adminPruneTrainingSignals(weights.retention_days)
+      flash(`Pruned ${removed} expired signal${removed === 1 ? '' : 's'} older than ${weights.retention_days} days.`)
+      await loadAll()
+    } catch (err) {
+      flash(err instanceof Error ? err.message : 'Prune failed.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="staff-stack">
+      {error && (
+        <div className="staff-error"><AlertCircle size={16}/><span>{error}</span></div>
+      )}
+
+      <div className="staff-grid">
+        <div className="staff-card">
+          <small>TRAINING OPT-IN</small>
+          <b>{stats ? stats.consented_users : '—'} users</b>
+          <p>{stats ? `${stats.personalization_enabled_users} using personalized feeds` : 'Waiting for metrics…'}</p>
+        </div>
+        <div className="staff-card">
+          <small>TOTAL SIGNALS</small>
+          <b>{stats ? stats.total_signals.toLocaleString() : '—'}</b>
+          <p>{stats ? `${stats.signals_last_24h} collected in last 24h` : 'Anonymized SHA-256 user_hash'}</p>
+        </div>
+        <div className="staff-card wide">
+          <small>DATASET BREAKDOWN</small>
+          {stats ? (
+            <>
+              <p><strong>By signal:</strong> {Object.entries(stats.by_signal).map(([k, v]) => `${k}: ${v}`).join(' · ') || 'None yet'}</p>
+              <p><strong>By surface:</strong> {Object.entries(stats.by_surface).map(([k, v]) => `${k}: ${v}`).join(' · ') || 'None yet'}</p>
+            </>
+          ) : <p className="staff-muted">Loading breakdown…</p>}
+          <div className="pulse-ai-row" style={{ marginTop: 10 }}>
+            <button className="staff-ghost" disabled={busy} onClick={() => void exportJsonl()}>
+              <Download size={14}/> Export JSONL Dataset
+            </button>
+            <button className="staff-ghost" disabled={busy} onClick={() => void pruneOld()}>
+              <Trash2 size={14}/> Prune &gt;{weights.retention_days}d Signals
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div className="staff-card wide">
+        <small>LIVE RANKING ENGINE WEIGHTS</small>
+        <p className="staff-muted">Adjust global ranking multipliers cleanly without pushing a new app release.</p>
+        <div className="staff-grid" style={{ marginTop: 10 }}>
+          {WEIGHT_FIELDS.map(field => (
+            <label key={field.key} className="staff-card" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <small>{field.label}</small>
+              <input
+                type="number"
+                min={field.min}
+                max={field.max}
+                step={field.step}
+                value={Number(weights[field.key] ?? 1)}
+                disabled={busy}
+                onChange={e => setWeights(w => ({ ...w, [field.key]: parseFloat(e.target.value) || 0 }))}
+              />
+              <p>{field.hint}</p>
+            </label>
+          ))}
+          <label className="staff-card" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <small>Retention window (days)</small>
+            <input
+              type="number"
+              min={7}
+              max={365}
+              step={1}
+              value={weights.retention_days}
+              disabled={busy}
+              onChange={e => setWeights(w => ({ ...w, retention_days: Math.max(7, Math.min(365, parseInt(e.target.value, 10) || 180)) }))}
+            />
+            <p>Signals older than this are pruned.</p>
+          </label>
+        </div>
+        <div className="pulse-ai-row" style={{ marginTop: 12 }}>
+          <button className="primary-button" disabled={busy} onClick={() => void saveWeights()}>
+            Save Live Weights
+          </button>
+          <button className="staff-ghost" disabled={busy} onClick={resetWeights}>
+            Reset Defaults (1.0)
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
+

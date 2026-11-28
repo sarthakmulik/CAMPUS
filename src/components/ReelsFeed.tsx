@@ -10,7 +10,12 @@ import {
 import type { CampusPost } from '../types'
 import * as bk from '../lib/bookmarks'
 import { useSavedFlag } from '../lib/bookmarks'
-import { useSignedMedia } from '../lib/signedMedia'
+import { prefetchSignedMedia, useSignedMedia } from '../lib/signedMedia'
+import { extractPostFeatures } from '../lib/algorithm/features'
+import { rankReelsFeed } from '../lib/algorithm/ranker'
+import { peekUserModel } from '../lib/algorithm/userModel'
+import * as telemetry from '../lib/telemetry'
+import { tapHaptic } from '../platform/haptics'
 import { onAppPause, onAppResume } from '../platform/lifecycle'
 import CommentsSheet from './CommentsSheet'
 import type { ShareTarget } from './chat/ShareContentSheet'
@@ -52,6 +57,26 @@ export default function ReelsFeed({ userId, identity, requireAuth, flash, onRepo
   const nextPage = useRef(0)
   const hasMore = useRef(true)
   const fetching = useRef(false)
+  const activeWatchRef = useRef<{ post: CampusPost; enteredAt: number } | null>(null)
+
+  const recordReelDwell = useCallback((post: CampusPost, enteredAt: number) => {
+    const ms = Date.now() - enteredAt
+    if (ms < 350) return
+    const features = extractPostFeatures(post)
+    telemetry.recordBehavioralSignal({
+      signalType: ms >= 8000 ? 'reel_complete' : ms < 1300 ? 'reel_skip' : 'reel_watch',
+      targetKind: 'reel',
+      targetId: post.id,
+      topics: features.topics,
+      hashtags: features.hashtags,
+      authorKey: post.anonymous ? null : post.handle,
+      anonymous: Boolean(post.anonymous),
+      format: 'reel',
+      dwellMs: ms,
+      surface: 'reels',
+      context: { hasMedia: true },
+    })
+  }, [])
 
   const loadPage = useCallback(async () => {
     if (fetching.current) return
@@ -62,7 +87,26 @@ export default function ReelsFeed({ userId, identity, requireAuth, flash, onRepo
       const rows = await fetchReels(PAGE_SIZE, offset)
       nextPage.current += 1
       hasMore.current = rows.length === PAGE_SIZE
-      setReels(current => [...current, ...rows.filter(row => !current.some(c => c.id === row.id))])
+      const consent = telemetry.peekConsentState()
+      const model = peekUserModel(userId ?? 'anon')
+      setReels(current => {
+        const fresh = rows.filter(row => !current.some(c => c.id === row.id))
+        if (current.length === 0) {
+          return rankReelsFeed(fresh, {
+            model,
+            personalizationEnabled: consent.personalizationEnabled,
+            pinnedReelId: autoOpenId,
+            seedKey: `reels:${new Date().toISOString().slice(0, 10)}`,
+          }).map(r => r.post)
+        }
+        // Preserve already-viewed prefix [0..activeIndex], rank remaining unseen tail
+        const rankedTail = rankReelsFeed(fresh, {
+          model,
+          personalizationEnabled: consent.personalizationEnabled,
+          seedKey: `reels:${new Date().toISOString().slice(0, 10)}:${offset}`,
+        }).map(r => r.post)
+        return [...current, ...rankedTail]
+      })
       // hydrate which of these reels the member actually bookmarked
       void bk.syncPostSaves(rows).catch(() => undefined)
       setError(null)
@@ -73,9 +117,39 @@ export default function ReelsFeed({ userId, identity, requireAuth, flash, onRepo
       fetching.current = false
       setLoading(false)
     }
-  }, [])
+  }, [autoOpenId, userId])
 
   useEffect(() => { void loadPage() }, [loadPage])
+
+  // Next-reel lookahead prefetch: pre-resolve signed URLs & warm media cache
+  // for the next two reels so rapid vertical swiping paints without stalls.
+  useEffect(() => {
+    const upcoming: string[] = []
+    for (const offset of [1, 2]) {
+      const m = reels[activeIndex + offset]?.media
+      if (m?.length) upcoming.push(...m)
+    }
+    if (upcoming.length > 0) prefetchSignedMedia(upcoming, 4)
+  }, [activeIndex, reels])
+
+  // Track watch completion / skip when changing active reel or leaving Reels
+  useEffect(() => {
+    const active = reels[activeIndex] ?? null
+    if (activeWatchRef.current && activeWatchRef.current.post.id !== active?.id) {
+      recordReelDwell(activeWatchRef.current.post, activeWatchRef.current.enteredAt)
+      activeWatchRef.current = null
+    }
+    if (active && (!activeWatchRef.current || activeWatchRef.current.post.id !== active.id)) {
+      activeWatchRef.current = { post: active, enteredAt: Date.now() }
+    }
+  }, [activeIndex, reels, recordReelDwell])
+
+  useEffect(() => () => {
+    if (activeWatchRef.current) {
+      recordReelDwell(activeWatchRef.current.post, activeWatchRef.current.enteredAt)
+      activeWatchRef.current = null
+    }
+  }, [recordReelDwell])
 
   // deep link: slide the stage to the shared reel once the list is here;
   // if it is not in the loaded pages, fetch it alone and put it in front.
@@ -130,11 +204,24 @@ export default function ReelsFeed({ userId, identity, requireAuth, flash, onRepo
     if (!target) return
     if (forceLike && target.liked) return // already liked: a double-tap never un-likes
     const nextLiked = forceLike ? true : !target.liked
+    if (nextLiked) tapHaptic(8)
     setReels(current => current.map(r => r.id === post.id
       ? { ...r, liked: nextLiked, likes: r.likes + (nextLiked ? 1 : -1) }
       : r))
     try {
       await dbToggleLike(post.id, userId, nextLiked)
+      const f = extractPostFeatures(post)
+      telemetry.recordBehavioralSignal({
+        signalType: nextLiked ? 'like' : 'unlike',
+        targetKind: 'reel',
+        targetId: post.id,
+        topics: f.topics,
+        hashtags: f.hashtags,
+        authorKey: post.anonymous ? null : post.handle,
+        anonymous: Boolean(post.anonymous),
+        format: 'reel',
+        surface: 'reels',
+      })
     } catch (err) {
       setReels(current => current.map(r => r.id === post.id ? { ...r, liked: target.liked, likes: target.likes } : r))
       flash(friendlyMessage(err))
@@ -143,6 +230,18 @@ export default function ReelsFeed({ userId, identity, requireAuth, flash, onRepo
 
   const openReelComments = (post: CampusPost) => {
     if (!requireAuth('join the conversation')) return
+    const f = extractPostFeatures(post)
+    telemetry.recordBehavioralSignal({
+      signalType: 'comment',
+      targetKind: 'reel',
+      targetId: post.id,
+      topics: f.topics,
+      hashtags: f.hashtags,
+      authorKey: post.anonymous ? null : post.handle,
+      anonymous: Boolean(post.anonymous),
+      format: 'reel',
+      surface: 'reels',
+    })
     setCommentsFor(post)
   }
 
@@ -150,6 +249,18 @@ export default function ReelsFeed({ userId, identity, requireAuth, flash, onRepo
     if (!requireAuth('bookmark reels')) return
     // persisted through the shared saved store (post_bookmarks row keyed to
     // this reel) — optimistic flip, rollback + honest toast on failure
+    const f = extractPostFeatures(post)
+    telemetry.recordBehavioralSignal({
+      signalType: 'save',
+      targetKind: 'reel',
+      targetId: post.id,
+      topics: f.topics,
+      hashtags: f.hashtags,
+      authorKey: post.anonymous ? null : post.handle,
+      anonymous: Boolean(post.anonymous),
+      format: 'reel',
+      surface: 'reels',
+    })
     bk.toggleSaved('reel', post.id).catch(err => flash(friendlyMessage(err)))
   }
 
@@ -157,6 +268,18 @@ export default function ReelsFeed({ userId, identity, requireAuth, flash, onRepo
    *  otherwise the legacy native-share/clipboard hand-off */
   const shareReel = (post: CampusPost) => {
     if (!requireAuth('share reels')) return
+    const f = extractPostFeatures(post)
+    telemetry.recordBehavioralSignal({
+      signalType: 'share',
+      targetKind: 'reel',
+      targetId: post.id,
+      topics: f.topics,
+      hashtags: f.hashtags,
+      authorKey: post.anonymous ? null : post.handle,
+      anonymous: Boolean(post.anonymous),
+      format: 'reel',
+      surface: 'reels',
+    })
     if (onShareContent) {
       onShareContent({
         kind: 'reel',

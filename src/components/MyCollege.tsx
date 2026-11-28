@@ -22,6 +22,9 @@ import * as db from '../lib/db'
 import * as ev from '../lib/events'
 import * as cm from '../lib/communities'
 import * as mk from '../lib/marketplace'
+import { rankForYouFeed } from '../lib/algorithm/ranker'
+import { peekUserModel } from '../lib/algorithm/userModel'
+import * as telemetry from '../lib/telemetry'
 import SignedImage from './SignedImage'
 import type { CampusPost, PollState } from '../types'
 import type { AccountStatus } from '../lib/auth'
@@ -236,13 +239,17 @@ export default function MyCollege({
   const followSet = useMemo(() => new Set(following), [following])
 
   const forYou = useMemo(() => {
-    const scored = collegePosts.map(post => ({
-      post,
-      score: db.forYouScore(post, followSet.has(post.handle), false),
-    }))
-    scored.sort((a, b) => b.score - a.score)
-    return scored.map(entry => entry.post)
-  }, [collegePosts, followSet])
+    const consent = telemetry.peekConsentState()
+    const model = peekUserModel(db.getCacheScope())
+    return rankForYouFeed(collegePosts, {
+      model,
+      personalizationEnabled: consent.personalizationEnabled,
+      followHandles: followSet,
+      viewerCollegeId: myCollegeId,
+      viewerCollege: myShort,
+      seedKey: `college:${new Date().toISOString().slice(0, 10)}`,
+    }).map(entry => entry.post)
+  }, [collegePosts, followSet, myCollegeId, myShort])
 
   /** This page's list is already college-scoped, so the college-affinity term
    *  is uniform; recency + follows + engagement decide the order. */

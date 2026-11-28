@@ -1,0 +1,130 @@
+/**
+ * Offline Action Outbox — buffers idempotent likes & bookmarks when an Android
+ * user taps inside a Wi-Fi/cellular dead zone, then replays sequentially on
+ * reconnect or app resume.
+ *
+ * Strictly skips queueing for authorization/RLS failures so denied writes
+ * still fail loudly rather than sitting in a retry loop.
+ */
+
+import * as clientCache from './cache'
+import { onAppResume } from '../platform/lifecycle'
+
+export type OutboxAction =
+  | {
+      key: string
+      kind: 'like'
+      userId: string
+      postId: string
+      liked: boolean
+      queuedAt: number
+    }
+  | {
+      key: string
+      kind: 'save'
+      userId: string
+      targetKind: 'post' | 'reel'
+      targetId: string
+      saved: boolean
+      queuedAt: number
+    }
+
+const OUTBOX_KEY = 'offline:outbox:v1'
+const MAX_ITEMS = 60
+
+type FlushHandler = (action: OutboxAction) => Promise<void>
+let boundHandler: FlushHandler | null = null
+let activeScope = 'anon'
+let initialized = false
+let flushing = false
+
+export function isLikelyNetworkError(err: unknown): boolean {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return true
+  const msg = String((err as { message?: string } | null)?.message ?? err ?? '').toLowerCase()
+  return (
+    msg.includes('failed to fetch') ||
+    msg.includes('networkerror') ||
+    msg.includes('network request failed') ||
+    msg.includes('load failed') ||
+    msg.includes('timeout') ||
+    msg.includes('offline')
+  )
+}
+
+export async function readOutbox(scope = activeScope): Promise<OutboxAction[]> {
+  if (!scope || scope === 'anon') return []
+  const hit = await clientCache.get<OutboxAction[]>(OUTBOX_KEY, scope)
+  return Array.isArray(hit?.value) ? hit.value : []
+}
+
+async function writeOutbox(items: OutboxAction[], scope = activeScope): Promise<void> {
+  if (!scope || scope === 'anon') return
+  if (items.length === 0) {
+    await clientCache.drop(OUTBOX_KEY, scope)
+  } else {
+    await clientCache.set(OUTBOX_KEY, items.slice(-MAX_ITEMS), scope)
+  }
+}
+
+export async function enqueueOutboxAction(action: OutboxAction): Promise<number> {
+  if (!action.userId || action.userId === 'anon') return 0
+  const current = await readOutbox(action.userId)
+  // Deduplicate by logical target key so rapid like -> unlike keeps final intent
+  const filtered = current.filter(item => item.key !== action.key)
+  filtered.push(action)
+  await writeOutbox(filtered, action.userId)
+  return filtered.length
+}
+
+export function initOutboxSync(scope: string | null, handler: FlushHandler): () => void {
+  activeScope = scope || 'anon'
+  boundHandler = handler
+  if (typeof window === 'undefined') return () => undefined
+
+  const trigger = () => { void flushOutbox() }
+  window.addEventListener('online', trigger)
+  const offResume = onAppResume(trigger)
+
+  if (!initialized) {
+    initialized = true
+    if (navigator.onLine) window.setTimeout(trigger, 1200)
+  }
+
+  return () => {
+    window.removeEventListener('online', trigger)
+    offResume()
+  }
+}
+
+export async function flushOutbox(scope = activeScope): Promise<number> {
+  if (flushing || !boundHandler || !scope || scope === 'anon') return 0
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return 0
+
+  flushing = true
+  try {
+    const queue = await readOutbox(scope)
+    if (queue.length === 0) return 0
+
+    const remaining: OutboxAction[] = []
+    let succeeded = 0
+    for (let i = 0; i < queue.length; i++) {
+      const item = queue[i]
+      if (item.userId !== scope) continue
+      try {
+        await boundHandler(item)
+        succeeded += 1
+      } catch (err) {
+        if (isLikelyNetworkError(err)) {
+          // Network still flaky: preserve remaining tail in order
+          remaining.push(...queue.slice(i))
+          break
+        }
+        // Authorization / deleted target: drop permanently instead of looping
+      }
+    }
+    await writeOutbox(remaining, scope)
+    return succeeded
+  } finally {
+    flushing = false
+  }
+}
