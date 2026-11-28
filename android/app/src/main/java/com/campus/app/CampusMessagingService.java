@@ -3,6 +3,7 @@ package com.campus.app;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.content.Context;
 import android.content.Intent;
 import android.graphics.Color;
 import android.net.Uri;
@@ -150,53 +151,159 @@ public class CampusMessagingService extends MessagingService {
                     "campus://post/" + postId + "?reply=" + commentId + "&nid=" + Uri.encode(nid) + "&tag=" + Uri.encode(tag),
                     id * 31 + 2));
         } else if (isChat && isUuid(chatId)) {
-            // 1) Inline Reply
-            Intent reply = new Intent(this, ReplyReceiver.class);
-            reply.putExtra("chat", chatId);
-            reply.putExtra("nid", nid);
-            reply.putExtra("tag", tag);
-            reply.putExtra("notif_id", id);
-            PendingIntent replyPi = PendingIntent.getBroadcast(
-                    this, id * 31 + 1, reply,
-                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_MUTABLE);
-            RemoteInput input = new RemoteInput.Builder(KEY_REPLY_TEXT)
-                    .setLabel("Reply")
-                    .build();
-            builder.addAction(new NotificationCompat.Action.Builder(0, "Reply", replyPi)
-                    .addRemoteInput(input)
-                    .setAllowGeneratedReplies(false)
-                    .build());
-
-            // 2) Instagram-style Like reaction on this specific message
-            if (isUuid(messageId)) {
-                Intent likeIntent = new Intent(this, ReplyReceiver.class);
-                likeIntent.setAction(ACTION_LIKE_CHAT);
-                likeIntent.putExtra("chat", chatId);
-                likeIntent.putExtra("message_id", messageId);
-                likeIntent.putExtra("nid", nid);
-                likeIntent.putExtra("tag", tag);
-                likeIntent.putExtra("notif_id", id);
-                PendingIntent likePi = PendingIntent.getBroadcast(
-                        this, id * 31 + 2, likeIntent,
-                        PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-                builder.addAction(0, "❤️ Like", likePi);
-            }
-
-            // 3) Mark Read
-            Intent readIntent = new Intent(this, ReplyReceiver.class);
-            readIntent.setAction(ACTION_MARK_READ);
-            readIntent.putExtra("chat", chatId);
-            readIntent.putExtra("nid", nid);
-            readIntent.putExtra("tag", tag);
-            readIntent.putExtra("notif_id", id);
-            PendingIntent readPi = PendingIntent.getBroadcast(
-                    this, id * 31 + 3, readIntent,
-                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-            builder.addAction(0, "Mark read", readPi);
+            attachChatActions(this, builder, chatId, title, messageId, nid, tag, id);
         }
 
         try {
             manager.notify(tag, id, builder.build());
+        } catch (SecurityException ignored) {
+        }
+    }
+
+    static void attachChatActions(
+            Context ctx,
+            NotificationCompat.Builder builder,
+            String chatId,
+            String title,
+            String messageId,
+            String nid,
+            String tag,
+            int id
+    ) {
+        // 1) Inline Reply
+        Intent reply = new Intent(ctx, ReplyReceiver.class);
+        reply.putExtra("chat", chatId);
+        reply.putExtra("title", title);
+        reply.putExtra("message_id", orEmpty(messageId));
+        reply.putExtra("nid", orEmpty(nid));
+        reply.putExtra("tag", orEmpty(tag));
+        reply.putExtra("notif_id", id);
+        PendingIntent replyPi = PendingIntent.getBroadcast(
+                ctx, id * 31 + 1, reply,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_MUTABLE);
+        RemoteInput input = new RemoteInput.Builder(KEY_REPLY_TEXT)
+                .setLabel("Reply")
+                .build();
+        builder.addAction(new NotificationCompat.Action.Builder(0, "Reply", replyPi)
+                .addRemoteInput(input)
+                .setAllowGeneratedReplies(false)
+                .build());
+
+        // 2) Instagram-style Like reaction on this specific message
+        if (isUuid(messageId)) {
+            Intent likeIntent = new Intent(ctx, ReplyReceiver.class);
+            likeIntent.setAction(ACTION_LIKE_CHAT);
+            likeIntent.putExtra("chat", chatId);
+            likeIntent.putExtra("message_id", messageId);
+            likeIntent.putExtra("nid", orEmpty(nid));
+            likeIntent.putExtra("tag", orEmpty(tag));
+            likeIntent.putExtra("notif_id", id);
+            PendingIntent likePi = PendingIntent.getBroadcast(
+                    ctx, id * 31 + 2, likeIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            builder.addAction(0, "❤️ Like", likePi);
+        }
+
+        // 3) Mark Read
+        Intent readIntent = new Intent(ctx, ReplyReceiver.class);
+        readIntent.setAction(ACTION_MARK_READ);
+        readIntent.putExtra("chat", chatId);
+        readIntent.putExtra("nid", orEmpty(nid));
+        readIntent.putExtra("tag", orEmpty(tag));
+        readIntent.putExtra("notif_id", id);
+        PendingIntent readPi = PendingIntent.getBroadcast(
+                ctx, id * 31 + 3, readIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        builder.addAction(0, "Mark read", readPi);
+    }
+
+    /**
+     * Update the MessagingStyle notification in-place after an inline reply finishes,
+     * showing the sent message under "You" and clearing the Android spinner silently.
+     */
+    static void showRepliedNotification(
+            Context ctx,
+            String chatId,
+            String title,
+            String messageId,
+            String replyText,
+            String tag,
+            int id,
+            String nid
+    ) {
+        NotificationManagerCompat manager = NotificationManagerCompat.from(ctx);
+        if (!manager.areNotificationsEnabled()) return;
+        ensureChannelsStatic(ctx);
+
+        String safeTitle = (title == null || title.isEmpty()) ? "CAMPUS" : title;
+        String safeTag = (tag == null || tag.isEmpty()) ? "campus" : tag;
+        long now = System.currentTimeMillis();
+
+        List<ChatLine> lines = CHAT_HISTORY.computeIfAbsent(chatId, k -> new ArrayList<>());
+        Person me = new Person.Builder().setName("You").build();
+        NotificationCompat.MessagingStyle style = new NotificationCompat.MessagingStyle(me);
+        synchronized (lines) {
+            lines.add(new ChatLine("You", replyText, now));
+            if (lines.size() > 6) {
+                lines.remove(0);
+            }
+            for (ChatLine line : lines) {
+                if ("You".equals(line.sender)) {
+                    style.addMessage(line.text, line.when, (Person) null);
+                } else {
+                    style.addMessage(line.text, line.when, new Person.Builder().setName(line.sender).build());
+                }
+            }
+        }
+
+        Intent openIntent = new Intent(Intent.ACTION_VIEW,
+                Uri.parse("campus://chat/" + chatId + "?nid=" + Uri.encode(orEmpty(nid)) + "&tag=" + Uri.encode(safeTag)));
+        openIntent.setPackage(ctx.getPackageName());
+        PendingIntent contentPi = PendingIntent.getActivity(
+                ctx, id * 31, openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
+        NotificationCompat.Builder builder = new NotificationCompat.Builder(ctx, CHANNEL_MESSAGES)
+                .setSmallIcon(R.drawable.ic_stat_campus)
+                .setColor(Color.parseColor(BRAND_COLOR))
+                .setContentTitle(safeTitle)
+                .setContentText("You: " + replyText)
+                .setStyle(style)
+                .setContentIntent(contentPi)
+                .setAutoCancel(true)
+                .setOnlyAlertOnce(true)
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .setWhen(now);
+
+        attachChatActions(ctx, builder, chatId, safeTitle, messageId, nid, safeTag, id);
+        try {
+            manager.notify(safeTag, id, builder.build());
+        } catch (SecurityException ignored) {
+        }
+    }
+
+    static void showReplyErrorNotification(Context ctx, String chatId, String title, String reason, String tag, int id) {
+        NotificationManagerCompat manager = NotificationManagerCompat.from(ctx);
+        if (!manager.areNotificationsEnabled()) return;
+        ensureChannelsStatic(ctx);
+        String safeTag = (tag == null || tag.isEmpty()) ? "campus" : tag;
+        Intent openIntent = new Intent(Intent.ACTION_VIEW, Uri.parse("campus://chat/" + chatId));
+        openIntent.setPackage(ctx.getPackageName());
+        PendingIntent pi = PendingIntent.getActivity(
+                ctx, id * 31, openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        NotificationCompat.Builder builder = new NotificationCompat.Builder(ctx, CHANNEL_MESSAGES)
+                .setSmallIcon(R.drawable.ic_stat_campus)
+                .setColor(Color.parseColor(BRAND_COLOR))
+                .setContentTitle((title == null || title.isEmpty()) ? "CAMPUS" : title)
+                .setContentText(reason)
+                .setContentIntent(pi)
+                .setAutoCancel(true)
+                .setOnlyAlertOnce(true)
+                .setPriority(NotificationCompat.PRIORITY_DEFAULT);
+        try {
+            manager.notify(safeTag, id, builder.build());
         } catch (SecurityException ignored) {
         }
     }
@@ -210,15 +317,20 @@ public class CampusMessagingService extends MessagingService {
     }
 
     private void ensureChannels() {
+        ensureChannelsStatic(this);
+    }
+
+    private static void ensureChannelsStatic(Context ctx) {
         if (Build.VERSION.SDK_INT < 26) return;
-        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-        makeChannel(nm, CHANNEL_DEFAULT, "CAMPUS notifications",
+        NotificationManager nm = (NotificationManager) ctx.getSystemService(NOTIFICATION_SERVICE);
+        if (nm == null) return;
+        makeChannelStatic(nm, CHANNEL_DEFAULT, "CAMPUS notifications",
                 "Follows, likes, comments, mentions and campus activity");
-        makeChannel(nm, CHANNEL_MESSAGES, "Messages",
+        makeChannelStatic(nm, CHANNEL_MESSAGES, "Messages",
                 "Direct and community chat messages");
     }
 
-    private void makeChannel(NotificationManager nm, String id, String name, String description) {
+    private static void makeChannelStatic(NotificationManager nm, String id, String name, String description) {
         NotificationChannel channel = new NotificationChannel(id, name, NotificationManager.IMPORTANCE_HIGH);
         channel.setDescription(description);
         channel.enableVibration(true);

@@ -16,6 +16,7 @@ import { tapHaptic } from '../../platform/haptics'
 
 type Props = {
   open: boolean
+  mode?: 'chat' | 'post'
   peerName: string
   busy?: boolean
   onClose: () => void
@@ -67,6 +68,7 @@ function computeCrop9x16(vw: number, vh: number, digitalZoom: number) {
  */
 export function ChatCameraModal({
   open,
+  mode = 'chat',
   peerName,
   busy = false,
   onClose,
@@ -644,8 +646,8 @@ export function ChatCameraModal({
           </div>
         ) : (
           <div className="chat-cam-title">
-            <span>{captured ? 'Send to' : '9:16 Camera'}</span>
-            <b>{peerName || 'Chat'}</b>
+            <span>{captured ? (mode === 'post' ? 'Preview' : 'Send to') : '9:16 Camera'}</span>
+            <b>{peerName || (mode === 'post' ? 'Post / Reel' : 'Chat')}</b>
           </div>
         )}
 
@@ -758,39 +760,43 @@ export function ChatCameraModal({
 
       {captured ? (
         <div className="chat-cam-review">
-          <div className="chat-cam-privacy-row">
-            <button
-              type="button"
-              className={`chat-cam-once-toggle ${!viewOnce ? 'active' : ''}`}
-              onClick={() => {
-                setViewOnce(false)
-                tapHaptic(8)
-              }}
-            >
-              <Eye size={14} /> Keep in chat
-            </button>
-            <button
-              type="button"
-              className={`chat-cam-once-toggle once ${viewOnce ? 'active' : ''}`}
-              onClick={() => {
-                setViewOnce(true)
-                tapHaptic(14)
-              }}
-            >
-              <EyeOff size={14} /> 1× View once
-            </button>
-          </div>
-          {viewOnce && (
-            <p className="chat-cam-once-note">
-              Recipient can open this {captured.kind === 'video' ? 'video' : 'photo'} once — screenshots, screen recording, and forwarding are blocked.
-            </p>
+          {mode !== 'post' && (
+            <>
+              <div className="chat-cam-privacy-row">
+                <button
+                  type="button"
+                  className={`chat-cam-once-toggle ${!viewOnce ? 'active' : ''}`}
+                  onClick={() => {
+                    setViewOnce(false)
+                    tapHaptic(8)
+                  }}
+                >
+                  <Eye size={14} /> Keep in chat
+                </button>
+                <button
+                  type="button"
+                  className={`chat-cam-once-toggle once ${viewOnce ? 'active' : ''}`}
+                  onClick={() => {
+                    setViewOnce(true)
+                    tapHaptic(14)
+                  }}
+                >
+                  <EyeOff size={14} /> 1× View once
+                </button>
+              </div>
+              {viewOnce && (
+                <p className="chat-cam-once-note">
+                  Recipient can open this {captured.kind === 'video' ? 'video' : 'photo'} once — screenshots, screen recording, and forwarding are blocked.
+                </p>
+              )}
+            </>
           )}
           <div className="chat-cam-sendbar">
             <input
               type="text"
               value={caption}
               maxLength={400}
-              placeholder={viewOnce ? 'Add a one-time caption (optional)…' : 'Add a caption…'}
+              placeholder={mode === 'post' ? 'Write a caption… (optional)' : viewOnce ? 'Add a one-time caption (optional)…' : 'Add a caption…'}
               onChange={e => setCaption(e.target.value)}
               onKeyDown={e => {
                 if (e.key === 'Enter' && !e.shiftKey) {
@@ -815,9 +821,9 @@ export function ChatCameraModal({
               className="chat-cam-send"
               onClick={() => void submitSend()}
               disabled={busy}
-              aria-label={`Send ${captured.kind}`}
+              aria-label={mode === 'post' ? `Use ${captured.kind}` : `Send ${captured.kind}`}
             >
-              {busy ? <span className="mini-spinner" /> : <><Send size={16} /> Send</>}
+              {busy ? <span className="mini-spinner" /> : <><Send size={16} /> {mode === 'post' ? 'Use' : 'Send'}</>}
             </button>
           </div>
         </div>

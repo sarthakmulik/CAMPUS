@@ -11,6 +11,8 @@ import {
 import { supabase, isSupabaseConfigured } from './supabase'
 import { publicWebOrigin } from '../platform/platform'
 import { cleanupNativePushOnLogout } from '../platform/nativePush'
+import { applyNativeRefreshedTokens, clearNativeAuthSession, syncNativeAuthSession } from '../platform/nativeAuthSync'
+import { onAppResume } from '../platform/lifecycle'
 import * as db from './db'
 
 /**
@@ -212,8 +214,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         /* link may already have been used */
       }
 
+      await applyNativeRefreshedTokens()
       const { data } = await supabase.auth.getSession()
       if (cancelled) return
+      syncNativeAuthSession(data.session, profile?.display_name ?? null)
       const sessionUser = data.session?.user
         ? { id: data.session.user.id, email: data.session.user.email }
         : null
@@ -230,6 +234,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     void boot()
 
     const listener = supabase?.auth.onAuthStateChange((_event, session) => {
+      syncNativeAuthSession(session, profile?.display_name ?? null)
       const nextUser = session?.user ? { id: session.user.id, email: session.user.email } : null
       setUser(nextUser)
       if (nextUser) {
@@ -244,9 +249,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
     })
 
+    const unsubResume = onAppResume(() => {
+      void (async () => {
+        await applyNativeRefreshedTokens()
+        if (!supabase) return
+        const { data } = await supabase.auth.getSession()
+        if (data.session) syncNativeAuthSession(data.session)
+      })()
+    })
+
     return () => {
       cancelled = true
       listener?.data.subscription.unsubscribe()
+      unsubResume()
     }
   }, [loadMember])
 
@@ -273,6 +288,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const signOut = useCallback(async () => {
     // remove this device's push registration while the RPC is still authenticated
     await cleanupNativePushOnLogout()
+    clearNativeAuthSession()
     const previous = lastUserId.current
     lastUserId.current = null
     db.setCacheScope(null)

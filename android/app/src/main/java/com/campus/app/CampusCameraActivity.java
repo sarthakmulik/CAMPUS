@@ -100,6 +100,8 @@ import java.util.concurrent.TimeUnit;
  */
 public class CampusCameraActivity extends AppCompatActivity {
 
+    public static final String EXTRA_MODE = "mode";
+    public static final String EXTRA_INITIAL_MEDIA = "initialMedia";
     public static final String EXTRA_PEER_NAME = "peerName";
     public static final String RESULT_FILE_PATH = "filePath";
     public static final String RESULT_MIME = "mime";
@@ -108,6 +110,7 @@ public class CampusCameraActivity extends AppCompatActivity {
     public static final String RESULT_CAPTION = "caption";
     public static final String RESULT_VIEW_ONCE = "viewOnce";
     public static final String RESULT_ATTACH_ONLY = "attachOnly";
+    public static final String RESULT_MEDIA_KIND = "mediaKind";
 
     private static final long HOLD_DELAY_MS = 220L;
     private static final long MAX_VIDEO_MS = 30_000L;
@@ -115,7 +118,9 @@ public class CampusCameraActivity extends AppCompatActivity {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService ioExecutor = Executors.newSingleThreadExecutor();
 
+    private String mode = "chat";
     private String peerName = "Chat";
+    private boolean handsFreeVideoMode = false;
     private int lensFacing = CameraSelector.LENS_FACING_BACK;
     private boolean torchOn = false;
     private float currentZoom = 1f;
@@ -152,17 +157,23 @@ public class CampusCameraActivity extends AppCompatActivity {
     private final List<TextView> zoomChipViews = new ArrayList<>();
     private ShutterButtonView shutterView;
     private TextView flipBottomBtn;
+    private LinearLayout captureModeRow;
+    private TextView modePhotoBtn;
+    private TextView modeVideoBtn;
     private ProgressBar busySpinner;
 
     // Review views
     private ImageView reviewImageView;
     private TextureView reviewTextureView;
     private MediaPlayer mediaPlayer;
+    private TextView sendToPill;
+    private LinearLayout privacyRow;
     private TextView keepBtn;
     private TextView onceBtn;
     private TextView onceNoteView;
     private TextView muteBtn;
     private EditText captionInput;
+    private TextView sendBtn;
 
     private long recStartMs = 0L;
     private final Runnable recTicker = new Runnable() {
@@ -205,6 +216,14 @@ public class CampusCameraActivity extends AppCompatActivity {
         getWindow().setStatusBarColor(Color.BLACK);
         getWindow().setNavigationBarColor(Color.BLACK);
 
+        String extraMode = getIntent().getStringExtra(EXTRA_MODE);
+        if ("post".equals(extraMode)) {
+            mode = "post";
+        }
+        String initialMedia = getIntent().getStringExtra(EXTRA_INITIAL_MEDIA);
+        if ("video".equals(initialMedia)) {
+            handsFreeVideoMode = true;
+        }
         String extraPeer = getIntent().getStringExtra(EXTRA_PEER_NAME);
         if (!TextUtils.isEmpty(extraPeer)) {
             peerName = extraPeer;
@@ -338,7 +357,7 @@ public class CampusCameraActivity extends AppCompatActivity {
         topBar.addView(closeBtn, new FrameLayout.LayoutParams(dp(40), dp(40), Gravity.START | Gravity.CENTER_VERTICAL));
 
         peerOrRecPill = new TextView(this);
-        peerOrRecPill.setText("Message " + peerName);
+        peerOrRecPill.setText(getIdleHeaderText());
         peerOrRecPill.setTextColor(Color.WHITE);
         peerOrRecPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         peerOrRecPill.setTypeface(Typeface.DEFAULT_BOLD);
@@ -480,8 +499,46 @@ public class CampusCameraActivity extends AppCompatActivity {
 
         bottomDock.addView(controlsRow);
 
+        if ("post".equals(mode)) {
+            captureModeRow = new LinearLayout(this);
+            captureModeRow.setOrientation(LinearLayout.HORIZONTAL);
+            captureModeRow.setGravity(Gravity.CENTER);
+            captureModeRow.setPadding(dp(4), dp(3), dp(4), dp(3));
+            captureModeRow.setBackground(makePillBg(Color.parseColor("#18FFFFFF"), 0));
+
+            modePhotoBtn = new TextView(this);
+            modePhotoBtn.setText("Photo");
+            modePhotoBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            modePhotoBtn.setTypeface(Typeface.DEFAULT_BOLD);
+            modePhotoBtn.setPadding(dp(12), dp(4), dp(12), dp(4));
+            modePhotoBtn.setOnClickListener(v -> {
+                if (isRecording) return;
+                handsFreeVideoMode = false;
+                updateCaptureModeUi();
+            });
+            captureModeRow.addView(modePhotoBtn);
+
+            modeVideoBtn = new TextView(this);
+            modeVideoBtn.setText("Reel Video");
+            modeVideoBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            modeVideoBtn.setTypeface(Typeface.DEFAULT_BOLD);
+            modeVideoBtn.setPadding(dp(12), dp(4), dp(12), dp(4));
+            modeVideoBtn.setOnClickListener(v -> {
+                if (isRecording) return;
+                handsFreeVideoMode = true;
+                updateCaptureModeUi();
+            });
+            captureModeRow.addView(modeVideoBtn);
+
+            LinearLayout.LayoutParams cmLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            );
+            cmLp.topMargin = dp(2);
+            bottomDock.addView(captureModeRow, cmLp);
+        }
+
         hintText = new TextView(this);
-        hintText.setText("Tap for photo · Hold for video (slide up to zoom)");
+        hintText.setText(getIdleHintText());
         hintText.setTextColor(Color.parseColor("#B8FFFFFF"));
         hintText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         hintText.setGravity(Gravity.CENTER);
@@ -490,6 +547,10 @@ public class CampusCameraActivity extends AppCompatActivity {
         );
         htLp.topMargin = dp(4);
         bottomDock.addView(hintText, htLp);
+
+        if ("post".equals(mode)) {
+            updateCaptureModeUi();
+        }
 
         cameraContainer.addView(bottomDock);
         rootLayout.addView(cameraContainer);
@@ -556,8 +617,8 @@ public class CampusCameraActivity extends AppCompatActivity {
         retakeBtn.setOnClickListener(v -> returnToCamera());
         reviewTop.addView(retakeBtn, new FrameLayout.LayoutParams(dp(40), dp(40), Gravity.START | Gravity.CENTER_VERTICAL));
 
-        TextView sendToPill = new TextView(this);
-        sendToPill.setText("Send to " + peerName);
+        sendToPill = new TextView(this);
+        sendToPill.setText("post".equals(mode) ? "Create Post / Reel" : "Send to " + peerName);
         sendToPill.setTextColor(Color.WHITE);
         sendToPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         sendToPill.setTypeface(Typeface.DEFAULT_BOLD);
@@ -576,12 +637,12 @@ public class CampusCameraActivity extends AppCompatActivity {
         ));
         reviewContainer.addView(reviewMediaBox);
 
-        // Review footer: Privacy mode + Caption + Send
+        // Review footer: Privacy mode (chat only) + Caption + Send/Use
         LinearLayout reviewFooter = new LinearLayout(this);
         reviewFooter.setOrientation(LinearLayout.VERTICAL);
         reviewFooter.setPadding(dp(14), dp(6), dp(14), dp(14));
 
-        LinearLayout privacyRow = new LinearLayout(this);
+        privacyRow = new LinearLayout(this);
         privacyRow.setOrientation(LinearLayout.HORIZONTAL);
         privacyRow.setGravity(Gravity.CENTER);
 
@@ -634,7 +695,7 @@ public class CampusCameraActivity extends AppCompatActivity {
         sendBar.setLayoutParams(sbLp);
 
         captionInput = new EditText(this);
-        captionInput.setHint("Add a caption…");
+        captionInput.setHint("post".equals(mode) ? "Write a caption… (optional)" : "Add a caption…");
         captionInput.setHintTextColor(Color.parseColor("#88FFFFFF"));
         captionInput.setTextColor(Color.WHITE);
         captionInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
@@ -654,8 +715,8 @@ public class CampusCameraActivity extends AppCompatActivity {
         ciLp.rightMargin = dp(8);
         sendBar.addView(captionInput, ciLp);
 
-        TextView sendBtn = new TextView(this);
-        sendBtn.setText("Send ➤");
+        sendBtn = new TextView(this);
+        sendBtn.setText("post".equals(mode) ? "Use Media ➤" : "Send ➤");
         sendBtn.setTextColor(Color.WHITE);
         sendBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         sendBtn.setTypeface(Typeface.DEFAULT_BOLD);
@@ -724,6 +785,7 @@ public class CampusCameraActivity extends AppCompatActivity {
                 Arrays.asList(Quality.HD, Quality.SD),
                 FallbackStrategy.lowerQualityOrHigherThan(Quality.SD)
             ))
+            .setTargetVideoEncodingBitRate(2_200_000)
             .build();
         videoCapture = VideoCapture.withOutput(recorder);
 
@@ -988,9 +1050,12 @@ public class CampusCameraActivity extends AppCompatActivity {
         zoomChipsRow.setVisibility(View.GONE);
         flipTopBtn.setVisibility(View.GONE);
         flipBottomBtn.setVisibility(View.INVISIBLE);
+        if (captureModeRow != null) captureModeRow.setVisibility(View.GONE);
         peerOrRecPill.setBackground(makePillBg(Color.parseColor("#E11D48"), 0));
         peerOrRecPill.setText("● REC 00:00");
-        hintText.setText("Slide finger up or down to zoom · Release to preview");
+        hintText.setText(handsFreeVideoMode
+            ? "Recording Reel… Slide up/down to zoom or tap to stop"
+            : "Slide finger up or down to zoom · Release to preview");
         shutterView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
 
         PendingRecording pending = videoCapture.getOutput().prepareRecording(
@@ -1038,13 +1103,39 @@ public class CampusCameraActivity extends AppCompatActivity {
         }
     }
 
+    private String getIdleHeaderText() {
+        if ("post".equals(mode)) {
+            return handsFreeVideoMode ? "New Reel" : "Create Post / Reel";
+        }
+        return "Message " + peerName;
+    }
+
+    private String getIdleHintText() {
+        if ("post".equals(mode) && handsFreeVideoMode) {
+            return "Tap to record 9:16 Reel · Hold to slide zoom";
+        }
+        return "Tap for photo · Hold for video (slide up to zoom)";
+    }
+
+    private void updateCaptureModeUi() {
+        if (modePhotoBtn == null || modeVideoBtn == null) return;
+        modePhotoBtn.setBackground(!handsFreeVideoMode ? makePillBg(Color.WHITE, 0) : null);
+        modePhotoBtn.setTextColor(!handsFreeVideoMode ? Color.parseColor("#0B0C10") : Color.parseColor("#D8FFFFFF"));
+        modeVideoBtn.setBackground(handsFreeVideoMode ? makePillBg(Color.parseColor("#EF4444"), 0) : null);
+        modeVideoBtn.setTextColor(Color.WHITE);
+        if (peerOrRecPill != null && !isRecording) peerOrRecPill.setText(getIdleHeaderText());
+        if (hintText != null && !isRecording) hintText.setText(getIdleHintText());
+        if (shutterView != null) shutterView.invalidate();
+    }
+
     private void resetRecordingChrome() {
         zoomChipsRow.setVisibility(View.VISIBLE);
         flipTopBtn.setVisibility(View.VISIBLE);
         flipBottomBtn.setVisibility(View.VISIBLE);
+        if (captureModeRow != null) captureModeRow.setVisibility(View.VISIBLE);
         peerOrRecPill.setBackground(makePillBg(Color.parseColor("#77000000"), 0));
-        peerOrRecPill.setText("Message " + peerName);
-        hintText.setText("Tap for photo · Hold for video (slide up to zoom)");
+        peerOrRecPill.setText(getIdleHeaderText());
+        hintText.setText(getIdleHintText());
     }
 
     private void showReviewScreen() {
@@ -1054,6 +1145,19 @@ public class CampusCameraActivity extends AppCompatActivity {
         cameraContainer.setVisibility(View.GONE);
         reviewContainer.setVisibility(View.VISIBLE);
         captionInput.setText("");
+
+        if ("post".equals(mode)) {
+            sendToPill.setText(isVideoCaptured ? "Preview Reel" : "Preview Photo");
+            sendBtn.setText(isVideoCaptured ? "Use Reel ➤" : "Use Photo ➤");
+            privacyRow.setVisibility(View.GONE);
+            onceNoteView.setVisibility(View.GONE);
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        } else {
+            sendToPill.setText("Send to " + peerName);
+            sendBtn.setText("Send ➤");
+            privacyRow.setVisibility(View.VISIBLE);
+            updatePrivacyUi();
+        }
 
         if (isVideoCaptured) {
             reviewImageView.setVisibility(View.GONE);
@@ -1155,8 +1259,8 @@ public class CampusCameraActivity extends AppCompatActivity {
         onceBtn.setBackground(viewOnce ? makePillBg(Color.parseColor("#6654F5"), 0) : makePillBg(Color.parseColor("#14FFFFFF"), Color.parseColor("#33FFFFFF")));
         onceBtn.setTextColor(Color.WHITE);
 
-        onceNoteView.setVisibility(viewOnce ? View.VISIBLE : View.GONE);
-        if (viewOnce && reviewContainer.getVisibility() == View.VISIBLE) {
+        onceNoteView.setVisibility(viewOnce && !"post".equals(mode) ? View.VISIBLE : View.GONE);
+        if (viewOnce && !"post".equals(mode) && reviewContainer.getVisibility() == View.VISIBLE) {
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         } else {
             getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
@@ -1172,8 +1276,9 @@ public class CampusCameraActivity extends AppCompatActivity {
         res.putExtra(RESULT_NAME, capturedName);
         res.putExtra(RESULT_SIZE, capturedFile.length());
         res.putExtra(RESULT_CAPTION, captionInput.getText() != null ? captionInput.getText().toString().trim() : "");
-        res.putExtra(RESULT_VIEW_ONCE, viewOnce);
+        res.putExtra(RESULT_VIEW_ONCE, !"post".equals(mode) && viewOnce);
         res.putExtra(RESULT_ATTACH_ONLY, attachOnly);
+        res.putExtra(RESULT_MEDIA_KIND, isVideoCaptured ? "video" : "photo");
         setResult(RESULT_OK, res);
         finish();
     }
@@ -1257,12 +1362,14 @@ public class CampusCameraActivity extends AppCompatActivity {
         private boolean recordingUi = false;
         private float progress = 0f;
         private boolean pointerDown = false;
-        private boolean startedRecording = false;
+        private boolean startedRecordingByHold = false;
+        private boolean startedHandsFree = false;
         private float startRawY = 0f;
         private float baseZoom = 1f;
         private final Runnable holdTrigger = () -> {
-            if (!pointerDown) return;
-            startedRecording = true;
+            if (!pointerDown || isRecording) return;
+            startedRecordingByHold = true;
+            startedHandsFree = false;
             startVideoRecording();
         };
 
@@ -1309,7 +1416,7 @@ public class CampusCameraActivity extends AppCompatActivity {
                 coreSquare.set(cx - half, cy - half, cx + half, cy + half);
                 canvas.drawRoundRect(coreSquare, dp(8), dp(8), corePaint);
             } else {
-                corePaint.setColor(Color.WHITE);
+                corePaint.setColor(handsFreeVideoMode ? Color.parseColor("#EF4444") : Color.WHITE);
                 canvas.drawCircle(cx, cy, radius - dp(7), corePaint);
             }
         }
@@ -1319,8 +1426,14 @@ public class CampusCameraActivity extends AppCompatActivity {
         public boolean onTouchEvent(MotionEvent event) {
             switch (event.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
+                    if (isRecording && startedHandsFree) {
+                        stopVideoRecording();
+                        startedHandsFree = false;
+                        return true;
+                    }
                     pointerDown = true;
-                    startedRecording = false;
+                    startedRecordingByHold = false;
+                    startedHandsFree = false;
                     startRawY = event.getRawY();
                     baseZoom = currentZoom;
                     getParent().requestDisallowInterceptTouchEvent(true);
@@ -1329,7 +1442,7 @@ public class CampusCameraActivity extends AppCompatActivity {
                     return true;
 
                 case MotionEvent.ACTION_MOVE:
-                    if (!pointerDown || !startedRecording) return true;
+                    if (!pointerDown || (!startedRecordingByHold && !isRecording)) return true;
                     float dy = startRawY - event.getRawY();
                     float slideSpanPx = dp(180);
                     float nextZoom = baseZoom + (dy / slideSpanPx) * Math.max(1f, maxZoom - 1f);
@@ -1342,10 +1455,15 @@ public class CampusCameraActivity extends AppCompatActivity {
                     pointerDown = false;
                     mainHandler.removeCallbacks(holdTrigger);
                     getParent().requestDisallowInterceptTouchEvent(false);
-                    if (startedRecording) {
+                    if (startedRecordingByHold) {
                         stopVideoRecording();
                     } else if (event.getActionMasked() == MotionEvent.ACTION_UP) {
-                        takePhoto();
+                        if (handsFreeVideoMode) {
+                            startedHandsFree = true;
+                            startVideoRecording();
+                        } else {
+                            takePhoto();
+                        }
                     }
                     return true;
             }

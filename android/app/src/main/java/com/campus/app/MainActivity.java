@@ -1,9 +1,12 @@
 package com.campus.app;
 
+import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.view.HapticFeedbackConstants;
 import android.view.View;
 import android.view.WindowManager;
 import android.webkit.JavascriptInterface;
@@ -15,6 +18,7 @@ import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowInsetsCompat;
 import com.getcapacitor.Bridge;
 import com.getcapacitor.BridgeActivity;
+import org.json.JSONObject;
 
 /**
  * The bridge activity plus three notification/inset duties:
@@ -37,6 +41,17 @@ public class MainActivity extends BridgeActivity {
      *  and receives pushes on later changes; volatile so the JS thread reads
      *  what the layout thread wrote. */
     private static volatile int insetTop = 0, insetBottom = 0, insetLeft = 0, insetRight = 0;
+    private static volatile WebView activeWebView = null;
+
+    /** Called by background ReplyReceiver when a reply/reaction lands so any live WebView refreshes cleanly. */
+    public static void notifyWebChatUpdated(final String chatId) {
+        final WebView web = activeWebView;
+        if (web == null || chatId == null || chatId.isEmpty()) return;
+        final String safeId = chatId.replaceAll("[^a-zA-Z0-9_-]", "");
+        web.post(() -> web.evaluateJavascript(
+                "try{window.dispatchEvent(new CustomEvent('campus:chat-updated',{detail:{chatId:'" + safeId + "'}}));}catch(e){}",
+                null));
+    }
 
     /** Synchronous pull for the boot script in index.html. Read-only ints —
      *  no sensitive surface is exposed to the webview. */
@@ -54,6 +69,7 @@ public class MainActivity extends BridgeActivity {
         Bridge bridge = getBridge();
         if (bridge != null) {
             WebView web = bridge.getWebView();
+            activeWebView = web;
             web.setOverScrollMode(View.OVER_SCROLL_NEVER);
             web.setVerticalScrollBarEnabled(false);
             web.setHorizontalScrollBarEnabled(false);
@@ -64,6 +80,8 @@ public class MainActivity extends BridgeActivity {
             settings.setMediaPlaybackRequiresUserGesture(false);
             web.addJavascriptInterface(new InsetsBridge(), "CampusNativeInsets");
             web.addJavascriptInterface(new SecureScreenBridge(), "CampusSecureScreen");
+            web.addJavascriptInterface(new CampusAuthBridge(), "CampusAuthBridge");
+            web.addJavascriptInterface(new CampusHapticBridge(web), "CampusHapticBridge");
             // The listener returns the insets untouched — Capacitor's own
             // (SystemBars) handlers keep receiving them.
             ViewCompat.setOnApplyWindowInsetsListener(getWindow().getDecorView(), (v, insets) -> {
@@ -72,6 +90,69 @@ public class MainActivity extends BridgeActivity {
             });
         }
         dismissSourceNotification(getIntent());
+    }
+
+    public static final String AUTH_PREFS = "campus_native_auth";
+
+    public class CampusAuthBridge {
+        @JavascriptInterface
+        public void syncSession(String url, String anonKey, String accessToken, String refreshToken, String userId, String displayName) {
+            SharedPreferences prefs = getApplicationContext().getSharedPreferences(AUTH_PREFS, Context.MODE_PRIVATE);
+            // Preserve newer tokens refreshed natively in the background until WebView consumes them
+            if (prefs.getBoolean("needs_web_sync", false)) return;
+            prefs.edit()
+                .putString("url", url != null ? url : "")
+                .putString("anon_key", anonKey != null ? anonKey : "")
+                .putString("access_token", accessToken != null ? accessToken : "")
+                .putString("refresh_token", refreshToken != null ? refreshToken : "")
+                .putString("user_id", userId != null ? userId : "")
+                .putString("display_name", displayName != null ? displayName : "You")
+                .apply();
+        }
+
+        @JavascriptInterface
+        public void clearSession() {
+            getApplicationContext().getSharedPreferences(AUTH_PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .clear()
+                .apply();
+        }
+
+        @JavascriptInterface
+        public String consumeRefreshedTokens() {
+            SharedPreferences prefs = getApplicationContext().getSharedPreferences(AUTH_PREFS, Context.MODE_PRIVATE);
+            if (!prefs.getBoolean("needs_web_sync", false)) return "";
+            String access = prefs.getString("access_token", "");
+            String refresh = prefs.getString("refresh_token", "");
+            prefs.edit().putBoolean("needs_web_sync", false).apply();
+            if (access.isEmpty() || refresh.isEmpty()) return "";
+            try {
+                JSONObject obj = new JSONObject();
+                obj.put("access_token", access);
+                obj.put("refresh_token", refresh);
+                return obj.toString();
+            } catch (Exception e) {
+                return "";
+            }
+        }
+    }
+
+    public class CampusHapticBridge {
+        private final View target;
+
+        CampusHapticBridge(View target) {
+            this.target = target;
+        }
+
+        @JavascriptInterface
+        public void tick(int strengthMs) {
+            runOnUiThread(() -> {
+                int flag = strengthMs >= 14
+                    ? HapticFeedbackConstants.CONTEXT_CLICK
+                    : HapticFeedbackConstants.CLOCK_TICK;
+                target.performHapticFeedback(flag, HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING);
+            });
+        }
     }
 
     public class SecureScreenBridge {
@@ -140,6 +221,12 @@ public class MainActivity extends BridgeActivity {
     public void onPause() {
         super.onPause();
         CampusMessagingService.setAppVisible(false);
+    }
+
+    @Override
+    public void onDestroy() {
+        activeWebView = null;
+        super.onDestroy();
     }
 
     @Override

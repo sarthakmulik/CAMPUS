@@ -227,9 +227,10 @@ export default function MyCollege({
   const [extraError, setExtraError] = useState<string | null>(null)
   const [localPolls, setLocalPolls] = useState<Record<string, PollState | null>>({})
 
-  // a refresh of the shared store invalidates the offset pages (they were
-  // relative to the previous snapshot)
-  useEffect(() => { setExtra([]); setExtraError(null) }, [posts])
+  // Only clear offset pages when the feed IDs themselves change (real reload),
+  // NOT on in-place likes/comments/reposts so scrolled feeds never jump back up.
+  const postsIdSignature = useMemo(() => posts.map(p => p.id).slice().sort().join(','), [posts])
+  useEffect(() => { setExtra([]); setExtraError(null) }, [postsIdSignature])
 
   const collegePosts = useMemo(
     () => [...posts, ...extra].filter(p => mineCollegeP(p, myCollegeId, myShort)),
@@ -237,11 +238,18 @@ export default function MyCollege({
   )
 
   const followSet = useMemo(() => new Set(following), [following])
+  const trendingOrderRef = useRef<{ key: string; ids: string[] }>({ key: '', ids: [] })
+  const forYouOrderRef = useRef<{ key: string; ids: string[] }>({ key: '', ids: [] })
 
   const forYou = useMemo(() => {
+    const key = `${myCollegeId ?? ''}|${myShort}|${collegePosts.map(p => p.id).slice().sort().join(',')}`
+    if (forYouOrderRef.current.key === key) {
+      const byId = new Map(collegePosts.map(p => [p.id, p]))
+      return forYouOrderRef.current.ids.map(id => byId.get(id)).filter((p): p is CampusPost => Boolean(p))
+    }
     const consent = telemetry.peekConsentState()
     const model = peekUserModel(db.getCacheScope())
-    return rankForYouFeed(collegePosts, {
+    const ranked = rankForYouFeed(collegePosts, {
       model,
       personalizationEnabled: consent.personalizationEnabled,
       followHandles: followSet,
@@ -249,6 +257,8 @@ export default function MyCollege({
       viewerCollege: myShort,
       seedKey: `college:${new Date().toISOString().slice(0, 10)}`,
     }).map(entry => entry.post)
+    forYouOrderRef.current = { key, ids: ranked.map(p => p.id) }
+    return ranked
   }, [collegePosts, followSet, myCollegeId, myShort])
 
   /** This page's list is already college-scoped, so the college-affinity term
@@ -261,6 +271,11 @@ export default function MyCollege({
   )
 
   const trending = useMemo(() => {
+    const key = `${myCollegeId ?? ''}|${myShort}|${collegePosts.map(p => p.id).slice().sort().join(',')}`
+    if (trendingOrderRef.current.key === key) {
+      const byId = new Map(collegePosts.map(p => [p.id, p]))
+      return trendingOrderRef.current.ids.map(id => byId.get(id)).filter((p): p is CampusPost => Boolean(p))
+    }
     const now = Date.now()
     const scored = collegePosts
       .map(post => {
@@ -276,8 +291,10 @@ export default function MyCollege({
       b.score - a.score
       || (b.post.createdAt ?? '').localeCompare(a.post.createdAt ?? '')
       || b.post.id.localeCompare(a.post.id))
-    return scored.map(entry => entry.post)
-  }, [collegePosts])
+    const ordered = scored.map(entry => entry.post)
+    trendingOrderRef.current = { key, ids: ordered.map(p => p.id) }
+    return ordered
+  }, [collegePosts, myCollegeId, myShort])
 
   const latest = useMemo(() => {
     const withStamp = collegePosts.slice()

@@ -3,7 +3,7 @@ import { useOverlayBackGuard } from './lib/navHistory'
 import {
   Home, Compass, Sparkles, Users, CalendarDays, Trophy, BriefcaseBusiness,
   CircleDollarSign, BookOpen, MessageCircle, Bell, Bookmark, Search, Building2,
-  Shield, Plus, Image, ChartNoAxesColumn, Clapperboard, Heart, MessageSquare,
+  Shield, Plus, Camera, Image, ChartNoAxesColumn, Clapperboard, Heart, MessageSquare,
   Repeat2, Share2, Flag, MoreHorizontal, X, Send, ChevronDown, TrendingUp,
   Settings, LogOut, UserRound, Check, Hash, Menu, ArrowLeft, CircleHelp,
   GraduationCap, Megaphone, SlidersHorizontal, EyeOff, VolumeX, AlertCircle,
@@ -14,6 +14,7 @@ import { saveComposerDraft, loadComposerDraft, clearComposerDraft, type Composer
 import { DesktopHeader, DesktopNav } from './components/DesktopChrome'
 import { reconcilePush } from './lib/webPush'
 import { isNativeApp } from './platform/platform'
+import { hasNativeCamera, openNativeCamera } from './platform/nativeCamera'
 import { initNativeNavigation } from './platform/nativeNavigation'
 import { initNativePush, reconcileNativePush } from './platform/nativePush'
 import { onAppResume } from './platform/lifecycle'
@@ -39,6 +40,7 @@ import * as bk from './lib/bookmarks'
 import SearchPanel from './components/SearchPanel'
 import ReportDialog, { type ReportTarget } from './components/ReportDialog'
 import ShareContentSheet, { type ShareTarget } from './components/chat/ShareContentSheet'
+import ChatCameraModal from './components/chat/ChatCameraModal'
 import ConsentModal from './components/ConsentModal'
 import { extractPostFeatures } from './lib/algorithm/features'
 import { rankForYouFeed } from './lib/algorithm/ranker'
@@ -340,6 +342,7 @@ function CAMPUSApp() {
   const [reelDims, setReelDims] = useState<{ width: number; height: number } | null>(null)
   const [videoTrim, setVideoTrim] = useState<{ start: number; end: number } | null>(null)
   const [trimOpen, setTrimOpen] = useState(false)
+  const [postCameraOpen, setPostCameraOpen] = useState(false)
   const [editingPost, setEditingPost] = useState<CampusPost | null>(null)
   const [editDraft, setEditDraft] = useState('')
   const [editBusy, setEditBusy] = useState(false)
@@ -1122,6 +1125,7 @@ function CAMPUSApp() {
   const [consentState, setConsentState] = useState<telemetry.DataConsentState>(() => telemetry.peekConsentState())
   const [consentModalOpen, setConsentModalOpen] = useState(false)
   const [algoVersion, setAlgoVersion] = useState(0)
+  const prevPersonalizationRef = useRef<boolean>(consentState.personalizationEnabled)
 
   // Bind telemetry + on-device taste model to current member scope, and prompt
   // once after onboarding for explicit personalization & training consent.
@@ -1135,7 +1139,10 @@ function CAMPUSApp() {
     const unsub = telemetry.subscribeConsent((changedScope, next) => {
       if (changedScope === scope) {
         setConsentState(next)
-        setAlgoVersion(v => v + 1)
+        if (next.personalizationEnabled !== prevPersonalizationRef.current) {
+          prevPersonalizationRef.current = next.personalizationEnabled
+          setAlgoVersion(v => v + 1)
+        }
       }
     })
     void loadUserModel(scope).then(() => setAlgoVersion(v => v + 1)).catch(() => undefined)
@@ -1212,13 +1219,37 @@ function CAMPUSApp() {
     return () => { cancelled = true }
   }, [configured, status, user?.id])
 
+  // Lock card order across in-place reactions (like/comment/repost/edit) so
+  // tapping Like never re-ranks and jumps the feed mid-scroll on Android.
+  const feedOrderLockRef = useRef<{ key: string; ids: string[] }>({ key: '', ids: [] })
+
   const visiblePosts = useMemo(() => {
+    const myCollegeId = profile?.college_id ?? null
+    const idSignature = posts.map(p => p.id).slice().sort().join(',')
+    const structureKey = [
+      feedTab,
+      algoVersion,
+      user?.id ?? 'anon',
+      myCollegeId ?? '',
+      consentState.personalizationEnabled ? '1' : '0',
+      feedTab === 'Following' ? following.join(',') : '',
+      blockedHandles.join(','),
+      mutedHandles.join(','),
+      idSignature,
+    ].join('|')
+
+    if (feedOrderLockRef.current.key === structureKey) {
+      const byId = new Map(posts.map(p => [p.id, p]))
+      return feedOrderLockRef.current.ids
+        .map(id => byId.get(id))
+        .filter((p): p is CampusPost => Boolean(p))
+    }
+
     let result = [...posts]
     // College membership is an ID relationship (profiles.college_id ->
     // colleges.id). Name comparison was the old shortcut and it leaked: two
     // institutions can share a short name, and rows with no college id at all
     // used to match on display text.
-    const myCollegeId = profile?.college_id ?? null
     const isMine = (post: CampusPost) => Boolean(myCollegeId) && post.collegeId === myCollegeId
     if (feedTab === 'For You') {
       const followSet = new Set(following)
@@ -1233,7 +1264,9 @@ function CAMPUSApp() {
         mutedHandles: new Set(mutedHandles),
         seedKey: `${scope}:${new Date().toISOString().slice(0, 10)}`,
       })
-      return ranked.map(entry => entry.post)
+      const ordered = ranked.map(entry => entry.post)
+      feedOrderLockRef.current = { key: structureKey, ids: ordered.map(p => p.id) }
+      return ordered
     }
     if (feedTab === 'Trending') {
       result = result.sort((a, b) => {
@@ -1252,6 +1285,7 @@ function CAMPUSApp() {
       const hidden = new Set([...blockedHandles, ...mutedHandles])
       result = result.filter(p => !hidden.has(p.handle))
     }
+    feedOrderLockRef.current = { key: structureKey, ids: result.map(p => p.id) }
     return result
   }, [posts, feedTab, following, blockedHandles, mutedHandles, profile?.college_id, profile?.academic?.collegeName, profile?.academic?.collegeShortName, consentState.personalizationEnabled, algoVersion, user?.id])
 
@@ -1857,7 +1891,7 @@ function CAMPUSApp() {
     if (!requireAuth('create posts, polls and confessions')) return
     // polls validate inline through publishPollDraft (question included);
     // media-less drafts aren't real posts either
-    if (!draft.trim() && composerKind !== 'poll' && !draftMediaUrls?.length && !draftVideo) { flash('Write something before posting.'); return }
+    if (!draft.trim() && composerKind !== 'poll' && !draftMediaUrls?.length && !draftImages.length && !draftVideo) { flash('Write something before posting.'); return }
     if (composerKind === 'poll') {
       // single gate + watchdog for the whole publish family
       if (!assertCanPublish()) return
@@ -1928,7 +1962,9 @@ function CAMPUSApp() {
           // they take the safe compress path.
           const alreadyReelReady = !videoTrim && reelDuration > 0
             && reelDuration <= REEL_WINDOW_SECONDS + 0.05
-            && reelDims !== null && Math.max(reelDims.width, reelDims.height) <= 720
+            && reelDims !== null
+            && Math.min(reelDims.width, reelDims.height) <= 720
+            && Math.max(reelDims.width, reelDims.height) <= 1280
             && (reelFile.size * 8) / reelDuration <= 2_640_000
           let reelPayload: File
           if (alreadyReelReady) {
@@ -2837,15 +2873,51 @@ function CAMPUSApp() {
     setPollErrors([])
   }
 
-  /**
-   * Tapping Post / Reel in the kind row immediately opens the device gallery
-   * or file picker. The inputs live outside the sheet so the browser treats
-   * the tap as a direct user gesture (required to open pickers).
-   */
   const handleKindSelect = (kind: PostKind) => {
     changeComposerKind(kind)
-    if (kind === 'post') imagesInputRef.current?.click()
-    else if (kind === 'reel') videoInputRef.current?.click()
+  }
+
+  /** Route a newly captured photo or 9:16 video straight into the Post / Reel composer. */
+  const applyCapturedPostMedia = async (file: File, caption: string) => {
+    const isVideo = file.type.startsWith('video/')
+    if (caption && !draft.trim()) setDraft(caption.slice(0, 500))
+    setComposer(true)
+    if (isVideo) {
+      if (composerKind !== 'reel') {
+        setComposerKind('reel')
+        setDraftImages([])
+        setDraftMediaUrls(null)
+      }
+      await pickReelVideo(file)
+    } else {
+      if (composerKind !== 'post') {
+        setComposerKind('post')
+        setDraftVideo(null)
+        setVideoTrim(null)
+        setDraftMediaUrls(null)
+      }
+      addComposerImages([file])
+    }
+  }
+
+  /** Launch native Android CameraX (smooth hardware 9:16 photo + video) or web camera fallback. */
+  const openPostCamera = async (initialMedia: 'both' | 'photo' | 'video' = 'both') => {
+    if (!requireAuth('create posts, reels, polls and confessions')) return
+    if (hasNativeCamera()) {
+      try {
+        const cap = await openNativeCamera({
+          mode: 'post',
+          peerName: 'Campus',
+          initialMedia,
+        })
+        if (!cap) return
+        await applyCapturedPostMedia(cap.file, cap.caption)
+      } catch (error) {
+        flash(db.friendlyMessage(error))
+      }
+      return
+    }
+    setPostCameraOpen(true)
   }
 
   const addComposerImages = (files: File[]) => {
@@ -3210,6 +3282,7 @@ function CAMPUSApp() {
                   />
                   <div className="inline-composer-actions">
                     <div className="composer-tools">
+                      <button aria-label="Camera photo or video" onClick={() => void openPostCamera('both')}><Camera size={18}/></button>
                       <button aria-label="Add image" onClick={() => { if (openComposer('post')) window.setTimeout(() => imagesInputRef.current?.click(), 50) }}><Image size={18}/></button>
                       <button aria-label="Create poll" onClick={() => openComposer('poll')}><ChartNoAxesColumn size={18}/></button>
                       <button aria-label="Create event" onClick={() => navigate('Events')}><CalendarDays size={18}/></button>
@@ -3224,6 +3297,7 @@ function CAMPUSApp() {
                 <>
                   <button className="composer-prompt" onClick={startInlineComposer}>What's happening on campus?</button>
                   <div className="composer-tools">
+                    <button aria-label="Camera photo or video" onClick={() => void openPostCamera('both')}><Camera size={18}/></button>
                     <button aria-label="Add image" onClick={() => { if (openComposer('post')) window.setTimeout(() => imagesInputRef.current?.click(), 50) }}><Image size={18}/></button>
                     <button aria-label="Create poll" onClick={() => openComposer('poll')}><ChartNoAxesColumn size={18}/></button>
                     <button aria-label="Create event" onClick={() => navigate('Events')}><CalendarDays size={18}/></button>
@@ -3637,13 +3711,30 @@ function CAMPUSApp() {
                     <X size={14} />
                   </button>
                 ))}
-                {!publishing && <label className="picker-thumb picker-thumb-more" role="button" tabIndex={0} aria-label="Add more images"
-                  onClick={() => imagesInputRef.current?.click()}>
-                  <span><X size={16} style={{ transform: 'rotate(45deg)' }}/></span>
-                </label>}
+                {!publishing && draftImages.length < 10 && (
+                  <>
+                    <button type="button" className="picker-thumb picker-thumb-more" aria-label="Take photo"
+                      onClick={() => void openPostCamera('photo')}>
+                      <Camera size={16}/>
+                    </button>
+                    <label className="picker-thumb picker-thumb-more" role="button" tabIndex={0} aria-label="Add more images"
+                      onClick={() => imagesInputRef.current?.click()}>
+                      <span><Plus size={16}/></span>
+                    </label>
+                  </>
+                )}
               </div>
             )}
-            {draftImages.length === 0 && <p className="media-hint">Tap <b>Post</b> above to pick images — they will post as a swipeable carousel.</p>}
+            {draftImages.length === 0 && (
+              <div className="media-picker-actions">
+                <button type="button" className="media-pick-btn primary" disabled={publishing} onClick={() => void openPostCamera('both')}>
+                  <Camera size={17}/> Camera (Photo / Video)
+                </button>
+                <button type="button" className="media-pick-btn" disabled={publishing} onClick={() => imagesInputRef.current?.click()}>
+                  <Image size={17}/> Choose Photos
+                </button>
+              </div>
+            )}
             {draftImages.length > 1 && <p className="carousel-hint">Swipe-through carousel, {draftImages.length} images ready.</p>}
           </div>
         )}
@@ -3658,7 +3749,7 @@ function CAMPUSApp() {
                 ) : reelDuration > media.REEL_WINDOW_SECONDS ? (
                   <button className="attach-button trim-needed" onClick={() => setTrimOpen(true)}>✂ Trim to 30s — required</button>
                 ) : (
-                  <span>CAMPUS compresses it automatically before upload.</span>
+                  <span>Ready to upload smoothly.</span>
                 )}
                 <span className="reel-ready-actions">
                   <button className="attach-button" onClick={() => setTrimOpen(true)} disabled={reelDuration === 0 || publishing}>Change trim</button>
@@ -3666,7 +3757,14 @@ function CAMPUSApp() {
                 </span>
               </div>
             ) : (
-              <p className="media-hint">Tap <b>Reel</b> above to choose a video (MP4 / WebM). Longer than 30 seconds? The reel trimmer opens automatically.</p>
+              <div className="media-picker-actions">
+                <button type="button" className="media-pick-btn primary" disabled={publishing} onClick={() => void openPostCamera('video')}>
+                  <Camera size={17}/> Record 9:16 Reel
+                </button>
+                <button type="button" className="media-pick-btn" disabled={publishing} onClick={() => videoInputRef.current?.click()}>
+                  <Clapperboard size={17}/> Choose Video
+                </button>
+              </div>
             )}
             {publishProgress && <span className="media-progress">{publishProgress}</span>}
           </div>
@@ -3738,12 +3836,22 @@ function CAMPUSApp() {
         <div className="sheet-actions"><button className="secondary-button" onClick={() => setComposer(false)}>Cancel</button><button className="primary-button" disabled={publishing} onClick={() => void createPost()}><Send size={16}/>{publishing ? (publishProgress || (composerKind === 'poll' ? 'Publishing poll…' : 'Posting…')) : composerKind === 'poll' ? ' Publish poll' : ' Publish'}</button></div>
       </section></div>}
 
-      {/* Persistent media pickers: tapping Post/Reel in the composer opens the
-          device gallery directly (user gesture works from anywhere). */}
+      {/* Persistent media pickers + Web/Desktop camera fallback */}
       <input ref={imagesInputRef} type="file" hidden multiple accept="image/*"
         onChange={e => { void addComposerImages(Array.from(e.target.files ?? [])); e.currentTarget.value = '' }}/>
       <input ref={videoInputRef} type="file" hidden accept="video/*"
         onChange={e => { void pickReelVideo(e.target.files?.[0] ?? null); e.currentTarget.value = '' }}/>
+      <ChatCameraModal
+        open={postCameraOpen}
+        mode="post"
+        peerName="Post / Reel"
+        busy={publishing}
+        onClose={() => setPostCameraOpen(false)}
+        onSendMedia={async (file, caption) => {
+          setPostCameraOpen(false)
+          await applyCapturedPostMedia(file, caption)
+        }}
+      />
 
       {editingPost && (
         <div className="overlay" onMouseDown={e => { if (e.target === e.currentTarget) setEditingPost(null) }}>

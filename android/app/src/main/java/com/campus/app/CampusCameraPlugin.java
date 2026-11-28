@@ -11,18 +11,23 @@ import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
 
 /**
- * Native CameraX bridge for CAMPUS Chats.
+ * Native CameraX bridge for CAMPUS Chats and Post / Reel creation.
  * Launches CampusCameraActivity with hardware preview, 9:16 image capture,
- * hardware H.264/AAC MP4 recording (hold shutter + slide zoom), and View-Once option.
+ * hardware H.264/AAC MP4 recording (tap/hold shutter + slide zoom), and review UI.
  */
 @CapacitorPlugin(name = "CampusCamera")
 public class CampusCameraPlugin extends Plugin {
 
     @PluginMethod
     public void open(PluginCall call) {
+        String mode = call.getString("mode", "chat");
         String peerName = call.getString("peerName", "Chat");
+        String initialMedia = call.getString("initialMedia", "both");
+
         Intent intent = new Intent(getContext(), CampusCameraActivity.class);
+        intent.putExtra(CampusCameraActivity.EXTRA_MODE, mode);
         intent.putExtra(CampusCameraActivity.EXTRA_PEER_NAME, peerName);
+        intent.putExtra(CampusCameraActivity.EXTRA_INITIAL_MEDIA, initialMedia);
         startActivityForResult(call, intent, "handleCameraResult");
     }
 
@@ -46,6 +51,7 @@ public class CampusCameraPlugin extends Plugin {
         ret.put("caption", data.getStringExtra(CampusCameraActivity.RESULT_CAPTION));
         ret.put("viewOnce", data.getBooleanExtra(CampusCameraActivity.RESULT_VIEW_ONCE, false));
         ret.put("attachOnly", data.getBooleanExtra(CampusCameraActivity.RESULT_ATTACH_ONLY, false));
+        ret.put("mediaKind", data.getStringExtra(CampusCameraActivity.RESULT_MEDIA_KIND));
         call.resolve(ret);
     }
 }
