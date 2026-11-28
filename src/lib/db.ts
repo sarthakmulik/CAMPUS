@@ -219,9 +219,7 @@ export function friendlyMessage(error: unknown): string {
     return raw
   }
   if (/PGRST203|could not choose the best candidate function/i.test(raw)) {
-    // two overloads of the same RPC name: the older signature is still in the
-    // database (0061 drops it). Say so instead of "something went wrong".
-    return 'College requests need supabase/migrations/0061_directory_flow_repairs.sql applied — the database still has an older duplicate of the request function.'
+    return 'A database function has duplicate versions (PGRST203) — apply the latest migration or reload the API schema.'
   }
   // 0060-0064: the client is newer than the deployed database. PGRST205 is a
   // missing table/view, PGRST202 a missing function, PGRST204 a missing column
