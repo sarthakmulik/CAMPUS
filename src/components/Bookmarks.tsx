@@ -8,7 +8,7 @@ import { SAVED_KIND_LABEL } from '../lib/bookmarks'
 import type { SavedFilter, SavedItem, SavedKind } from '../lib/bookmarks'
 import * as clientCache from '../lib/cache'
 import { relativeTime } from '../lib/db'
-import { useSignedMedia } from '../lib/signedMedia'
+import { requiresSignedMedia, useSignedMedia } from '../lib/signedMedia'
 
 type Identity = { id: string; name: string; username: string; initials: string }
 
@@ -457,7 +457,7 @@ function mediaSourcesOf(payload: Record<string, unknown>): string {
 
 function isMediaSource(payload: Record<string, unknown>): boolean {
   const src = mediaSourcesOf(payload)
-  return Boolean(src) && src.includes('/storage/v1/object/public/media/')
+  return Boolean(src) && requiresSignedMedia(src)
 }
 
 /** Signed-media image tile for a saved card (a component — hooks live here). */

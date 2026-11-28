@@ -186,11 +186,36 @@ export async function compressVideo(options: CompressOptions): Promise<File> {
 export type ImageCompressOptions = {
   /** Long-edge cap in pixels. Default 1600 (feed/listing/cover size). */
   maxEdge?: number
-  /** WebP quality 0..1. Default 0.82. */
+  /** Image quality 0..1. Default 0.82. */
   quality?: number
 }
 
 const IMAGE_KEEP_BYTES = 300 * 1024 // already-small files at target size pass through
+
+function canvasToBlob(canvas: HTMLCanvasElement, mime: string, quality: number): Promise<Blob | null> {
+  return new Promise<Blob | null>(resolve => canvas.toBlob(resolve, mime, quality))
+}
+
+/**
+ * Encode a canvas as WebP when supported, falling back to JPEG on browsers /
+ * WebViews where WebP canvas encoding is unavailable.
+ */
+async function encodeCanvasBestEffort(
+  canvas: HTMLCanvasElement,
+  quality: number,
+  options?: { allowJpegFallback?: boolean },
+): Promise<{ blob: Blob; mime: 'image/webp' | 'image/jpeg'; ext: 'webp' | 'jpg' } | null> {
+  const webp = await canvasToBlob(canvas, 'image/webp', quality)
+  if (webp && webp.type === 'image/webp' && webp.size > 0) {
+    return { blob: webp, mime: 'image/webp', ext: 'webp' }
+  }
+  if (options?.allowJpegFallback === false) return null
+  const jpeg = await canvasToBlob(canvas, 'image/jpeg', quality)
+  if (jpeg && jpeg.type === 'image/jpeg' && jpeg.size > 0) {
+    return { blob: jpeg, mime: 'image/jpeg', ext: 'jpg' }
+  }
+  return null
+}
 
 async function decodeImage(file: File): Promise<{ source: CanvasImageSource; width: number; height: number; close: () => void }> {
   try {
@@ -212,10 +237,10 @@ async function decodeImage(file: File): Promise<{ source: CanvasImageSource; wid
 }
 
 /**
- * Shrink an image for upload: cap the long edge and re-encode as WebP.
- * GIF/SVG pass through untouched (animation / vector). Already-small files,
- * unsupported encoders and any failure all return the original — compression
- * is best-effort and must never block an upload.
+ * Shrink an image for upload: cap the long edge and re-encode as WebP
+ * (falling back to JPEG when WebP encoding is unsupported). GIF/SVG pass
+ * through untouched. Already-small files and any decode/encode failure return
+ * the original — compression is best-effort and must never block an upload.
  */
 export async function compressImage(file: File, options: ImageCompressOptions = {}): Promise<File> {
   const { maxEdge = 1600, quality = 0.82 } = options
@@ -225,7 +250,8 @@ export async function compressImage(file: File, options: ImageCompressOptions = 
     decoded = await decodeImage(file)
     const { source, width, height } = decoded
     if (!width || !height) return file
-    if (Math.max(width, height) <= maxEdge && file.size <= IMAGE_KEEP_BYTES) return file
+    const needsResize = Math.max(width, height) > maxEdge
+    if (!needsResize && file.size <= IMAGE_KEEP_BYTES) return file
     const scale = Math.min(1, maxEdge / Math.max(width, height))
     const canvas = document.createElement('canvas')
     canvas.width = Math.max(1, Math.round(width * scale))
@@ -233,14 +259,99 @@ export async function compressImage(file: File, options: ImageCompressOptions = 
     const context = canvas.getContext('2d', { alpha: true })
     if (!context) return file
     context.drawImage(source, 0, 0, canvas.width, canvas.height)
-    const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/webp', quality))
-    if (!blob || blob.type !== 'image/webp' || blob.size >= file.size) return file
-    const name = `${file.name.replace(/\.[^.]+$/, '') || 'image'}.webp`
-    return new File([blob], name, { type: 'image/webp', lastModified: Date.now() })
+    const encoded = await encodeCanvasBestEffort(canvas, quality, {
+      allowJpegFallback: file.type !== 'image/png' || needsResize || file.size > IMAGE_KEEP_BYTES * 2,
+    })
+    if (!encoded) return file
+    // Keep resized output if dimensions were reduced or if byte size actually shrank
+    if (!needsResize && encoded.blob.size >= file.size) return file
+    const base = file.name.replace(/\.[^.]+$/, '') || 'image'
+    return new File([encoded.blob], `${base}.${encoded.ext}`, {
+      type: encoded.mime,
+      lastModified: Date.now(),
+    })
   } catch {
     return file
   } finally {
     decoded?.close()
+  }
+}
+
+/**
+ * Capture a poster frame from a local video file (client-side, canvas-based).
+ * Returns null quietly — callers fall back to no explicit thumbnail.
+ */
+export async function captureVideoThumbnail(
+  file: File,
+  options: { maxWidth?: number; quality?: number } = {},
+): Promise<File | null> {
+  const { maxWidth = 720, quality = 0.82 } = options
+  try {
+    const video = document.createElement('video')
+    const url = URL.createObjectURL(file)
+    try {
+      video.preload = 'auto'
+      video.muted = true
+      video.playsInline = true
+      video.src = url
+      video.load()
+      await once(video, 'loadeddata', 15_000)
+
+      const seekTo = async (sec: number) => {
+        if (sec <= 0 && video.currentTime <= 0.05) return
+        await Promise.race([
+          once(video, 'seeked', 4_000),
+          new Promise<void>(resolve => {
+            video.currentTime = sec
+            window.setTimeout(resolve, 1_800)
+          }),
+        ]).catch(() => undefined)
+        await new Promise<void>(resolve => requestAnimationFrame(() => resolve()))
+      }
+
+      const targetTime = Number.isFinite(video.duration) && video.duration > 0.35
+        ? Math.min(Math.max(video.duration * 0.12, 0.25), 3)
+        : 0
+      if (targetTime > 0) await seekTo(targetTime)
+
+      const w = video.videoWidth || maxWidth
+      const h = video.videoHeight || Math.round(maxWidth * (16 / 9))
+      const scale = Math.min(1, maxWidth / Math.max(w, 1))
+      const canvas = document.createElement('canvas')
+      canvas.width = Math.max(1, Math.round(w * scale))
+      canvas.height = Math.max(1, Math.round(h * scale))
+      const ctx = canvas.getContext('2d')
+      if (!ctx) return null
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height)
+
+      // Guard against mid-clip black fade/unready WebView decoder frames by retrying t=0
+      if (targetTime > 0) {
+        try {
+          const pts: Array<[number, number]> = [
+            [Math.floor(canvas.width * 0.5), Math.floor(canvas.height * 0.5)],
+            [Math.floor(canvas.width * 0.25), Math.floor(canvas.height * 0.25)],
+            [Math.floor(canvas.width * 0.75), Math.floor(canvas.height * 0.75)],
+          ]
+          const allDark = pts.every(([px, py]) => {
+            const d = ctx.getImageData(px, py, 1, 1).data
+            return d[0] + d[1] + d[2] < 12 || d[3] === 0
+          })
+          if (allDark) {
+            await seekTo(0)
+            ctx.drawImage(video, 0, 0, canvas.width, canvas.height)
+          }
+        } catch { /* ignore readback errors */ }
+      }
+
+      const encoded = await encodeCanvasBestEffort(canvas, quality)
+      if (!encoded) return null
+      return new File([encoded.blob], `thumb.${encoded.ext}`, { type: encoded.mime, lastModified: Date.now() })
+    } finally {
+      URL.revokeObjectURL(url)
+      video.removeAttribute('src')
+    }
+  } catch {
+    return null
   }
 }
 

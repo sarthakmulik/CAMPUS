@@ -1,10 +1,10 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   BadgeCheck, Bookmark, BookOpen, Heart, ImageOff, Loader2, MessageCircle,
   Play, Repeat2, Share2,
 } from 'lucide-react'
 import { useSavedFlag } from '../lib/bookmarks'
-import { useSignedMedia } from '../lib/signedMedia'
+import { useSignedMedia, useSignedMediaUrl } from '../lib/signedMedia'
 import type { CampusPost, PollState } from '../types'
 import { PollBlock } from './PostCard'
 import RichText from './RichText'
@@ -118,17 +118,25 @@ function DiscoveryImage({ source, eager, alt, fill }: { source: string; eager?: 
 
 /** Video preview: the file's own first frame, a play affordance and its real
  *  duration. Playback itself stays in the existing post-detail player. */
-function DiscoveryVideo({ source, eager, label, onOpen }: {
+function DiscoveryVideo({ source, thumbnailUrl, postId, eager, label, onOpen }: {
   source: string
+  thumbnailUrl?: string | null
+  postId?: string
   eager?: boolean
   label: string
   onOpen: () => void
 }) {
-  const media = useSignedMedia([source])
+  const media = useSignedMedia([source], postId)
+  const thumb = useSignedMediaUrl(thumbnailUrl ?? null, postId)
   const url = media.urls[0]
   const [seconds, setSeconds] = useState<number | null>(null)
   const [failed, setFailed] = useState(false)
+  const retriedRef = useRef(false)
   const ref = useRef<HTMLVideoElement | null>(null)
+  useEffect(() => {
+    retriedRef.current = false
+    setFailed(false)
+  }, [source])
 
   if (failed || (media.ready && !url)) {
     return (
@@ -146,6 +154,7 @@ function DiscoveryVideo({ source, eager, label, onOpen }: {
       <video
         ref={ref}
         src={url}
+        poster={thumb.url || undefined}
         muted
         playsInline
         preload={eager ? 'metadata' : 'none'}
@@ -154,7 +163,14 @@ function DiscoveryVideo({ source, eager, label, onOpen }: {
           const video = event.currentTarget
           if (Number.isFinite(video.duration)) setSeconds(video.duration)
         }}
-        onError={() => setFailed(true)}
+        onError={() => {
+          if (!retriedRef.current) {
+            retriedRef.current = true
+            void media.refresh(source)
+          } else {
+            setFailed(true)
+          }
+        }}
       />
       <button className="dpost-play" onClick={onOpen} aria-label={`Play ${label}`}>
         <Play size={20}/>
@@ -211,7 +227,7 @@ export default function DiscoveryPostCard(props: CardProps) {
   const mediaBlock = !isPoll && media.length > 0 ? (
     media.length === 1 ? (
       isVideoUrl(media[0]) || post.kind === 'reel' ? (
-        <DiscoveryVideo source={media[0]} eager={eager} label={`video post by ${post.author}`} onOpen={onOpen}/>
+        <DiscoveryVideo source={media[0]} thumbnailUrl={post.thumbnailUrl} postId={post.id} eager={eager} label={`video post by ${post.author}`} onOpen={onOpen}/>
       ) : (
         <button className="dpost-media" onClick={onOpen} aria-label={`Open post by ${post.author}`}>
           <DiscoveryImage source={media[0]} eager={eager} alt={`Post by ${post.author}`}/>

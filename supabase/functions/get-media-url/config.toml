@@ -1,0 +1,6 @@
+# get-media-url authorizes BOTH signed-in members (verified against GoTrue) and
+# unauthenticated visitors viewing genuinely public posts in the private B2
+# bucket (verified against SUPABASE_ANON_KEY + Postgres authorize_media_access).
+# Gateway verify_jwt stays false so both user JWTs and anon public-feed
+# requests reach the function's own strict verification gates.
+verify_jwt = false

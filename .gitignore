@@ -2,6 +2,10 @@ node_modules
 dist
 .env
 .env.local
+.env.*.local
+.env.migrate*
+scripts/.env*
+*.credentials.json
 .DS_Store
 
 # secrets / local test artifacts — never commit

@@ -2839,9 +2839,12 @@ function ChatImageCell({
 }) {
   const [src, setSrc] = useState<string | null>(null)
   const [failed, setFailed] = useState(false)
+  const retriedRef = useRef(false)
 
   useEffect(() => {
     let alive = true
+    retriedRef.current = false
+    setFailed(false)
     db.chatAttachmentUrls([attachment.path]).then(map => {
       if (!alive) return
       const url = map[attachment.path]
@@ -2850,6 +2853,15 @@ function ChatImageCell({
     })
     return () => { alive = false }
   }, [attachment.path])
+
+  const handleImgError = () => {
+    if (retriedRef.current) { setFailed(true); return }
+    retriedRef.current = true
+    void db.refreshChatAttachmentUrl(attachment.path).then(fresh => {
+      if (fresh) setSrc(fresh)
+      else setFailed(true)
+    })
+  }
 
   if (failed) return <span className="chat-att-cell missing" aria-label="Image unavailable">No preview</span>
   if (!src) return <span className="chat-att-cell loading"><span className="mini-spinner"/></span>
@@ -2861,13 +2873,13 @@ function ChatImageCell({
         aria-label={`View ${attachment.name || 'photo'}`}
         onClick={() => onOpen({ url: src, name: attachment.name })}
       >
-        <img src={src} alt={attachment.name} />
+        <img src={src} alt={attachment.name} onError={handleImgError} />
       </button>
     )
   }
   return (
     <a className="chat-att-cell image" href={src} target="_blank" rel="noreferrer">
-      <img src={src} alt={attachment.name} />
+      <img src={src} alt={attachment.name} onError={handleImgError} />
     </a>
   )
 }
@@ -3157,13 +3169,16 @@ function ChatFileRow({ attachment }: { attachment: ChatAttachment }) {
   )
 }
 
-/** videos: signed URL per attachment, honest failure state */
+/** videos: signed URL per attachment, automatic expiry refresh, honest failure state */
 function ChatVideoCell({ attachment }: { attachment: ChatAttachment }) {
   const [src, setSrc] = useState<string | null>(null)
   const [failed, setFailed] = useState(false)
+  const retriedRef = useRef(false)
 
   useEffect(() => {
     let alive = true
+    retriedRef.current = false
+    setFailed(false)
     db.chatAttachmentUrls([attachment.path]).then(map => {
       if (!alive) return
       const url = map[attachment.path]
@@ -3175,7 +3190,23 @@ function ChatVideoCell({ attachment }: { attachment: ChatAttachment }) {
 
   if (failed) return <span className="chat-att-video missing">Video unavailable</span>
   if (!src) return <span className="chat-att-video loading"><span className="mini-spinner"/></span>
-  return <video src={src} controls preload="metadata" playsInline className="chat-att-video" />
+  return (
+    <video
+      src={src}
+      controls
+      preload="metadata"
+      playsInline
+      className="chat-att-video"
+      onError={() => {
+        if (retriedRef.current) { setFailed(true); return }
+        retriedRef.current = true
+        void db.refreshChatAttachmentUrl(attachment.path).then(fresh => {
+          if (fresh) setSrc(fresh)
+          else setFailed(true)
+        })
+      }}
+    />
+  )
 }
 
 function composeQuote(message: ChatMessage): string {

@@ -6,7 +6,15 @@ import { Pause, Play, Volume2, VolumeX } from 'lucide-react'
  * player — big play affordance, tap-to-pause, thin scrubber, mute toggle and
  * time readout over a gradient bar.
  */
-export default function ReelPlayer({ src }: { src: string }) {
+export default function ReelPlayer({
+  src,
+  poster,
+  onMediaError,
+}: {
+  src: string
+  poster?: string | null
+  onMediaError?: () => void
+}) {
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const [playing, setPlaying] = useState(false)
   const [muted, setMuted] = useState(true)
@@ -70,7 +78,16 @@ export default function ReelPlayer({ src }: { src: string }) {
   return (
     <div className="reel-player" onClick={togglePlay} role="button" aria-label={playing ? 'Pause reel' : 'Play reel'} tabIndex={0}
       onKeyDown={event => { if (event.key === ' ' || event.key === 'Enter') { event.preventDefault(); togglePlay() } }}>
-      <video ref={videoRef} className="reel-video" src={src} preload="metadata" playsInline muted={muted} />
+      <video
+        ref={videoRef}
+        className="reel-video"
+        src={src}
+        poster={poster || undefined}
+        preload="metadata"
+        playsInline
+        muted={muted}
+        onError={() => onMediaError?.()}
+      />
       {!playing && (
         <span className="reel-big-play" aria-hidden="true"><Play size={26} /></span>
       )}

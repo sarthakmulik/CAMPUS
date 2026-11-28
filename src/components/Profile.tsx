@@ -12,7 +12,7 @@ import { publicWebOrigin } from '../platform/platform'
 import { onAppResume } from '../platform/lifecycle'
 import type { CampusPost, Caps, College, PersonResult, Profile as DbProfile, ProfileStats } from '../lib/db'
 import { friendlyMessage, initialsFor } from '../lib/db'
-import { useSignedMedia } from '../lib/signedMedia'
+import { useSignedMedia, useSignedMediaUrl } from '../lib/signedMedia'
 import ProfileSettings from './ProfileSettings'
 import RichText from './RichText'
 
@@ -591,10 +591,13 @@ function ProfileGridTile({ post, onOpen, kindLabel }: {
   onOpen: () => void
   kindLabel: string
 }) {
-  // 0051: private media bucket — resolve through a signed URL
-  const signed = useSignedMedia(post.media ?? null)
+  // 0051 + 0080 + 0081: resolve media + optional external video poster through signed delivery
+  const signed = useSignedMedia(post.media ?? null, post.id)
+  const thumb = useSignedMediaUrl(post.thumbnailUrl ?? null, post.id)
+  const retriedRef = useRef(false)
+  useEffect(() => { retriedRef.current = false }, [post.id])
   const media = signed.ready ? (signed.urls[0] ?? null) : null
-  const isVideo = media ? /\.(mp4|webm|mov)(\?|$)/i.test(media) : false
+  const isVideo = post.kind === 'reel' || (media ? /\.(mp4|webm|mov)(\?|$)/i.test(media) : false)
   const excerpt = (post.body ?? '').trim()
   return (
     <button
@@ -605,7 +608,20 @@ function ProfileGridTile({ post, onOpen, kindLabel }: {
       {media
         ? <>
             {isVideo
-              ? <video src={media} preload="metadata" muted playsInline/>
+              ? (thumb.url
+                  ? <img src={thumb.url} alt="" loading="lazy" decoding="async" onError={e => { e.currentTarget.style.display = 'none' }}/>
+                  : <video
+                      src={media}
+                      preload="metadata"
+                      muted
+                      playsInline
+                      onError={() => {
+                        if (!retriedRef.current && post.media?.[0]) {
+                          retriedRef.current = true
+                          void signed.refresh(post.media[0])
+                        }
+                      }}
+                    />)
               : <img src={media} alt="" loading="lazy" decoding="async" onError={e => { e.currentTarget.style.display = 'none' }}/>}
             {isVideo && <span className="grid-play" aria-hidden="true"><Play size={15} fill="currentColor"/></span>}
             <span className="tile-foot">

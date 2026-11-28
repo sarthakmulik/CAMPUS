@@ -1,5 +1,8 @@
 import { supabase, isSupabaseConfigured } from './supabase'
 import { friendlyMessage } from './db'
+import { captureVideoThumbnail } from './media'
+
+export { captureVideoThumbnail }
 
 /**
  * CAMPUS Advertising client (`ads.ts`).
@@ -442,44 +445,4 @@ export function uploadAdCreative(opts: {
 }
 
 /* ================================================================== THUMBS */
-
-/**
- * Capture a poster frame from a local video file (client-side, canvas-based).
- * Returns null quietly — the UI falls back to a <video> element preview.
- */
-export async function captureVideoThumbnail(file: File): Promise<File | null> {
-  try {
-    const video = document.createElement('video')
-    const url = URL.createObjectURL(file)
-    try {
-      video.preload = 'metadata'
-      video.muted = true
-      video.src = url
-      await new Promise<void>((resolve, reject) => {
-        const timer = window.setTimeout(() => reject(new Error('timeout')), 15_000)
-        video.onloadedmetadata = () => { window.clearTimeout(timer); resolve() }
-        video.onerror = () => { window.clearTimeout(timer); reject(new Error('decode')) }
-      })
-      await new Promise<void>(resolve => {
-        video.onseeked = () => resolve()
-        video.currentTime = Math.min(Math.max(video.duration * 0.15, 0.2), 4)
-      })
-
-      const scale = Math.min(1, 720 / Math.max(video.videoWidth || 720, 1))
-      const canvas = document.createElement('canvas')
-      canvas.width = Math.round((video.videoWidth || 720) * scale)
-      canvas.height = Math.round((video.videoHeight || 1280) * scale)
-      const ctx = canvas.getContext('2d')
-      if (!ctx) return null
-      ctx.drawImage(video, 0, 0, canvas.width, canvas.height)
-      const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/webp', 0.82))
-      if (!blob) return null
-      return new File([blob], 'thumb.webp', { type: 'image/webp' })
-    } finally {
-      URL.revokeObjectURL(url)
-      video.removeAttribute('src')
-    }
-  } catch {
-    return null
-  }
-}
+// Re-exported from ./media (captureVideoThumbnail) to avoid duplicating canvas frame extraction.

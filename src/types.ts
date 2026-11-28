@@ -57,4 +57,8 @@ export type CampusPost = {
    *  author's own college (server-enforced); 'public' = everyone incl.
    *  visitors. Default 'public' when absent (pre-0049 rows). */
   audience?: 'public' | 'college'
+  /** 0080 external/hybrid video poster URL (imagekit/supabase). */
+  thumbnailUrl?: string | null
+  /** 0080 media storage provider backing `media` on this post. */
+  storageProvider?: 'supabase' | 'imagekit' | 'b2'
 }

@@ -20,6 +20,7 @@ import { initNativePush, reconcileNativePush } from './platform/nativePush'
 import { onAppResume } from './platform/lifecycle'
 import * as navHistory from './lib/navHistory'
 import * as db from './lib/db'
+import { uploadPostMedia, type StorageProvider } from './services/mediaUploadService'
 import WelcomeScreen from './components/WelcomeScreen'
 import AuthModal, { type AuthMode } from './components/AuthModal'
 import SignUpPrompt from './components/SignUpPrompt'
@@ -384,6 +385,9 @@ function CAMPUSApp() {
   const inlineLatestRef = useRef('')
   const [resumeTarget, setResumeTarget] = useState<'composer' | 'inline' | null>(null)
   const [draftMediaUrls, setDraftMediaUrls] = useState<string[] | null>(null)
+  const [draftThumbnailUrl, setDraftThumbnailUrl] = useState<string | null>(null)
+  const [draftStorageProvider, setDraftStorageProvider] = useState<StorageProvider | null>(null)
+  const uploadAbortRef = useRef<AbortController | null>(null)
   const DRAFT_STORE_KEY = 'campus.composer.draft.v1'
   const INLINE_STORE_KEY = 'campus.inline.draft.v1'
   /* watchdogs: local processing is never raced (it is CPU-bound), only the
@@ -655,6 +659,8 @@ function CAMPUSApp() {
     setDraftVideo(null)
     setVideoTrim(null)
     setDraftMediaUrls(null)
+    setDraftThumbnailUrl(null)
+    setDraftStorageProvider(null)
     setInlineDraft('')
     void clearComposerDraft()
     try {
@@ -1907,6 +1913,8 @@ function CAMPUSApp() {
     composerFlightRef.current = true
     composerOwnerIdRef.current = user?.id ?? null // this draft belongs to THIS account
     setPublishing(true)
+    const abortCtrl = new AbortController()
+    uploadAbortRef.current = abortCtrl
     // becomes true the moment the stall watchdog fires; publishPostCore uses
     // it to keep quiet while a late-landing attempt resolves on its own
     let stalled = false
@@ -1919,12 +1927,22 @@ function CAMPUSApp() {
       // URLs are persisted after EVERY leg, so a kill mid-carousel keeps the
       // progress already made.
       let mediaUrls: string[] | null = draftMediaUrls
+      let resolvedThumbnailUrl: string | null = draftThumbnailUrl
+      let resolvedStorageProvider: StorageProvider | undefined = draftStorageProvider ?? undefined
       const reuseCount = Array.isArray(mediaUrls) ? mediaUrls.length : 0
       if (composerKind === 'post' && draftImages.length && reuseCount !== draftImages.length) {
         const uploaded: string[] = [...(mediaUrls ?? [])] // resume the partial carousel
         for (let index = 0; index < draftImages.length; index++) {
           if (index < uploaded.length) continue // that stem already has a URL
-          const leg = await raceStall(db.uploadMedia(user!.id, draftImages[index]), UPLOAD_STALL_MS)
+          setPublishProgress(`Uploading image ${index + 1} of ${draftImages.length}…`)
+          const leg = await raceStall(
+            uploadPostMedia(user!.id, draftImages[index], {
+              audience: composerAudience,
+              signal: abortCtrl.signal,
+              onProgress: pct => setPublishProgress(`Uploading image ${index + 1} of ${draftImages.length} (${pct}%)…`),
+            }),
+            UPLOAD_STALL_MS,
+          )
           if (!leg.done) {
             // Nothing is deleted here: the URLs already uploaded are persisted
             // per-leg as resume assets — wiping them would break the resumed
@@ -1933,7 +1951,9 @@ function CAMPUSApp() {
             flash('Your connection stalled while uploading the images. Your draft is kept — press Post again once the network returns (or keep the app open: it keeps trying).')
             return
           }
-          uploaded.push(leg.value)
+          uploaded.push(leg.value.url)
+          resolvedStorageProvider = leg.value.storageProvider
+          setDraftStorageProvider(leg.value.storageProvider)
           setPublishProgress(`Uploading image ${uploaded.length} of ${draftImages.length}…`)
           // persist progress NOW — a reload resumes from here, not from zero
           setDraftMediaUrls([...uploaded])
@@ -1983,14 +2003,27 @@ function CAMPUSApp() {
               },
             })
           }
+          if (abortCtrl.signal.aborted) throw new Error('Upload cancelled.')
           setPublishProgress('Uploading video…')
-          const leg = await raceStall(db.uploadMedia(user!.id, reelPayload), UPLOAD_STALL_MS)
+          const leg = await raceStall(
+            uploadPostMedia(user!.id, reelPayload, {
+              audience: composerAudience,
+              signal: abortCtrl.signal,
+              skipVideoCompress: true,
+              onProgress: pct => setPublishProgress(`Uploading video (${pct}%)…`),
+            }),
+            UPLOAD_STALL_MS,
+          )
           if (!leg.done) {
             flash('Your connection stalled while uploading the video. Your draft and trims are kept — press Post again once the network returns (or keep the app open: it keeps trying).')
             return
           }
-          mediaUrls = [leg.value]
+          mediaUrls = [leg.value.url]
+          resolvedThumbnailUrl = leg.value.thumbnailUrl
+          resolvedStorageProvider = leg.value.storageProvider
           setDraftMediaUrls(mediaUrls)
+          setDraftThumbnailUrl(leg.value.thumbnailUrl)
+          setDraftStorageProvider(leg.value.storageProvider)
         }
       }
 
@@ -2002,7 +2035,13 @@ function CAMPUSApp() {
       // while a slow attempt is still running in the background, the late
       // clean-up must not destroy their newer edit
       const submittedSnapshot = { body, images: draftImages.length, video: draftVideo !== null, kind: composerKind }
-      const publishPromise = publishPostCore(body, composerKind, mediaUrls, undefined, { postId: pendingId, isStale: () => stalled, audience: composerAudience })
+      const publishPromise = publishPostCore(body, composerKind, mediaUrls, undefined, {
+        postId: pendingId,
+        isStale: () => stalled,
+        audience: composerAudience,
+        thumbnailUrl: resolvedThumbnailUrl,
+        storageProvider: resolvedStorageProvider,
+      })
       const leg = await raceStall(publishPromise, PUBLISH_STALL_MS)
       if (!leg.done) {
         stalled = true
@@ -2027,7 +2066,7 @@ function CAMPUSApp() {
               flash('An earlier version of your draft finished posting — your newer edits are safe in the composer.')
               return
             }
-            setDraft(''); setDraftImages([]); setDraftVideo(null); setVideoTrim(null); setDraftMediaUrls(null)
+            setDraft(''); setDraftImages([]); setDraftVideo(null); setVideoTrim(null); setDraftMediaUrls(null); setDraftThumbnailUrl(null); setDraftStorageProvider(null)
             composerPendingIdRef.current = null
             composerFlightRef.current = false
             setComposer(false)
@@ -2047,7 +2086,7 @@ function CAMPUSApp() {
         composerFlightRef.current = false
         return // composer stays open, draft intact
       }
-      setDraft(''); setDraftImages([]); setDraftVideo(null); setVideoTrim(null); setDraftMediaUrls(null)
+      setDraft(''); setDraftImages([]); setDraftVideo(null); setVideoTrim(null); setDraftMediaUrls(null); setDraftThumbnailUrl(null); setDraftStorageProvider(null)
       composerPendingIdRef.current = null
       composerFlightRef.current = false
       setComposerAudience('public')
@@ -2065,8 +2104,13 @@ function CAMPUSApp() {
       // Media processing or a database failure: the composer stays open with
       // the draft intact; uploaded media stays reusable for the next attempt.
       composerFlightRef.current = false
-      flash(db.friendlyMessage(error))
+      if ((error as Error)?.name === 'AbortError') {
+        flash('Upload cancelled — your draft is kept.')
+      } else {
+        flash(db.friendlyMessage(error))
+      }
     } finally {
+      uploadAbortRef.current = null
       setPublishing(false)
       setPublishProgress(null)
       releasePublish()
@@ -2656,7 +2700,13 @@ function CAMPUSApp() {
     kind: PostKind,
     mediaUrls: string[] | null,
     onProgress?: (message: string) => void,
-    options: { postId?: string; isStale?: () => boolean; audience?: 'public' | 'college' } = {},
+    options: {
+      postId?: string
+      isStale?: () => boolean
+      audience?: 'public' | 'college'
+      thumbnailUrl?: string | null
+      storageProvider?: StorageProvider
+    } = {},
   ): Promise<'posted' | 'error'> => {
     const anonymous = kind === 'confession'
     // College scope = the author's own college. Staff (platform-level, no
@@ -2680,6 +2730,8 @@ function CAMPUSApp() {
           authorName: identity.name,
           authorUsername: identity.username,
           mediaUrls,
+          thumbnailUrl: options.thumbnailUrl ?? null,
+          storageProvider: options.storageProvider,
           postId: options.postId,
           audience,
         })
@@ -2952,6 +3004,8 @@ function CAMPUSApp() {
       setReelDuration(info.duration)
       setReelDims({ width: info.width, height: info.height })
       setDraftMediaUrls(null) // a new reel file — cached upload URLs are stale
+      setDraftThumbnailUrl(null)
+      setDraftStorageProvider(null)
       if (info.duration > media.REEL_WINDOW_SECONDS + 0.05) setTrimOpen(true)
     } catch (error) {
       flash(db.friendlyMessage(error))
@@ -3833,7 +3887,7 @@ function CAMPUSApp() {
           </div>
         )}
         <div className="sheet-helper">{composerKind==='confession'?'Your identity will be hidden in the feed.':composerKind==='poll'?'Single choice by default — set multiple choices and the poll length below.':'Keep it kind. Your campus is listening.'}<span>{draft.length}/500</span></div>
-        <div className="sheet-actions"><button className="secondary-button" onClick={() => setComposer(false)}>Cancel</button><button className="primary-button" disabled={publishing} onClick={() => void createPost()}><Send size={16}/>{publishing ? (publishProgress || (composerKind === 'poll' ? 'Publishing poll…' : 'Posting…')) : composerKind === 'poll' ? ' Publish poll' : ' Publish'}</button></div>
+        <div className="sheet-actions"><button className="secondary-button" onClick={() => { if (publishing && uploadAbortRef.current) { uploadAbortRef.current.abort() } else { setComposer(false) } }}>{publishing && uploadAbortRef.current ? 'Cancel upload' : 'Cancel'}</button><button className="primary-button" disabled={publishing} onClick={() => void createPost()}><Send size={16}/>{publishing ? (publishProgress || (composerKind === 'poll' ? 'Publishing poll…' : 'Posting…')) : composerKind === 'poll' ? ' Publish poll' : ' Publish'}</button></div>
       </section></div>}
 
       {/* Persistent media pickers + Web/Desktop camera fallback */}

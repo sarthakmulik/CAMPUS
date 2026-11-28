@@ -4,6 +4,7 @@ import {
   Search, ShieldAlert, ShieldCheck, Sparkles, Trash2, UserCog, VolumeX, X,
 } from 'lucide-react'
 import * as db from '../lib/db'
+import { isHybridMediaEnabled } from '../services/mediaUploadService'
 import type { Caps, Profile as DbProfile, RelationRow, ReportRow, UsernameCheck } from '../lib/db'
 import type { BlockedRow } from '../lib/db'
 import * as telemetry from '../lib/telemetry'
@@ -348,7 +349,10 @@ export default function ProfileSettings({ profile, userId, caps, patchProfile, r
         display_name: name.trim(),
         ...(username.trim() && username.trim() !== (profile.username ?? '') ? { username: username.trim() } : {}),
         bio: bio.trim(),
-        ...(nextAvatar ? { avatar_url: nextAvatar } : {}),
+        ...(nextAvatar ? {
+          avatar_url: nextAvatar,
+          storage_provider: (isHybridMediaEnabled() ? 'imagekit' : 'supabase') as 'imagekit' | 'supabase',
+        } : {}),
       })
       reloadProfile()
       if (failure) note(false, failure)

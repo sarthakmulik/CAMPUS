@@ -3,8 +3,16 @@ import { compressImage } from './media'
 import { publicWebOrigin } from '../platform/platform'
 import * as clientCache from './cache'
 import { cachedMediaUrl, warmMedia } from './mediaCache'
-import { clearSignedMediaSession } from './signedMedia'
+import { clearSignedMediaSession, isRestrictedExternalMediaUrl, signExternalMediaUrl } from './signedMedia'
 import { computeCompatibleForYouScore } from './algorithm/ranker'
+import {
+  isHybridMediaEnabled,
+  normalizeMediaMime,
+  uploadAvatarMedia,
+  uploadChatMedia,
+  uploadPostMedia,
+  type StorageProvider,
+} from '../services/mediaUploadService'
 
 /**
  * Cache namespace for per-user rows. AuthProvider sets this as soon as a
@@ -886,6 +894,8 @@ export type ProfilePatch = Partial<{
   is_private: boolean
   onboarding_step: number
   onboarding_completed_at: string | null
+  /** 0080: provider backing `avatar_url` ('supabase' | 'imagekit'). */
+  storage_provider: 'supabase' | 'imagekit'
 }>
 
 /**
@@ -921,7 +931,20 @@ export async function saveProfile(
   // `.select('id')` makes a silently filtered update (RLS mismatch, missing
   // row) visible: zero returned rows means nothing was written, and we say so
   // instead of pretending the change was saved.
-  const { data, error } = await supabase.from('profiles').update(payload).eq('id', userId).select('id')
+  let { data, error } = await supabase.from('profiles').update(payload).eq('id', userId).select('id')
+  // Pre-0080 databases do not yet have profiles.storage_provider — retry cleanly without it.
+  if (error && 'storage_provider' in payload && ((error as { code?: string }).code === '42703' || (error as { code?: string }).code === 'PGRST204' || /storage_provider/i.test(String(error.message ?? '')))) {
+    const fallbackPayload = { ...payload }
+    delete fallbackPayload.storage_provider
+    if (Object.keys(fallbackPayload).length === 0) return { degraded: true }
+    const retry = await supabase.from('profiles').update(fallbackPayload).eq('id', userId).select('id')
+    data = retry.data
+    error = retry.error
+    if (!retry.error) {
+      delete payload.storage_provider
+      degraded = true
+    }
+  }
   if (error) throw new Error(friendlyMessage(error))
   if (!data || data.length === 0) {
     throw new Error('Your session could not save that change to your profile. Sign in again and retry.')
@@ -1518,6 +1541,10 @@ export function validateAvatarFile(file: File): string | null {
 
 export async function uploadAvatar(userId: string, file: File): Promise<string> {
   if (!supabase) throw new Error('CAMPUS is not connected.')
+  if (isHybridMediaEnabled()) {
+    const res = await uploadAvatarMedia(userId, file)
+    return res.url
+  }
   const payload = await compressImage(file, { maxEdge: 512, quality: 0.85 })
   const extension = (payload.name.split('.').pop() ?? 'jpg').toLowerCase().replace(/[^a-z0-9]/g, '') || 'jpg'
   const path = `${userId}/avatar-${Date.now()}.${extension}`
@@ -1553,6 +1580,8 @@ type FeedRow = {
   comment_count: number | string | null
   liked_by_me: boolean
   audience?: string | null
+  thumbnail_url?: string | null
+  storage_provider?: string | null
 }
 
 /** Feed-relative time, also reused for the "edited · 2 hours ago" marker. */
@@ -1618,6 +1647,8 @@ export function mapFeedRow(row: FeedRow): CampusPost {
     // a college badge only appears on anonymous posts (where the line hides it).
     tag: anonymous ? row.college_short_name ?? '' : '',
     audience: row.audience === 'college' ? 'college' : 'public',
+    thumbnailUrl: row.thumbnail_url ?? null,
+    storageProvider: row.storage_provider === 'imagekit' || row.storage_provider === 'b2' ? row.storage_provider : 'supabase',
   }
 }
 
@@ -2736,12 +2767,25 @@ export async function uploadChatAttachment(
   options: { viewOnce?: boolean } = {},
 ): Promise<ChatAttachment> {
   if (!supabase) throw new Error('CAMPUS is not connected.')
-  if (!CHAT_ATTACHMENT_MIMES.has(file.type)) throw new Error('That file type is not supported.')
+  const baseMime = normalizeMediaMime(file.type)
+  if (!CHAT_ATTACHMENT_MIMES.has(baseMime)) throw new Error('That file type is not supported.')
   if (file.size <= 0) throw new Error('That file is empty.')
   if (file.size > CHAT_ATTACHMENT_MAX_BYTES) throw new Error('Attachments can be at most 25 MB.')
+
+  if (isHybridMediaEnabled()) {
+    const uploaded = await uploadChatMedia(conversationId, file)
+    return {
+      path: uploaded.path,
+      name: file.name.slice(0, 180),
+      mime: uploaded.mime,
+      size: uploaded.size,
+      ...(options.viewOnce ? { viewOnce: true } : {}),
+    }
+  }
+
   // photos are resized + WebP-encoded before upload; GIFs keep their animation
   // and every other attachment type passes through byte-for-byte
-  const payload = file.type === 'image/jpeg' || file.type === 'image/png' || file.type === 'image/webp'
+  const payload = baseMime === 'image/jpeg' || baseMime === 'image/png' || baseMime === 'image/webp'
     ? await compressImage(file, { maxEdge: 1600 })
     : file
   // keep the extension, sanitize the rest of the name into the stored path
@@ -2755,14 +2799,14 @@ export async function uploadChatAttachment(
   return {
     path,
     name: file.name.slice(0, 180),
-    mime: payload.type,
+    mime: normalizeMediaMime(payload.type) || baseMime,
     size: payload.size,
     ...(options.viewOnce ? { viewOnce: true } : {}),
   }
 }
 
 /** Open a single-view attachment cleanly (records receipt server-side first,
- *  mints a 60s ephemeral URL, and skips local blob/URL caches). */
+ *  mints a 120s ephemeral URL, and skips local blob/URL caches). */
 export async function openViewOnceAttachment(messageId: string, path: string): Promise<string> {
   if (!supabase) throw new Error('CAMPUS is not connected.')
   const { error: rpcErr } = await supabase.rpc('open_view_once_attachment', {
@@ -2770,6 +2814,11 @@ export async function openViewOnceAttachment(messageId: string, path: string): P
     p_path: path,
   })
   if (rpcErr) throw new Error(friendlyMessage(rpcErr))
+  if (isRestrictedExternalMediaUrl(path)) {
+    const signed = await signExternalMediaUrl(path, { chatMessageId: messageId, ttlSeconds: 120 })
+    if (!signed?.url) throw new Error('Could not open this view-once media.')
+    return signed.url
+  }
   const { data, error } = await supabase.storage.from('chat-media').createSignedUrl(path, 120)
   if (error || !data?.signedUrl) throw new Error('Could not open this view-once media.')
   return data.signedUrl
@@ -2825,12 +2874,19 @@ export async function chatAttachmentUrls(paths: string[]): Promise<Record<string
   }
   if (missing.length > 0) {
     const entries = await Promise.all(missing.map(async path => {
+      if (isRestrictedExternalMediaUrl(path)) {
+        const signed = await signExternalMediaUrl(path)
+        const ttlMs = signed?.url
+          ? Math.min(ATTACHMENT_URL_TTL_MS, Math.max(60_000, ((signed.expiresIn ?? 900) - 60) * 1000))
+          : 0
+        return [path, signed?.url ?? null, ttlMs] as const
+      }
       const { data, error } = await supabase!.storage.from('chat-media').createSignedUrl(path, 3600)
-      return [path, error ? null : (data?.signedUrl ?? null)] as const
+      return [path, error ? null : (data?.signedUrl ?? null), ATTACHMENT_URL_TTL_MS] as const
     }))
-    for (const [path, url] of entries) {
+    for (const [path, url, ttlMs] of entries) {
       if (url) {
-        attachmentUrlCache.set(path, { url, exp: now + ATTACHMENT_URL_TTL_MS })
+        attachmentUrlCache.set(path, { url, exp: now + ttlMs })
         out[path] = url
       }
     }
@@ -2853,6 +2909,12 @@ export async function chatAttachmentUrls(paths: string[]): Promise<Record<string
     }))
   }
   return out
+}
+
+export async function refreshChatAttachmentUrl(path: string): Promise<string | null> {
+  attachmentUrlCache.delete(path)
+  const map = await chatAttachmentUrls([path])
+  return map[path] ?? null
 }
 
 /**
@@ -3218,6 +3280,28 @@ async function copyChatAttachment(
   if (!supabase) throw new Error('CAMPUS is not connected.')
   if (attachment.viewOnce || attachment.view_once) throw new Error('View-once media cannot be copied or forwarded.')
   if (!attachment.path || !attachment.path.includes('/')) throw new Error('That file cannot be copied.')
+
+  const isExternal = isRestrictedExternalMediaUrl(attachment.path)
+  if (isExternal || isHybridMediaEnabled()) {
+    let sourceUrl: string | null = null
+    if (isExternal) {
+      const signed = await signExternalMediaUrl(attachment.path)
+      sourceUrl = signed?.url ?? null
+    } else {
+      const { data: urlData, error: urlError } = await supabase.storage
+        .from('chat-media')
+        .createSignedUrl(attachment.path, 300)
+      if (!urlError && urlData?.signedUrl) sourceUrl = urlData.signedUrl
+    }
+    if (!sourceUrl) throw new Error('That file could not be copied.')
+    const response = await fetch(sourceUrl)
+    if (!response.ok) throw new Error('That file could not be copied.')
+    const blob = await response.blob()
+    const mime = normalizeMediaMime(attachment.mime) || normalizeMediaMime(blob.type) || 'application/octet-stream'
+    const copyFile = new File([blob], attachment.name, { type: mime })
+    return uploadChatAttachment(targetConversationId, copyFile)
+  }
+
   const dot = attachment.name.lastIndexOf('.')
   const ext = dot > -1 ? attachment.name.slice(dot).toLowerCase() : '.' + (attachment.path.split('.')[1] ?? 'bin').slice(0, 8)
   const random = crypto.getRandomValues(new Uint32Array(1))[0].toString(36)
@@ -3514,6 +3598,10 @@ export type CreatePostInput = {
    *  (plus staff); 'public' = everyone. Server-side RLS/RPCs enforce it —
    *  the client merely declares intent. */
   audience?: 'public' | 'college'
+  /** 0080 poster image URL (primarily for hybrid B2/Supabase videos). */
+  thumbnailUrl?: string | null
+  /** 0080 media backend backing `mediaUrls`. */
+  storageProvider?: StorageProvider
 }
 
 /** A valid UUIDv4 usable as posts.id, even when crypto.randomUUID is absent. */
@@ -3566,8 +3654,10 @@ export async function createPost(input: CreatePostInput): Promise<CampusPost> {
     media_urls: input.mediaUrls ?? [],
     ...(input.communityId ? { community_id: input.communityId } : {}),
   }
-  // 0049: server-side visibility scope. Pre-0049 databases don't have the
-  // column yet (42703) — retry once without it (audience stays 'public').
+  // 0049 & 0080: server-side visibility + hybrid storage columns.
+  // Pre-0080 databases don't have storage_provider/thumbnail_url yet, and
+  // pre-0049 databases don't have audience yet — strip missing columns cleanly
+  // rather than blocking publishing.
   let audienceEnforced = false
   let data: unknown = null
   let pubError: { code?: string; message?: unknown } | null = null
@@ -3575,31 +3665,59 @@ export async function createPost(input: CreatePostInput): Promise<CampusPost> {
     (error as { code?: string }).code === 'PGRST116'
       ? new Error('CAMPUS could not publish that post. Check your connection and try again — your draft is kept.')
       : new Error(friendlyMessage(error))
+  const isMissingColError = (err: { code?: string; message?: unknown } | null, pattern: RegExp): boolean => {
+    if (!err) return false
+    return err.code === '42703'
+      || err.code === 'PGRST204'
+      || pattern.test(String(err.message ?? ''))
+      || (err.code === '42501' && /permission denied/i.test(String(err.message ?? '')))
+  }
+
+  const withHybridCols = {
+    ...(input.thumbnailUrl ? { thumbnail_url: input.thumbnailUrl } : {}),
+    ...(input.storageProvider ? { storage_provider: input.storageProvider } : {}),
+  }
+  const hybridSelect = 'id, college_id, body, kind, media_urls, is_anonymous, is_published, created_at, audience, thumbnail_url, storage_provider'
+  const audienceSelect = 'id, college_id, body, kind, media_urls, is_anonymous, is_published, created_at, audience'
+  const legacySelect = 'id, college_id, body, kind, media_urls, is_anonymous, is_published, created_at'
+
   {
     const attempt = await supabase
       .from('posts')
       .insert({
         ...baseColumns,
-        // 0049: server-side visibility scope; anything unexpected → 'public'
         ...(input.audience === 'college' ? { audience: 'college' } : {}),
+        ...withHybridCols,
       })
-      .select('id, college_id, body, kind, media_urls, is_anonymous, is_published, created_at, audience')
+      .select(hybridSelect)
       .single()
     data = attempt.data
     pubError = attempt.error ? (attempt.error as { code?: string; message?: unknown }) : null
     if (!pubError) audienceEnforced = input.audience === 'college'
   }
-    if (pubError && (pubError.code === '42703' || /audience/i.test(String(pubError.message)) || (pubError.code === '42501' && /permission denied/i.test(String(pubError.message))))) {
-      // column not deployed yet — publish plainly, exactly as before 0049
-      audienceEnforced = false
-      const retry = await supabase
-        .from('posts')
-        .insert(baseColumns)
-        .select('id, college_id, body, kind, media_urls, is_anonymous, is_published, created_at')
-        .single()
-      data = retry.data
-      pubError = retry.error ? (retry.error as { code?: string; message?: unknown }) : null
-    }
+  if (pubError && isMissingColError(pubError, /thumbnail_url|storage_provider/i)) {
+    const retry0049 = await supabase
+      .from('posts')
+      .insert({
+        ...baseColumns,
+        ...(input.audience === 'college' ? { audience: 'college' } : {}),
+      })
+      .select(audienceSelect)
+      .single()
+    data = retry0049.data
+    pubError = retry0049.error ? (retry0049.error as { code?: string; message?: unknown }) : null
+    if (!pubError) audienceEnforced = input.audience === 'college'
+  }
+  if (pubError && isMissingColError(pubError, /audience/i)) {
+    audienceEnforced = false
+    const retryLegacy = await supabase
+      .from('posts')
+      .insert(baseColumns)
+      .select(legacySelect)
+      .single()
+    data = retryLegacy.data
+    pubError = retryLegacy.error ? (retryLegacy.error as { code?: string; message?: unknown }) : null
+  }
   let row = data as unknown as {
     id: string
     body: string
@@ -3608,6 +3726,8 @@ export async function createPost(input: CreatePostInput): Promise<CampusPost> {
     media_urls: string[] | null
     created_at: string
     edited_at: string | null
+    thumbnail_url?: string | null
+    storage_provider?: string | null
   } | null
   if (pubError) {
     // Duplicate key = a previous attempt of THIS draft already published the
@@ -3620,13 +3740,20 @@ export async function createPost(input: CreatePostInput): Promise<CampusPost> {
     }
     let reuse = await supabase
       .from('posts')
-      .select('id, college_id, body, kind, media_urls, is_anonymous, is_published, created_at, audience')
+      .select(hybridSelect)
       .eq('id', input.postId!)
       .maybeSingle()
-    if (reuse.error && (/audience/i.test(String((reuse.error as { message?: unknown }).message)) || (reuse.error as { code?: string }).code === '42501')) {
+    if (reuse.error && isMissingColError(reuse.error as { code?: string; message?: unknown }, /thumbnail_url|storage_provider/i)) {
       reuse = await supabase
         .from('posts')
-        .select('id, college_id, body, kind, media_urls, is_anonymous, is_published, created_at')
+        .select(audienceSelect)
+        .eq('id', input.postId!)
+        .maybeSingle()
+    }
+    if (reuse.error && isMissingColError(reuse.error as { code?: string; message?: unknown }, /audience/i)) {
+      reuse = await supabase
+        .from('posts')
+        .select(legacySelect)
         .eq('id', input.postId!)
         .maybeSingle()
     }
@@ -3653,6 +3780,10 @@ export async function createPost(input: CreatePostInput): Promise<CampusPost> {
     audience: audienceEnforced ? 'college' : 'public',
     kind,
     media: row.media_urls ?? [],
+    thumbnailUrl: row.thumbnail_url ?? input.thumbnailUrl ?? null,
+    storageProvider: row.storage_provider === 'imagekit' || row.storage_provider === 'b2'
+      ? row.storage_provider
+      : (input.storageProvider ?? 'supabase'),
     authorId: input.isAnonymous ? null : input.userId,
     editedAt: null,
     trending: false,
@@ -4059,8 +4190,27 @@ export function validateMediaFile(file: File, kind: 'image' | 'video'): string |
  * effort — the original uploads when compression cannot help); videos pass
  * through untouched (reels arrive pre-compressed from the composer).
  */
-export async function uploadMedia(userId: string, file: File, options: { maxEdge?: number } = {}): Promise<string> {
+export async function uploadMedia(
+  userId: string,
+  file: File,
+  options: {
+    maxEdge?: number
+    audience?: 'public' | 'college'
+    signal?: AbortSignal
+    onProgress?: (percent: number) => void
+  } = {},
+): Promise<string> {
   if (!supabase) throw new Error('CAMPUS is not connected.')
+  if (isHybridMediaEnabled()) {
+    const res = await uploadPostMedia(userId, file, {
+      audience: options.audience ?? 'public',
+      maxEdge: options.maxEdge,
+      signal: options.signal,
+      onProgress: options.onProgress,
+      skipVideoCompress: true,
+    })
+    return res.url
+  }
   const payload = file.type.startsWith('image/')
     ? await compressImage(file, { maxEdge: options.maxEdge ?? 1600 })
     : file

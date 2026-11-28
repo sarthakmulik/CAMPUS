@@ -10,7 +10,7 @@ import {
 import type { CampusPost } from '../types'
 import * as bk from '../lib/bookmarks'
 import { useSavedFlag } from '../lib/bookmarks'
-import { prefetchSignedMedia, useSignedMedia } from '../lib/signedMedia'
+import { prefetchSignedMedia, useSignedMedia, useSignedMediaUrl } from '../lib/signedMedia'
 import { extractPostFeatures } from '../lib/algorithm/features'
 import { rankReelsFeed } from '../lib/algorithm/ranker'
 import { peekUserModel } from '../lib/algorithm/userModel'
@@ -121,15 +121,17 @@ export default function ReelsFeed({ userId, identity, requireAuth, flash, onRepo
 
   useEffect(() => { void loadPage() }, [loadPage])
 
-  // Next-reel lookahead prefetch: pre-resolve signed URLs & warm media cache
-  // for the next two reels so rapid vertical swiping paints without stalls.
+  // Next-reel lookahead prefetch: pre-resolve signed URLs for both video media
+  // and thumbnails for the next four slides so rapid vertical swiping paints cleanly.
   useEffect(() => {
     const upcoming: string[] = []
-    for (const offset of [1, 2]) {
-      const m = reels[activeIndex + offset]?.media
-      if (m?.length) upcoming.push(...m)
+    for (const offset of [1, 2, 3, 4]) {
+      const r = reels[activeIndex + offset]
+      if (!r) continue
+      if (r.thumbnailUrl) upcoming.push(r.thumbnailUrl)
+      if (r.media?.length) upcoming.push(...r.media)
     }
-    if (upcoming.length > 0) prefetchSignedMedia(upcoming, 4)
+    if (upcoming.length > 0) prefetchSignedMedia(upcoming, 8)
   }, [activeIndex, reels])
 
   // Track watch completion / skip when changing active reel or leaving Reels
@@ -195,7 +197,7 @@ export default function ReelsFeed({ userId, identity, requireAuth, flash, onRepo
     if (!stage || reels.length === 0) return
     const index = Math.round(stage.scrollTop / stage.clientHeight)
     setActiveIndex(clampInt(index, 0, reels.length - 1))
-    if (index >= reels.length - 2) void loadPage()
+    if (index >= reels.length - 4) void loadPage()
   }
 
   const likeReel = async (post: CampusPost, forceLike = false) => {
@@ -338,7 +340,8 @@ export default function ReelsFeed({ userId, identity, requireAuth, flash, onRepo
               key={post.id}
               post={post}
               active={index === activeIndex}
-              near={Math.abs(index - activeIndex) <= 1}
+              near={index >= activeIndex - 1 && index <= activeIndex + 2}
+              preloadMode={index === activeIndex || index === activeIndex + 1 ? 'auto' : 'metadata'}
               muted={muted}
               onToggleMute={() => setMuted(m => !m)}
               onLikeTap={forceLike => void likeReel(post, forceLike)}
@@ -379,8 +382,9 @@ function clampInt(value: number, min: number, max: number): number {
 type ReelSlideProps = {
   post: CampusPost
   active: boolean
-  /** within one slide of the active one — only these mint + mount video */
+  /** 1 above + active + 2 below — only these mount/buffer video */
   near: boolean
+  preloadMode: 'auto' | 'metadata'
   muted: boolean
   onToggleMute: () => void
   onLikeTap: (forceLike: boolean) => void
@@ -397,11 +401,12 @@ type ReelSlideProps = {
 }
 
 function ReelSlide({
-  post, active, near, muted, onToggleMute, onLikeTap, onToggleLike, onSave,
+  post, active, near, preloadMode, muted, onToggleMute, onLikeTap, onToggleLike, onSave,
   onComment, onShare, onReport, menuOpen, onMenu, onMenuClose, onOpenAuthor,
 }: ReelSlideProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const [playing, setPlaying] = useState(false)
+  const [pausedByUser, setPausedByUser] = useState(false)
   const [progress, setProgress] = useState(0)
   const [bursts, setBursts] = useState<{ id: number; x: number; y: number }[]>([])
   const burstId = useRef(0)
@@ -412,20 +417,30 @@ function ReelSlide({
 
   // 0051: private media bucket — resolve the reel source through a signed URL.
   // Far slides never mint or mount a <video>: a page of 8 would otherwise hold
-  // 8 signed fetches open, growing with every page loaded.
-  const mediaSigned = useSignedMedia(near ? post.media ?? null : null)
+  // 0051 + 0081: resolve private B2 / Supabase media & optional poster through signed delivery.
+  // Far slides never mint or mount a <video>.
+  const mediaSigned = useSignedMedia(near ? post.media ?? null : null, post.id)
+  const thumbSigned = useSignedMediaUrl(near ? post.thumbnailUrl ?? null : null, post.id)
+  const [videoFailed, setVideoFailed] = useState(false)
+  const retriedRef = useRef(false)
+  useEffect(() => {
+    retriedRef.current = false
+    setVideoFailed(false)
+  }, [post.id])
   const src = mediaSigned.ready && mediaSigned.urls.length > 0 ? mediaSigned.urls[0] : ''
   const initials = post.anonymous ? '' : initialsFor(post.author, post.handle.replace('@', ''))
 
   useEffect(() => {
     const video = videoRef.current
-    if (!video) return
     if (active) {
+      setPausedByUser(false)
+      if (!video) return
       video.muted = muted
       const playback = video.play()
       if (playback) playback.catch(() => { /* autoplay blocked until the viewer taps */ })
     } else {
-      video.pause()
+      setPausedByUser(false)
+      video?.pause()
     }
     // src dep: a slide deep-linked straight to active mounts its video only
     // after the mint settles — autoplay must kick in then, not just on scroll
@@ -452,8 +467,13 @@ function ReelSlide({
   const togglePlay = () => {
     const video = videoRef.current
     if (!video) return
-    if (video.paused) void video.play()
-    else video.pause()
+    if (video.paused) {
+      setPausedByUser(false)
+      void video.play()
+    } else {
+      setPausedByUser(true)
+      video.pause()
+    }
   }
 
   const spawnBurst = (x: number, y: number) => {
@@ -466,7 +486,7 @@ function ReelSlide({
   // period), a quick second tap likes the reel with a heart burst.
   const onVideoTap = (event: React.MouseEvent<HTMLVideoElement>) => {
     const now = Date.now()
-    if (now - lastTap.current < 300) {
+    if (now - lastTap.current < 220) {
       if (tapTimer.current) { window.clearTimeout(tapTimer.current); tapTimer.current = null }
       lastTap.current = 0
       const rect = event.currentTarget.getBoundingClientRect()
@@ -476,7 +496,7 @@ function ReelSlide({
     } else {
       lastTap.current = now
       if (tapTimer.current) window.clearTimeout(tapTimer.current)
-      tapTimer.current = window.setTimeout(togglePlay, 300)
+      tapTimer.current = window.setTimeout(togglePlay, 220)
     }
   }
 
@@ -497,25 +517,43 @@ function ReelSlide({
           if (event.key === ' ' || event.key === 'Enter') { event.preventDefault(); togglePlay() }
         }}
       >
-        {src
+        {thumbSigned.url && (
+          <img
+            className="reel-slide-poster"
+            src={thumbSigned.url}
+            alt=""
+            decoding="async"
+            aria-hidden="true"
+          />
+        )}
+        {src && !videoFailed
           ? <video
               ref={videoRef}
               className="reel-slide-video"
               src={src}
-              preload="metadata"
+              poster={thumbSigned.url || undefined}
+              preload={preloadMode}
               loop
               playsInline
               muted={muted}
               onTimeUpdate={onTimeUpdate}
-              onPlay={() => setPlaying(true)}
+              onPlay={() => { setPlaying(true); setPausedByUser(false) }}
               onPause={() => setPlaying(false)}
               onClick={onVideoTap}
+              onError={() => {
+                if (!retriedRef.current && post.media?.[0]) {
+                  retriedRef.current = true
+                  void mediaSigned.refresh(post.media[0])
+                } else {
+                  setVideoFailed(true)
+                }
+              }}
             />
           : mediaSigned.ready && near
-            ? <div className="reel-video-missing"><span>This reel has no video file.</span></div>
+            ? <div className="reel-video-missing"><span>This reel is unavailable right now.</span></div>
             : null}
 
-        {!playing && src && <span className="reel-big-play" aria-hidden="true"><Play size={30}/></span>}
+        {active && pausedByUser && src && <span className="reel-big-play" aria-hidden="true"><Play size={30}/></span>}
 
         {bursts.map(burst => (
           <span key={burst.id} className="reel-heart-burst" style={{ left: burst.x, top: burst.y }} aria-hidden="true">

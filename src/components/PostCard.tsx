@@ -7,7 +7,7 @@ import {
 import { relativeTime } from '../lib/db'
 import { extractPostFeatures } from '../lib/algorithm/features'
 import * as telemetry from '../lib/telemetry'
-import { useSignedMedia } from '../lib/signedMedia'
+import { useSignedMedia, useSignedMediaUrl } from '../lib/signedMedia'
 import type { CampusPost, PollState } from '../types'
 import RichText from './RichText'
 import ReelPlayer from './ReelPlayer'
@@ -255,10 +255,13 @@ export function PostCard({
       observer.disconnect()
     }
   }, [post.id, post.kind, post.poll, post.anonymous, post.handle, post.body, post.media])
-  // 0051: media sources mint signed URLs per caller; hold a skeleton until
-  // resolution settles so nothing flashes a broken image on the private bucket
-  const media = useSignedMedia(seen ? post.media ?? null : null)
-  const slides = media.urls
+  // 0051 + 0080 + 0081: media sources, private B2 videos, and restricted thumbnails
+  // mint short-lived signed URLs per caller; hold a skeleton until resolution settles.
+  const media = useSignedMedia(seen ? post.media ?? null : null, post.id)
+  const thumb = useSignedMediaUrl(seen && post.kind === 'reel' ? post.thumbnailUrl ?? null : null, post.id)
+  const mediaRetriedRef = useRef(false)
+  useEffect(() => { mediaRetriedRef.current = false }, [post.id])
+  const slides = media.urls.filter(Boolean)
   const canActOnAuthor = Boolean(post.handle) && !post.anonymous
   // the saved flag comes from the shared saved store (persisted through
   // post_bookmarks), so every feed that renders this card shows one truth
@@ -281,7 +284,16 @@ export function PostCard({
     <div className="post-media media-loading" aria-label="Loading media"/>
   ) : slides.length === 1 ? (
     post.kind === 'reel'
-      ? <ReelPlayer src={slides[0]} />
+      ? <ReelPlayer
+          src={slides[0]}
+          poster={thumb.url}
+          onMediaError={() => {
+            if (!mediaRetriedRef.current && post.media?.[0]) {
+              mediaRetriedRef.current = true
+              void media.refresh(post.media[0])
+            }
+          }}
+        />
       : <img className="post-media" src={slides[0]} alt="" loading="lazy"/>
   ) : slides.length > 1 ? (
     <div className="carousel" role="group" aria-label="Image carousel">
