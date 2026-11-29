@@ -13,7 +13,7 @@ import * as telemetry from '../lib/telemetry'
 import { DEFAULT_ALGORITHM_WEIGHTS } from '../lib/algorithm/ranker'
 import {
   StaffAccountRow, StaffAuditRow, Profile, ModerationReportRow,
-  loadStaffRoster, loadStaffAudit, findStaffTargets, staffRpc,
+  loadStaffRoster, loadStaffAudit, findStaffTargets, staffRpc, friendlyMessage,
   loadStaffReports, loadStaffReportCounts, fetchStaffPostContent, StaffPostContent,
   DirectoryStats, CollegeRequest, fetchDirectoryStats, listCollegeRequests, reviewCollegeRequest,
   pulseAdminAiGet, pulseAdminAiSet, pulseAdminEventsStats, pulseAdminMaintenance,
@@ -674,8 +674,13 @@ function ModerationTab({ ops, busy, setBusy, flash, bump }: {
   )
 }
 
-function errText(err: unknown): string {
-  return err instanceof Error ? err.message : 'The request failed.'
+function errText(err: unknown, fallback = 'The request failed.'): string {
+  if (err instanceof Error && err.message) return err.message
+  if (err && typeof err === 'object' && 'message' in err) {
+    const msg = friendlyMessage(err)
+    if (msg) return msg
+  }
+  return fallback
 }
 
 /* ---- colleges ------------------------------------------------------------ */
@@ -1554,7 +1559,7 @@ function AlgorithmAdminTab({ busy, setBusy, flash }: {
       setStats(s)
       setWeights(cfg)
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Algorithm metrics failed to load (ensure migrations 0075 & 0076 are applied).')
+      setError(errText(err, 'Algorithm metrics failed to load.'))
     }
   }, [])
 
@@ -1568,7 +1573,7 @@ function AlgorithmAdminTab({ busy, setBusy, flash }: {
       setWeights(saved)
       flash('Algorithm ranking weights updated live.')
     } catch (err) {
-      flash(err instanceof Error ? err.message : 'Could not update weights.')
+      flash(errText(err, 'Could not update weights.'))
     } finally {
       setBusy(false)
     }
@@ -1599,7 +1604,7 @@ function AlgorithmAdminTab({ busy, setBusy, flash }: {
       window.setTimeout(() => URL.revokeObjectURL(url), 4000)
       flash(`Exported ${rows.length} anonymized training signal${rows.length === 1 ? '' : 's'} (.jsonl).`)
     } catch (err) {
-      flash(err instanceof Error ? err.message : 'Export failed.')
+      flash(errText(err, 'Export failed.'))
     } finally {
       setBusy(false)
     }
@@ -1613,7 +1618,7 @@ function AlgorithmAdminTab({ busy, setBusy, flash }: {
       flash(`Pruned ${removed} expired signal${removed === 1 ? '' : 's'} older than ${weights.retention_days} days.`)
       await loadAll()
     } catch (err) {
-      flash(err instanceof Error ? err.message : 'Prune failed.')
+      flash(errText(err, 'Prune failed.'))
     } finally {
       setBusy(false)
     }
