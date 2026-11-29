@@ -29,7 +29,11 @@ export function initNativeNavigation(
   installed = true
 
   void CapacitorApp.addListener('backButton', () => {
-    if (navHistory.closeTopOverlay()) return
+    const beforeOverlay = navHistory.decodeState(window.history.state)
+    if (navHistory.closeTopOverlay()) {
+      if (beforeOverlay?.overlay && beforeOverlay.d > 0) window.history.back()
+      return
+    }
     const entry = navHistory.decodeState(window.history.state)
     if (entry && entry.d > 0) {
       window.history.back()
@@ -54,7 +58,13 @@ export function initNativeNavigation(
       /* not a parseable URL — routing below still tries the hash */
     }
     const hash = deepLinkHash(raw)
-    if (hash && window.location.hash !== hash) window.location.hash = hash
+    if (hash) {
+      if (window.location.hash === hash) {
+        window.dispatchEvent(new HashChangeEvent('hashchange'))
+      } else {
+        window.location.hash = hash
+      }
+    }
     if (url && url.protocol === 'campus:') runPushAction(url)
   }
 
@@ -70,7 +80,7 @@ const UUID_LIKE = /^[0-9a-f-]{32,36}$/i
  *  like every other write — RLS verifies the target. A failed action never
  *  blocks navigation: the user still lands on the notification's target. */
 function runPushAction(url: URL): void {
-  const send = url.searchParams.get('send')
+  const send = url.searchParams.get('send') ?? url.searchParams.get('reply')
   const like = url.searchParams.get('like')
   const likeMsg = url.searchParams.get('like_msg')
   const markRead = url.searchParams.get('read') === '1'

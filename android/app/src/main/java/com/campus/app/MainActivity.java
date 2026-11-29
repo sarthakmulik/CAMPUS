@@ -8,6 +8,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.view.HapticFeedbackConstants;
 import android.view.View;
+import android.view.ViewTreeObserver;
 import android.view.WindowManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebSettings;
@@ -42,6 +43,9 @@ public class MainActivity extends BridgeActivity {
      *  what the layout thread wrote. */
     private static volatile int insetTop = 0, insetBottom = 0, insetLeft = 0, insetRight = 0;
     private static volatile WebView activeWebView = null;
+    private WebView ownWebView = null;
+    private View decorView = null;
+    private ViewTreeObserver.OnGlobalLayoutListener insetsLayoutListener = null;
 
     /** Called by background ReplyReceiver when a reply/reaction lands so any live WebView refreshes cleanly. */
     public static void notifyWebChatUpdated(final String chatId) {
@@ -69,6 +73,7 @@ public class MainActivity extends BridgeActivity {
         Bridge bridge = getBridge();
         if (bridge != null) {
             WebView web = bridge.getWebView();
+            ownWebView = web;
             activeWebView = web;
             web.setOverScrollMode(View.OVER_SCROLL_NEVER);
             web.setVerticalScrollBarEnabled(false);
@@ -82,11 +87,20 @@ public class MainActivity extends BridgeActivity {
             web.addJavascriptInterface(new SecureScreenBridge(), "CampusSecureScreen");
             web.addJavascriptInterface(new CampusAuthBridge(), "CampusAuthBridge");
             web.addJavascriptInterface(new CampusHapticBridge(web), "CampusHapticBridge");
-            // The listener returns the insets untouched — Capacitor's own
-            // (SystemBars) handlers keep receiving them.
-            ViewCompat.setOnApplyWindowInsetsListener(getWindow().getDecorView(), (v, insets) -> {
-                applyInsets(insets);
-                return insets;
+            // Read root window insets via GlobalLayoutListener instead of replacing
+            // DecorView's OnApplyWindowInsetsListener, so Capacitor SystemBars keeps
+            // receiving IME insets for proper soft-keyboard viewport resizing.
+            decorView = getWindow().getDecorView();
+            insetsLayoutListener = () -> {
+                WindowInsetsCompat root = ViewCompat.getRootWindowInsets(decorView);
+                if (root != null) applyInsets(root);
+            };
+            decorView.getViewTreeObserver().addOnGlobalLayoutListener(insetsLayoutListener);
+            decorView.post(() -> {
+                if (decorView != null) {
+                    WindowInsetsCompat root = ViewCompat.getRootWindowInsets(decorView);
+                    if (root != null) applyInsets(root);
+                }
             });
         }
         dismissSourceNotification(getIntent());
@@ -97,16 +111,27 @@ public class MainActivity extends BridgeActivity {
     public class CampusAuthBridge {
         @JavascriptInterface
         public void syncSession(String url, String anonKey, String accessToken, String refreshToken, String userId, String displayName) {
+            if (url == null || !url.startsWith("https://")) return;
             SharedPreferences prefs = getApplicationContext().getSharedPreferences(AUTH_PREFS, Context.MODE_PRIVATE);
-            // Preserve newer tokens refreshed natively in the background until WebView consumes them
-            if (prefs.getBoolean("needs_web_sync", false)) return;
+            String safeUserId = userId != null ? userId : "";
+            String existingUserId = prefs.getString("user_id", "");
+            boolean pendingNativeSync = prefs.getBoolean("needs_web_sync", false);
+            // Preserve newer tokens refreshed natively in background for the SAME user until WebView acks them.
+            if (pendingNativeSync && !safeUserId.isEmpty() && safeUserId.equals(existingUserId)) {
+                if (displayName != null && !displayName.trim().isEmpty() && !"You".equals(displayName.trim())) {
+                    prefs.edit().putString("display_name", displayName.trim()).apply();
+                }
+                return;
+            }
+            String safeName = (displayName != null && !displayName.trim().isEmpty()) ? displayName.trim() : "You";
             prefs.edit()
-                .putString("url", url != null ? url : "")
+                .putString("url", url)
                 .putString("anon_key", anonKey != null ? anonKey : "")
                 .putString("access_token", accessToken != null ? accessToken : "")
                 .putString("refresh_token", refreshToken != null ? refreshToken : "")
-                .putString("user_id", userId != null ? userId : "")
-                .putString("display_name", displayName != null ? displayName : "You")
+                .putString("user_id", safeUserId)
+                .putString("display_name", safeName)
+                .putBoolean("needs_web_sync", false)
                 .apply();
         }
 
@@ -124,7 +149,6 @@ public class MainActivity extends BridgeActivity {
             if (!prefs.getBoolean("needs_web_sync", false)) return "";
             String access = prefs.getString("access_token", "");
             String refresh = prefs.getString("refresh_token", "");
-            prefs.edit().putBoolean("needs_web_sync", false).apply();
             if (access.isEmpty() || refresh.isEmpty()) return "";
             try {
                 JSONObject obj = new JSONObject();
@@ -134,6 +158,14 @@ public class MainActivity extends BridgeActivity {
             } catch (Exception e) {
                 return "";
             }
+        }
+
+        @JavascriptInterface
+        public void ackRefreshedTokens() {
+            getApplicationContext().getSharedPreferences(AUTH_PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean("needs_web_sync", false)
+                .apply();
         }
     }
 
@@ -177,21 +209,21 @@ public class MainActivity extends BridgeActivity {
                 WindowInsetsCompat.Type.statusBars()
                         | WindowInsetsCompat.Type.navigationBars()
                         | WindowInsetsCompat.Type.displayCutout());
-        if (measured.top == insetTop && measured.bottom == insetBottom
-                && measured.left == insetLeft && measured.right == insetRight) {
-            return;
-        }
-        // physical px → CSS px: the WebView lays out in density-independent
-        // pixels, but inset values arrive in physical device px. Injecting
-        // them raw inflated every reserved space by the density factor
-        // (~2.6 on a moto g72) — the giant white band above the header in
-        // 1.0.4 was exactly this unit bug.
+        // Convert physical px → CSS dp BEFORE comparing against stored dp values.
         float density = getResources().getDisplayMetrics().density;
         if (density <= 0) density = 1f;
-        insetTop = Math.round(measured.top / density);
-        insetBottom = Math.round(measured.bottom / density);
-        insetLeft = Math.round(measured.left / density);
-        insetRight = Math.round(measured.right / density);
+        int topDp = Math.round(measured.top / density);
+        int bottomDp = Math.round(measured.bottom / density);
+        int leftDp = Math.round(measured.left / density);
+        int rightDp = Math.round(measured.right / density);
+        if (topDp == insetTop && bottomDp == insetBottom
+                && leftDp == insetLeft && rightDp == insetRight) {
+            return;
+        }
+        insetTop = topDp;
+        insetBottom = bottomDp;
+        insetLeft = leftDp;
+        insetRight = rightDp;
         pushInsets();
     }
 
@@ -225,7 +257,14 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onDestroy() {
-        activeWebView = null;
+        if (decorView != null && insetsLayoutListener != null) {
+            ViewTreeObserver vto = decorView.getViewTreeObserver();
+            if (vto.isAlive()) vto.removeOnGlobalLayoutListener(insetsLayoutListener);
+            insetsLayoutListener = null;
+            decorView = null;
+        }
+        if (activeWebView == ownWebView) activeWebView = null;
+        ownWebView = null;
         super.onDestroy();
     }
 
@@ -238,18 +277,24 @@ public class MainActivity extends BridgeActivity {
     private void dismissSourceNotification(Intent intent) {
         Uri data = intent == null ? null : intent.getData();
         if (data == null) return;
+        String resolvedTag = data.getQueryParameter("tag");
+        if (resolvedTag == null || resolvedTag.isEmpty()) resolvedTag = "campus";
+        NotificationManagerCompat nm = NotificationManagerCompat.from(this);
         if ("chat".equalsIgnoreCase(data.getHost())) {
             String chatPath = data.getPath();
             if (chatPath != null && chatPath.length() > 1) {
-                CampusMessagingService.clearChatHistory(chatPath.substring(1));
+                String chatId = chatPath.substring(1);
+                CampusMessagingService.clearChatHistory(chatId);
+                try {
+                    nm.cancel(resolvedTag, ("chat:" + chatId).hashCode());
+                } catch (Exception ignored) {
+                }
             }
         }
         String nid = data.getQueryParameter("nid");
-        if (nid == null || nid.isEmpty()) return;
-        String tag = data.getQueryParameter("tag");
         try {
-            NotificationManagerCompat.from(this).cancel(
-                    tag == null || tag.isEmpty() ? "campus" : tag, nid.hashCode());
+            int fallbackId = (nid != null && !nid.isEmpty()) ? nid.hashCode() : resolvedTag.hashCode();
+            nm.cancel(resolvedTag, fallbackId);
         } catch (Exception ignored) {
         }
     }

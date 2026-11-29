@@ -32,22 +32,40 @@ const PUT_TTL_S = 10 * 60          // uploader URLs: one upload window
 const PUT_MAX_BYTES = 25 * 1024 * 1024   // parity with CHAT_ATTACHMENT_MAX_BYTES / MAX_MEDIA_BYTES
 const KEY_MAX_LEN = 512
 
-const CORS = {
-  'Access-Control-Allow-Origin': Deno.env.get('ALLOWED_ORIGINS') ?? '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
-  'Access-Control-Allow-Methods': 'POST, OPTIONS',
+const ALLOWED_ORIGINS_LIST = (Deno.env.get('ALLOWED_ORIGINS') ?? '')
+  .split(',')
+  .map(s => s.trim())
+  .filter(Boolean)
+
+function corsFor(req: Request): Record<string, string> {
+  let allowOrigin = '*'
+  if (ALLOWED_ORIGINS_LIST.length > 0 && !ALLOWED_ORIGINS_LIST.includes('*')) {
+    const reqOrigin = req.headers.get('origin') ?? ''
+    allowOrigin = ALLOWED_ORIGINS_LIST.includes(reqOrigin) ? reqOrigin : ALLOWED_ORIGINS_LIST[0]
+  }
+  return {
+    'Access-Control-Allow-Origin': allowOrigin,
+    'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
+    'Access-Control-Allow-Methods': 'POST, OPTIONS',
+    ...(allowOrigin !== '*' ? { Vary: 'Origin' } : {}),
+  }
 }
 
-function json(status: number, body: unknown, extra: Record<string, string> = {}): Response {
+function json(status: number, body: unknown, extra: Record<string, string> = {}, req?: Request): Response {
+  const cors = req ? corsFor(req) : {
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
+    'Access-Control-Allow-Methods': 'POST, OPTIONS',
+  }
   return new Response(JSON.stringify(body), {
     status,
-    headers: { 'Content-Type': 'application/json', ...CORS, ...extra },
+    headers: { 'Content-Type': 'application/json', ...cors, ...extra },
   })
 }
 
 // uniform deny shape for GETs: whether the object is missing, hidden, scoped
 // or the namespace is unknown, the caller learns only "not available".
-const DENY = () => json(404, { error: 'not_available' })
+const DENY = (req?: Request) => json(404, { error: 'not_available' }, {}, req)
 
 type Body = {
   ns?: string
@@ -58,32 +76,41 @@ type Body = {
 }
 
 Deno.serve(async (req: Request) => {
-  if (req.method === 'OPTIONS') return new Response('ok', { headers: CORS })
-  if (req.method !== 'POST') return json(405, { error: 'method_not_allowed' })
+  if (req.method === 'OPTIONS') return new Response('ok', { headers: corsFor(req) })
+  if (req.method !== 'POST') return json(405, { error: 'method_not_allowed' }, {}, req)
 
   const supabaseUrl = Deno.env.get('SUPABASE_URL') ?? ''
   // the CALLER's token (set by the platform after verify_jwt) — the gate
   // functions read auth.uid() from it, exactly like storage policies do
   const callerAuth = req.headers.get('Authorization') ?? ''
   const callerKey = req.headers.get('apikey') ?? ''
-  if (!supabaseUrl || !callerAuth) return json(401, { error: 'no_auth' })
+  if (!supabaseUrl || !callerAuth || !callerKey) return json(401, { error: 'no_auth' }, {}, req)
 
   let body: Body
   try {
     body = await req.json()
   } catch {
-    return json(400, { error: 'bad_json' })
+    return json(400, { error: 'bad_json' }, {}, req)
   }
 
   const { ns, key, action } = body
-  if (ns !== 'media' && ns !== 'chat' && ns !== 'resource') return json(400, { error: 'bad_ns' })
-  if (action !== 'get' && action !== 'put') return json(400, { error: 'bad_action' })
-  if (typeof key !== 'string' || key.length === 0 || key.length > KEY_MAX_LEN
-    || key.includes('../') || key.startsWith('/') || key.includes('\n')) {
-    return json(400, { error: 'bad_key' })
+  if (ns !== 'media' && ns !== 'chat' && ns !== 'resource') return json(400, { error: 'bad_ns' }, {}, req)
+  if (action !== 'get' && action !== 'put') return json(400, { error: 'bad_action' }, {}, req)
+  if (
+    typeof key !== 'string' || key.length === 0 || key.length > KEY_MAX_LEN
+    || /(?:^|[/\\])\.\.(?:$|[/\\])/.test(key)
+    || key.startsWith('/') || key.startsWith('\\')
+    || /[\0\r\n\\]/.test(key)
+  ) {
+    return json(400, { error: 'bad_key' }, {}, req)
   }
-  if (action === 'put' && typeof body.size === 'number' && body.size > PUT_MAX_BYTES) {
-    return json(413, { error: 'too_large' })
+  if (action === 'put' && body.size !== undefined) {
+    if (typeof body.size !== 'number' || !Number.isFinite(body.size) || body.size <= 0) {
+      return json(400, { error: 'bad_size' }, {}, req)
+    }
+    if (body.size > PUT_MAX_BYTES) {
+      return json(413, { error: 'too_large' }, {}, req)
+    }
   }
 
   // ---- the gate: ask the database, with the caller's own identity ----------
@@ -103,9 +130,9 @@ Deno.serve(async (req: Request) => {
   }
 
   if (action === 'get') {
-    if (!(await rpc('can_view_media_source'))) return DENY()
+    if (!(await rpc('can_view_media_source'))) return DENY(req)
   } else {
-    if (!(await rpc('can_write_media_source'))) return json(403, { error: 'not_allowed' })
+    if (!(await rpc('can_write_media_source'))) return json(403, { error: 'not_allowed' }, {}, req)
   }
 
   // ---- stub mode: the matrix is proven without touching real storage ------
@@ -122,7 +149,7 @@ Deno.serve(async (req: Request) => {
       stub: true,
       url: `https://stub.invalid/${encodeURIComponent(ns)}/${encodeURIComponent(key)}`,
       expiresIn: action === 'get' ? GET_TTL_S : PUT_TTL_S,
-    }, { 'x-campus-r2-stub': 'true' })
+    }, { 'x-campus-r2-stub': 'true' }, req)
   }
 
   // ---- real presign (SigV4, query-signed) ---------------------------------
@@ -142,7 +169,7 @@ Deno.serve(async (req: Request) => {
   if (action === 'get') {
     const target = new Request(`https://${host}${path}?X-Amz-Expires=${GET_TTL_S}`, { method: 'GET' })
     const signed = await client.sign(target, { aws: { signQuery: true } })
-    return json(200, { ok: true, url: signed.url, expiresIn: GET_TTL_S })
+    return json(200, { ok: true, url: signed.url, expiresIn: GET_TTL_S }, {}, req)
   }
 
   // note: content-type is deliberately NOT bound into the signature - the
@@ -150,5 +177,5 @@ Deno.serve(async (req: Request) => {
   // determines presentation (same as the Supabase flow)
   const target = new Request(`https://${host}${path}?X-Amz-Expires=${PUT_TTL_S}`, { method: 'PUT' })
   const signed = await client.sign(target, { aws: { signQuery: true } })
-  return json(200, { ok: true, url: signed.url, expiresIn: PUT_TTL_S })
+  return json(200, { ok: true, url: signed.url, expiresIn: PUT_TTL_S }, {}, req)
 })

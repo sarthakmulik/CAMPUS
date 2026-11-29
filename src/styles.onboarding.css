@@ -372,163 +372,182 @@
 .ghost-button.small { padding: 7px 12px; font-size: 11.5px }
 .danger-button.small { padding: 7px 12px; font-size: 11.5px }
 
-/* --- welcome screen (first-time visitor) -------------------------------- */
+/* --- welcome screen (first-time / signed-out entry) ---------------------- */
 
 .welcome-screen {
   min-height: 100vh;
-  /* mobile browsers: dvh/svh keeps the footer from hiding under the URL bar */
   min-height: 100svh;
-  display: flex;
-  flex-direction: column;
-  padding: 0 26px 44px;
-  background:
-    radial-gradient(1000px 520px at 84% -14%, #ece4ff 0%, rgba(236,228,255,0) 60%),
-    radial-gradient(760px 420px at 4% 2%, #ffe7e2 0%, rgba(255,231,226,0) 62%),
-    var(--soft);
-}
-.welcome-topbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  max-width: 1180px;
-  width: 100%;
-  margin: 0 auto;
-  padding: 22px 0 8px;
-}
-.welcome-topbar .brand { padding: 0 }
-.welcome-topbar-actions { display: flex; align-items: center; gap: 16px }
-
-.welcome-grid {
-  display: grid;
-  grid-template-columns: minmax(0, 1.04fr) minmax(0, .96fr);
-  gap: 46px;
-  align-items: center;
-  max-width: 1180px;
-  width: 100%;
-  margin: 26px auto 0;
-}
-.welcome-copy { animation: campus-rise .3s ease }
-.welcome-copy h1 {
-  font-size: clamp(40px, 5.4vw, 64px);
-  line-height: 1.03;
-  letter-spacing: -2.4px;
-  font-weight: 800;
-  color: var(--ink);
-  margin: 14px 0 0;
-}
-.welcome-copy h1 em {
-  font-family: Georgia, serif;
-  font-style: italic;
-  font-weight: 500;
-  background: linear-gradient(100deg, #5546e8, #a33fd4 55%, #e0456f);
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-}
-.welcome-lead {
-  font-size: 15.5px;
-  line-height: 1.7;
-  color: var(--college-ink);
-  max-width: 54ch;
-  margin: 18px 0 0;
-}
-.welcome-actions { display: flex; flex-wrap: wrap; gap: 12px; margin: 28px 0 22px }
-.welcome-actions .large { padding: 14px 24px; font-size: 14.5px; border-radius: 14px; margin-top: 0 }
-.welcome-actions .primary-button.large { display: inline-flex; align-items: center; gap: 8px; box-shadow: 0 10px 24px #6654f533 }
-.welcome-reassurance { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px }
-.welcome-reassurance li {
-  display: flex;
-  align-items: flex-start;
-  gap: 9px;
-  font-size: 12.5px;
-  line-height: 1.6;
-  color: var(--college-ink);
-}
-.welcome-reassurance svg { flex: none; margin-top: 3px; color: var(--brand) }
-.welcome-setup-note {
-  margin-top: 18px;
-  font-size: 11.5px;
-  color: var(--muted);
-  background: var(--soft);
-  border: 1px solid var(--brand-line);
-  border-radius: 10px;
-  padding: 9px 12px;
-  display: inline-block;
-}
-.welcome-setup-note code { background: var(--surface); padding: 1px 5px; border-radius: 5px }
-
-.welcome-art { position: relative; animation: campus-rise .36s ease }
-.welcome-art-scene {
-  position: relative;
-  overflow: hidden;
-  height: 340px;
-  border-radius: 26px;
-  background: linear-gradient(110deg, #294d84 0%, #607da9 40%, #f3b98c 100%);
-  box-shadow: 0 26px 60px #2a3a5f2b;
-}
-.welcome-art-scene:before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  background: linear-gradient(90deg, #203d6cd9 0%, #274c7b6b 45%, #f4b58d1f 100%);
-}
-.welcome-float-card {
-  position: absolute;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  max-width: 240px;
-  padding: 11px 14px;
-  background: var(--soft);
-  border: 1px solid var(var(--line));
-  border-radius: 16px;
-  box-shadow: 0 16px 36px #20284a24;
-}
-.welcome-float-card b { display: block; font-size: 13px; color: var(--ink) }
-.welcome-float-card small { display: block; font-size: 11px; color: var(--muted); margin-top: 2px }
-.welcome-float-card.card-a { left: -14px; bottom: 26px }
-.welcome-float-card.card-b { right: -12px; top: 26px }
-.welcome-float-card .kind-icon { width: 34px; height: 34px; flex: none }
-
-.welcome-highlights {
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 13px;
-  max-width: 1180px;
-  width: 100%;
-  margin: 34px auto 0;
-}
-.welcome-highlight {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  padding: 16px;
-  background: var(--soft);
-  border: 1px solid var(var(--line));
-  border-radius: 17px;
-  box-shadow: 0 6px 18px #2e355d0a;
-}
-.welcome-highlight-icon {
-  width: 35px;
-  height: 35px;
   display: grid;
   place-items: center;
-  border-radius: 12px;
-  background: var(--brand-soft);
-  color: var(--brand);
-  margin-bottom: 6px;
+  padding:
+    calc(20px + env(safe-area-inset-top, 0px))
+    18px
+    calc(24px + env(safe-area-inset-bottom, 0px));
+  background: var(--soft);
 }
-.welcome-highlight b { font-size: 13px; color: var(--ink) }
-.welcome-highlight small { font-size: 11.5px; color: var(--muted); line-height: 1.55 }
+.welcome-center {
+  width: min(100%, 380px);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  animation: campus-rise .24s ease;
+}
+.welcome-card,
+.welcome-switch-card {
+  background: var(--surface, var(--soft));
+  border: 1px solid var(--line);
+  border-radius: 18px;
+}
+.welcome-card {
+  padding: 34px 28px 24px;
+  box-shadow: 0 12px 36px color-mix(in srgb, var(--ink) 6%, transparent);
+}
+.welcome-brand {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 24px;
+}
+.welcome-wordmark {
+  margin: 0;
+  font-size: 24px;
+  font-weight: 800;
+  letter-spacing: -0.7px;
+  color: var(--ink);
+}
+.welcome-divider {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin: 18px 0 14px;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: .8px;
+}
+.welcome-divider::before,
+.welcome-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--line);
+}
+.welcome-explore {
+  justify-content: center;
+  font-weight: 600;
+}
+.welcome-switch-card {
+  padding: 16px 20px;
+  text-align: center;
+  font-size: 13.5px;
+  color: var(--ink);
+}
+.welcome-switch-card .text-button {
+  display: inline;
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 700;
+}
 .welcome-footer {
-  max-width: 1180px;
-  width: 100%;
-  margin: 30px auto 0;
+  margin-top: 8px;
   text-align: center;
   font-size: 11.5px;
-  line-height: 1.7;
   color: var(--muted);
+}
+
+/* Shared auth form inside both WelcomeScreen and AuthModal */
+.auth-form {
+  display: flex;
+  flex-direction: column;
+}
+.auth-heading {
+  margin: 0 0 14px;
+  text-align: center;
+  font-size: 17px;
+  font-weight: 700;
+  color: var(--ink);
+}
+.auth-subtitle {
+  margin: 0 0 14px;
+  text-align: center;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.auth-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+.auth-field-wrap,
+.auth-modal .auth-field-wrap {
+  display: block;
+  margin: 0;
+}
+.auth-field-wrap > input,
+.auth-modal .auth-field-wrap > input {
+  width: 100%;
+  padding: 11px 13px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--soft);
+  color: var(--ink);
+  font-size: 14px;
+  transition: border-color .15s, background .15s, box-shadow .15s;
+}
+.auth-field-wrap > input:focus,
+.auth-modal .auth-field-wrap > input:focus {
+  outline: none;
+  border-color: var(--brand);
+  background: var(--surface, var(--soft));
+  box-shadow: 0 0 0 3px #6654f526;
+}
+.auth-field-wrap .input-with-action {
+  padding-left: 13px;
+  border-color: var(--line);
+  border-radius: 10px;
+  background: var(--soft);
+}
+.auth-field-wrap .input-with-action:focus-within {
+  background: var(--surface, var(--soft));
+}
+.auth-field-wrap .input-with-action input {
+  border: 0;
+  padding-left: 0;
+}
+.auth-submit {
+  margin-top: 12px;
+  border-radius: 10px;
+}
+.auth-forgot {
+  align-self: center;
+  margin: 14px 0 0;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.auth-confirmation {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  text-align: center;
+}
+.auth-modal-brand {
+  display: flex;
+  justify-content: center;
+  margin-bottom: 14px;
 }
 
 /* --- visitor strip ------------------------------------------------------ */
@@ -1005,33 +1024,9 @@
 
 /* --- responsive --------------------------------------------------------- */
 
-@media (max-width: 1050px) {
-  .welcome-highlights { grid-template-columns: 1fr 1fr }
-}
-
-@media (max-width: 900px) {
-  .welcome-grid { grid-template-columns: 1fr; gap: 30px; margin-top: 14px }
-  .welcome-art { order: 2 }
-  .welcome-art-scene { height: 240px }
-  .welcome-float-card.card-a { left: 8px; bottom: 14px }
-  .welcome-float-card.card-b { right: 8px; top: 14px }
-  .welcome-copy h1 { letter-spacing: -1.6px }
-}
-
 @media (max-width: 650px) {
-  .welcome-screen { padding: 0 16px 34px }
-  .welcome-topbar { padding-top: 14px }
-  .welcome-topbar-actions .text-button { display: none }
-  .welcome-copy h1 { font-size: 38px; letter-spacing: -1.4px }
-  .welcome-lead { font-size: 14.5px }
-  .welcome-actions { margin: 22px 0 18px; flex-direction: column; align-items: stretch }
-  .welcome-actions .large { width: 100%; justify-content: center }
-  .welcome-art-scene { height: 200px; border-radius: 20px }
-  .welcome-float-card { max-width: 190px; padding: 9px 11px }
-  .welcome-float-card b { font-size: 12px }
-  .welcome-float-card small { font-size:11px }
-  .welcome-highlights { grid-template-columns: 1fr 1fr; gap: 9px; margin-top: 24px }
-  .welcome-highlight { padding: 13px }
+  .welcome-screen { padding: calc(16px + env(safe-area-inset-top, 0px)) 16px calc(20px + env(safe-area-inset-bottom, 0px)) }
+  .welcome-card { padding: 28px 20px 20px }
 
   .visitor-strip { margin: 11px 10px 0; flex-wrap: wrap; font-size: 11.5px; padding: 10px 12px }
 

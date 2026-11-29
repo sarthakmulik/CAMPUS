@@ -13,6 +13,7 @@ type CampusAuthBridgeApi = {
   ) => void
   clearSession?: () => void
   consumeRefreshedTokens?: () => string
+  ackRefreshedTokens?: () => void
 }
 
 function getBridge(): CampusAuthBridgeApi | null {
@@ -54,24 +55,35 @@ export function clearNativeAuthSession(): void {
   }
 }
 
+let inFlightRefreshSync: Promise<void> | null = null
+
 /**
  * If native ReplyReceiver rotated the Supabase refresh token in the background
  * while the WebView was paused/closed, apply the newer tokens immediately before
- * Supabase client reuses the stale refresh token.
+ * Supabase client reuses the stale refresh token. Only acks native storage after
+ * setSession succeeds so transient offline errors never drop the fresh tokens.
  */
 export async function applyNativeRefreshedTokens(): Promise<void> {
   if (!supabase) return
-  const raw = getBridge()?.consumeRefreshedTokens?.()
+  if (inFlightRefreshSync) return inFlightRefreshSync
+  const bridge = getBridge()
+  const raw = bridge?.consumeRefreshedTokens?.()
   if (!raw) return
-  try {
-    const parsed = JSON.parse(raw) as { access_token?: string; refresh_token?: string }
-    if (parsed.access_token && parsed.refresh_token) {
-      await supabase.auth.setSession({
-        access_token: parsed.access_token,
-        refresh_token: parsed.refresh_token,
-      })
+  inFlightRefreshSync = (async () => {
+    try {
+      const parsed = JSON.parse(raw) as { access_token?: string; refresh_token?: string }
+      if (parsed.access_token && parsed.refresh_token) {
+        const { error } = await supabase.auth.setSession({
+          access_token: parsed.access_token,
+          refresh_token: parsed.refresh_token,
+        })
+        if (!error) bridge?.ackRefreshedTokens?.()
+      }
+    } catch {
+      /* keep existing WebView + native pending tokens if transient failure/malformed */
+    } finally {
+      inFlightRefreshSync = null
     }
-  } catch {
-    /* keep existing WebView session if malformed */
-  }
+  })()
+  return inFlightRefreshSync
 }

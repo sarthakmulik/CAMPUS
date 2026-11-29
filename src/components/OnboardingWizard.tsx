@@ -106,10 +106,23 @@ export default function OnboardingWizard() {
   const [selectedClubs, setSelectedClubs] = useState<string[]>([])
   const fileInput = useRef<HTMLInputElement | null>(null)
 
-  // Load saved interests once.
+  // Load saved interests and club memberships once for the current account.
   useEffect(() => {
     if (!user) return
-    void db.loadInterests(user.id).then(setInterests)
+    let cancelled = false
+    void db.loadInterests(user.id).then(rows => { if (!cancelled) setInterests(rows) })
+    if (supabase) {
+      void supabase
+        .from('club_members')
+        .select('club_id')
+        .eq('user_id', user.id)
+        .then(({ data }) => {
+          if (!cancelled && data) {
+            setSelectedClubs(data.map((r: { club_id: string }) => r.club_id))
+          }
+        })
+    }
+    return () => { cancelled = true }
   }, [user])
 
   const selectedCollege = useMemo(
@@ -226,13 +239,18 @@ export default function OnboardingWizard() {
     }
     setUsernameState('checking')
     setUsernameMessage(null)
+    let cancelled = false
     const handle = window.setTimeout(() => {
       void db.checkUsername(value, caps, profile?.username).then(result => {
+        if (cancelled) return
         setUsernameState(result.state)
         setUsernameMessage(result.message ?? null)
       })
     }, 450)
-    return () => window.clearTimeout(handle)
+    return () => {
+      cancelled = true
+      window.clearTimeout(handle)
+    }
   }, [username, caps, profile?.username])
 
   const collegeMatches = useMemo(() => instHits, [instHits])
@@ -263,8 +281,9 @@ export default function OnboardingWizard() {
     }
     // Staff (admin / super_admin) are platform-level and are never assigned a
     // college (0042) — let them continue past the college step without
-    // choosing one.
-    if (step === 2 && !collegeId && !suggested && profile?.role !== 'member') {
+    // choosing one. Everyone else (members or unhydrated profiles) must choose.
+    const isStaffRole = profile?.role === 'admin' || profile?.role === 'super_admin'
+    if (step === 2 && !collegeId && !suggested && !isStaffRole) {
       return 'Choose your college, or request that we add it.'
     }
     if (step === 3) {

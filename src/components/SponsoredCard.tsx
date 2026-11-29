@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { SponsoredAd } from '../lib/ads'
 import { CTA_LABELS, recordAdClick, recordAdImpression } from '../lib/ads'
+import { safeHttpUrl } from '../lib/safeUrl'
 
 /**
  * Sponsored feed card. Rendered as part of the home feed, styled like a
@@ -123,15 +124,21 @@ export function SponsoredCard({
             )
             : null}
         <p className="post-body ad-desc">{ad.description}</p>
-        <a
-          className="ad-cta"
-          href={ad.destination_url}
-          target="_blank"
-          rel="noopener noreferrer sponsored"
-          onClick={onCta}
-        >
-          {CTA_LABELS[ad.cta] ?? 'Learn more'}
-        </a>
+        {(() => {
+          const safeDest = safeHttpUrl(ad.destination_url)
+          if (!safeDest) return null
+          return (
+            <a
+              className="ad-cta"
+              href={safeDest}
+              target="_blank"
+              rel="noopener noreferrer sponsored"
+              onClick={onCta}
+            >
+              {CTA_LABELS[ad.cta] ?? 'Learn more'}
+            </a>
+          )
+        })()}
         <p className="ad-fineprint">Sponsored by {ad.advertiser_name} · Paid placement chosen by your college targeting</p>
       </div>
     </article>

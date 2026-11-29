@@ -24,7 +24,8 @@ const ACTIVE_FLAG = 'campus-native-push-active'
 const TOKEN_KEY = 'campus-native-push-token'
 const CHANNEL_ID = 'campus_default'
 
-let listenersInstalled = false
+let listenersReadyPromise: Promise<void> | null = null
+let inFlightRegistration: Promise<string> | null = null
 let pendingRegistration: ((token: string) => void) | null = null
 let pendingFailure: (() => void) | null = null
 
@@ -55,8 +56,7 @@ export async function nativePushPermission(): Promise<'granted' | 'denied' | 'pr
 
 /** Install once: token delivery, tap routing, Android channel. */
 export function initNativePush(): void {
-  if (!isNativeApp || listenersInstalled) return
-  listenersInstalled = true
+  if (!isNativeApp || listenersReadyPromise) return
 
   if (nativePlatform === 'android') {
     void PushNotifications.createChannel({
@@ -69,28 +69,36 @@ export function initNativePush(): void {
     }).catch(() => {})
   }
 
-  void PushNotifications.addListener('registration', ({ value: token }) => {
-    writeFlag(TOKEN_KEY, token)
-    if (nativePushActive()) {
-      void saveDeviceToken(token, nativePlatform === 'ios' ? 'ios' : 'android').catch(() => {})
-    }
-    pendingRegistration?.(token)
-    pendingRegistration = null
-    pendingFailure = null
-  })
-
-  void PushNotifications.addListener('registrationError', () => {
-    pendingFailure?.()
-    pendingRegistration = null
-    pendingFailure = null
-  })
-
-  // Tap → the same hash routes every other entry point uses. The payload's
-  // url is built server-side for the recipient only ('#c/slug', '#e/slug'…);
-  // the hash handlers verify access through Supabase like any navigation.
-  void PushNotifications.addListener('pushNotificationActionPerformed', action => {
-    const url = (action.notification.data as { url?: string } | undefined)?.url
-    if (typeof url === 'string' && url.startsWith('#')) window.location.hash = url
+  listenersReadyPromise = Promise.all([
+    PushNotifications.addListener('registration', ({ value: token }) => {
+      writeFlag(TOKEN_KEY, token)
+      if (nativePushActive()) {
+        void saveDeviceToken(token, nativePlatform === 'ios' ? 'ios' : 'android').catch(() => {})
+      }
+      pendingRegistration?.(token)
+      pendingRegistration = null
+      pendingFailure = null
+    }),
+    PushNotifications.addListener('registrationError', () => {
+      pendingFailure?.()
+      pendingRegistration = null
+      pendingFailure = null
+    }),
+    // Tap → the same hash routes every other entry point uses. The payload's
+    // url is built server-side for the recipient only ('#c/slug', '#e/slug'…);
+    // the hash handlers verify access through Supabase like any navigation.
+    PushNotifications.addListener('pushNotificationActionPerformed', action => {
+      const url = (action.notification.data as { url?: string } | undefined)?.url
+      if (typeof url === 'string' && url.startsWith('#')) {
+        if (window.location.hash === url) {
+          window.dispatchEvent(new HashChangeEvent('hashchange'))
+        } else {
+          window.location.hash = url
+        }
+      }
+    }),
+  ]).then(() => undefined).catch(() => {
+    listenersReadyPromise = null
   })
 }
 
@@ -103,44 +111,53 @@ function registrationSafe(): boolean {
 }
 
 function registerOnce(timeoutMs = 15000): Promise<string> {
-  return new Promise((resolve, reject) => {
+  if (inFlightRegistration) return inFlightRegistration
+  const run = (async () => {
     // Never call register() on an unconfigured Android build — the native
     // exception kills the process before any JS rejection or event fires.
     if (!registrationSafe()) {
-      reject(new Error('not configured'))
-      return
+      throw new Error('not configured')
     }
-    const timer = window.setTimeout(() => {
-      pendingRegistration = null
-      pendingFailure = null
-      reject(new Error('registration timed out'))
-    }, timeoutMs)
-    pendingRegistration = token => { window.clearTimeout(timer); resolve(token) }
-    // registrationError on a CONFIGURED build is a provider failure (network,
-    // bad key) — report 'error', not 'no-key', so the UI wording stays honest
-    pendingFailure = () => { window.clearTimeout(timer); reject(new Error('registration failed')) }
-    PushNotifications.register().catch(() => {
-      window.clearTimeout(timer)
-      pendingRegistration = null
-      pendingFailure = null
-      reject(new Error('registration failed'))
+    if (listenersReadyPromise) await listenersReadyPromise
+    return new Promise<string>((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        pendingRegistration = null
+        pendingFailure = null
+        reject(new Error('registration timed out'))
+      }, timeoutMs)
+      pendingRegistration = token => { window.clearTimeout(timer); resolve(token) }
+      // registrationError on a CONFIGURED build is a provider failure (network,
+      // bad key) — report 'error', not 'no-key', so the UI wording stays honest
+      pendingFailure = () => { window.clearTimeout(timer); reject(new Error('registration failed')) }
+      PushNotifications.register().catch(() => {
+        window.clearTimeout(timer)
+        pendingRegistration = null
+        pendingFailure = null
+        reject(new Error('registration failed'))
+      })
     })
+  })().finally(() => {
+    inFlightRegistration = null
   })
+  inFlightRegistration = run
+  return run
 }
 
 /** Subscribe this device (user gesture only). Same status vocabulary as webPush. */
 export async function enableNativePush(): Promise<NativePushStatus> {
   if (!isNativeApp) return 'unsupported'
   initNativePush()
+  let registeredToken: string | null = null
   try {
     let permission = await nativePushPermission()
     if (permission === 'prompt') permission = await nativePushPermissionRequest()
     if (permission !== 'granted') return 'denied'
-    const token = await registerOnce()
-    await saveDeviceToken(token, nativePlatform === 'ios' ? 'ios' : 'android')
+    registeredToken = await registerOnce()
+    await saveDeviceToken(registeredToken, nativePlatform === 'ios' ? 'ios' : 'android')
     writeFlag(ACTIVE_FLAG, '1')
     return 'granted'
   } catch (error) {
+    if (registeredToken) writeFlag(TOKEN_KEY, null)
     return error instanceof Error && error.message === 'not configured' ? 'no-key' : 'error'
   }
 }

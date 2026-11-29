@@ -77,7 +77,9 @@ export async function enqueueOutboxAction(action: OutboxAction): Promise<number>
 }
 
 export function initOutboxSync(scope: string | null, handler: FlushHandler): () => void {
-  activeScope = scope || 'anon'
+  const nextScope = scope || 'anon'
+  if (activeScope !== nextScope) initialized = false
+  activeScope = nextScope
   boundHandler = handler
   if (typeof window === 'undefined') return () => undefined
 
@@ -85,14 +87,17 @@ export function initOutboxSync(scope: string | null, handler: FlushHandler): () 
   window.addEventListener('online', trigger)
   const offResume = onAppResume(trigger)
 
+  let bootTimer: number | undefined
   if (!initialized) {
     initialized = true
-    if (navigator.onLine) window.setTimeout(trigger, 1200)
+    if (navigator.onLine) bootTimer = window.setTimeout(trigger, 1200)
   }
 
   return () => {
+    if (bootTimer) window.clearTimeout(bootTimer)
     window.removeEventListener('online', trigger)
     offResume()
+    if (activeScope === nextScope) boundHandler = null
   }
 }
 
@@ -106,23 +111,41 @@ export async function flushOutbox(scope = activeScope): Promise<number> {
     if (queue.length === 0) return 0
 
     const remaining: OutboxAction[] = []
+    const processedMap = new Map<string, number>()
     let succeeded = 0
     for (let i = 0; i < queue.length; i++) {
       const item = queue[i]
       if (item.userId !== scope) continue
       try {
         await boundHandler(item)
+        processedMap.set(item.key, item.queuedAt)
         succeeded += 1
       } catch (err) {
         if (isLikelyNetworkError(err)) {
           // Network still flaky: preserve remaining tail in order
-          remaining.push(...queue.slice(i))
+          for (const tail of queue.slice(i)) {
+            processedMap.set(tail.key, tail.queuedAt)
+            remaining.push(tail)
+          }
           break
         }
+        processedMap.set(item.key, item.queuedAt)
         // Authorization / deleted target: drop permanently instead of looping
       }
     }
-    await writeOutbox(remaining, scope)
+    // Preserve any new actions enqueued while flushing was awaiting the network.
+    const latest = await readOutbox(scope)
+    const concurrent = latest.filter(item => {
+      if (item.userId !== scope) return false
+      const snapTs = processedMap.get(item.key)
+      return snapTs === undefined || item.queuedAt > snapTs
+    })
+    const remainingKeys = new Set(remaining.map(r => r.key))
+    const merged = [
+      ...remaining.filter(r => !concurrent.some(c => c.key === r.key)),
+      ...concurrent.filter(c => remainingKeys.has(c.key) || !processedMap.has(c.key) || (processedMap.get(c.key) ?? 0) < c.queuedAt),
+    ]
+    await writeOutbox(merged, scope)
     return succeeded
   } finally {
     flushing = false

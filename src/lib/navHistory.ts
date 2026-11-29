@@ -132,6 +132,15 @@ function onPopState(event: PopStateEvent) {
   if (!entry) return // crossing to a non-CAMPUS entry: the browser owns it
   myDepth = typeof entry.d === 'number' ? entry.d : myDepth
   if (entry.overlay) {
+    const keys = [...overlayClosers.keys()]
+    const topKey = keys[keys.length - 1]
+    // Returning from a child overlay (e.g. Confirm/Viewer on top of Comments)
+    // lands on the parent overlay's history entry; close the child overlay now.
+    if (overlayClosers.has(entry.overlay) && topKey && topKey !== entry.overlay) {
+      staleDrainRemaining = 12
+      closeTopOverlay()
+      return
+    }
     // destination is an overlay entry. Forward into an open one: nothing to
     // do. A stale one (closed elsewhere) steps back ONCE per popstate event
     // so history.back() (which is asynchronous) never queues 12 exits at once.

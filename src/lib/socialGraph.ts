@@ -155,8 +155,9 @@ export async function readCachedRelation(otherId: string): Promise<SocialRelatio
 }
 
 export async function fetchCachedRelation(otherId: string): Promise<SocialRelation | null> {
+  const scope = getCacheScope()
   const row = await fetchRelation(otherId)
-  void clientCache.set(relationKey(otherId), row, getCacheScope())
+  if (getCacheScope() === scope) void clientCache.set(relationKey(otherId), row, scope)
   return row
 }
 

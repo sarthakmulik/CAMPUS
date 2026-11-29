@@ -699,6 +699,7 @@ export async function clearUserCaches(userId: string): Promise<void> {
   try { localStorage.removeItem(CHAT_THREAD_INDEX) } catch { /* ignore */ }
   await Promise.all([
     clientCache.clearScope(userId),
+    import('./mediaCache').then(m => m.clearMediaCache()).catch(() => undefined),
     import('./algorithm/userModel').then(m => m.clearUserModel(userId)).catch(() => undefined),
     import('./telemetry').then(m => m.clearTelemetryScope(userId)).catch(() => undefined),
   ])

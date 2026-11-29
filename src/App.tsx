@@ -114,6 +114,8 @@ const allNav = [...navItems.map(item => item.label), 'Profile']
    else keeps the plain per-item :hover rules (which now have a dark-mode value). */
 const glideNavRef = (navEl: HTMLElement | null) => {
   if (!navEl) return
+  const host = navEl as HTMLElement & { __glideCleanup?: () => void }
+  host.__glideCleanup?.()
   navEl.querySelector('.nav-glide')?.remove()
   if (
     window.matchMedia('(prefers-reduced-motion: reduce)').matches ||
@@ -157,6 +159,11 @@ const glideNavRef = (navEl: HTMLElement | null) => {
   navEl.addEventListener('pointermove', pick)
   navEl.addEventListener('pointerenter', pick)
   navEl.addEventListener('pointerleave', hide)
+  host.__glideCleanup = () => {
+    navEl.removeEventListener('pointermove', pick)
+    navEl.removeEventListener('pointerenter', pick)
+    navEl.removeEventListener('pointerleave', hide)
+  }
 }
 
 
@@ -541,13 +548,14 @@ function CAMPUSApp() {
      The boot entry is stamped on the FIRST activation and is left untouched on
      re-activation (the shell only mounts once per page load). */
   useEffect(() => {
-    if (historyReady.current || status !== 'member' || auth.booting) return
+    if (historyReady.current || auth.booting) return
+    if (status !== 'member' && !(status === 'visitor' && explored)) return
     historyReady.current = true
     navHistory.initNavHistory(currentView, {
       onView: applyPoppedView,
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [status, auth.booting])
+  }, [status, explored, auth.booting])
 
   /* Push one history entry whenever the shell's view snapshot changes for a
      reason OTHER than landing here through Back/Forward. A change that only
@@ -885,7 +893,11 @@ function CAMPUSApp() {
 
   /* Apply saved blocks/mutes to the local feed for a signed-in member. */
   useEffect(() => {
-    if (status !== 'member' || !user) return
+    if (status !== 'member' || !user) {
+      setBlockedHandles([])
+      setMutedHandles([])
+      return
+    }
     let cancelled = false
     void Promise.all([
       db.loadUserRelation('user_blocks', user.id),
@@ -911,10 +923,11 @@ function CAMPUSApp() {
   // sign-up prompt and lands on that page after authenticating.
   useEffect(() => {
     if (auth.status === 'loading' || !requestedView) return
-    setActiveNav(requestedView)
-    if (restrictedNav.includes(requestedView)) {
+    if (restrictedNav.includes(requestedView) && auth.status !== 'member') {
       setPendingNav(requestedView)
       requireAuth(`open ${requestedView === 'Chats' ? 'chats' : requestedView === 'Notifications' ? 'your notifications' : 'your bookmarks'}`, requestedView)
+    } else {
+      setActiveNav(requestedView)
     }
     setRequestedView(null)
   }, [auth.status, requestedView, requireAuth])
@@ -927,15 +940,44 @@ function CAMPUSApp() {
   }, [status, pendingNav])
 
   // 0043: platform staff land in their back-office, not the social feed. The
-  // feed stays one tap away for @campus announcements. Fires once at boot.
+  // feed stays one tap away for @campus announcements. Fires once per login,
+  // unless an explicit deep-link/view target was requested.
   const didStaffLandingRef = useRef(false)
   useEffect(() => {
     if (didStaffLandingRef.current) return
-    if (status !== 'member' || pendingNav) return
+    if (status !== 'member' || pendingNav || requestedView) return
+    if (typeof window !== 'undefined' && /^#(p|c|e|m|chat|u|pulse|confessions)/i.test(window.location.hash)) {
+      didStaffLandingRef.current = true
+      return
+    }
     if (profile?.role !== 'admin' && profile?.role !== 'super_admin') return
     didStaffLandingRef.current = true
     setActiveNav('Staff Console')
-  }, [status, pendingNav, profile?.role])
+  }, [status, pendingNav, requestedView, profile?.role])
+
+  // Clear account-scoped UI mirrors whenever the signed-in account changes or ends.
+  const prevAccountRef = useRef<string | null>(null)
+  useEffect(() => {
+    const uid = user?.id ?? null
+    if (prevAccountRef.current !== uid) {
+      prevAccountRef.current = uid
+      setFollowing([])
+      setBlockedHandles([])
+      setMutedHandles([])
+      setFollowPicks([])
+      setSponsoredAds([])
+      setHiddenAdIds([])
+      sponsoredLoadedRef.current = false
+      didStaffLandingRef.current = false
+      warmedMemberRef.current = null
+      handledDeepLinkId = null
+      handledCommunitySlug = null
+      handledEventSlug = null
+      handledListingSlug = null
+      handledChatId = null
+      handledUsername = null
+    }
+  }, [user?.id])
 
   /* ---- feed ------------------------------------------------------------ */
 
@@ -1046,13 +1088,16 @@ function CAMPUSApp() {
     const timer = window.setInterval(load, 30000)
     const onFocus = () => load()
     window.addEventListener('focus', onFocus)
+    let settleTimer: number | null = null
     const unsubscribe = db.subscribeNotifications(user.id, () => {
       setNotifTick(tick => tick + 1)
       // small settle delay keeps the re-read consistent with the write
-      window.setTimeout(load, 400)
+      if (settleTimer) window.clearTimeout(settleTimer)
+      settleTimer = window.setTimeout(load, 400)
     })
     return () => {
       alive = false
+      if (settleTimer) window.clearTimeout(settleTimer)
       window.clearInterval(timer)
       window.removeEventListener('focus', onFocus)
       unsubscribe()
@@ -1544,6 +1589,14 @@ function CAMPUSApp() {
         navHistory.preserveCurrentEntry()
         return
       }
+      if (window.location.hash === '#confessions') {
+        markWelcomeSeen()
+        setExplored(true)
+        setActiveNav('Home')
+        setConfessionsOpen(true)
+        navHistory.preserveCurrentEntry()
+        return
+      }
       const match = /#p\/([0-9a-f-]{8}-[0-9a-f-]{4}-[0-9a-f-]{4}-[0-9a-f-]{4}-[0-9a-f-]{12})$/i.exec(window.location.hash)
       if (match) {
         const id = match[1]
@@ -1624,6 +1677,15 @@ function CAMPUSApp() {
       const chatMatch = /#chat\/([0-9a-f-]{32,36})$/i.exec(window.location.hash)
       if (chatMatch) {
         const conversationId = chatMatch[1]
+        if (status !== 'member') {
+          if (status === 'visitor') {
+            markWelcomeSeen()
+            setExplored(true)
+            setPendingNav('Chats')
+            requireAuth('open this chat')
+          }
+          return
+        }
         if (handledChatId !== conversationId) {
           handledChatId = conversationId
           markWelcomeSeen()
@@ -1640,6 +1702,7 @@ function CAMPUSApp() {
       const userMatch = /#u\/([a-z0-9_]{2,32})$/i.exec(window.location.hash)
       if (userMatch) {
         const username = userMatch[1].toLowerCase()
+        if (status === 'visitor' && !user) return
         if (handledUsername !== username) {
           handledUsername = username
           markWelcomeSeen()
@@ -1647,9 +1710,13 @@ function CAMPUSApp() {
           void db.getSupabaseClient()
             ?.from('profiles')
             .select('id')
-            .ilike('username', username)
+            .eq('username', username)
             .maybeSingle()
-            .then(({ data }: { data: { id: string } | null }) => {
+            .then(({ data, error }: { data: { id: string } | null; error: unknown }) => {
+              if (error) {
+                handledUsername = null
+                return
+              }
               if (data?.id) {
                 setViewingProfileId(data.id)
                 setActiveNav('Profile')
@@ -1661,6 +1728,12 @@ function CAMPUSApp() {
         }
         return
       }
+      handledDeepLinkId = null
+      handledCommunitySlug = null
+      handledEventSlug = null
+      handledListingSlug = null
+      handledChatId = null
+      handledUsername = null
     }
     handleDeepLink()
     window.addEventListener('hashchange', handleDeepLink)
@@ -3959,6 +4032,7 @@ function CAMPUSApp() {
           detail={detailOpen}
           detailNode={detailOpen ? (
             <PostCard
+              key={commentTarget.id}
               post={commentTarget}
               isOwn={Boolean(user && commentTarget.authorId === user.id)}
               onLike={() => { void toggleLike(commentTarget.id, commentTarget).then(ok => { if (ok) setCommentTarget(cur => cur && cur.id === commentTarget.id ? { ...cur, liked: !cur.liked, likes: cur.likes + (cur.liked ? -1 : 1) } : cur) }) }}

@@ -91,11 +91,16 @@ function emit(key: string, value: unknown): void {
 /* -------------------------------------------------------------------------- */
 
 let dbPromise: Promise<IDBDatabase | null> | null = null
+const scopeEpoch = new Map<string, number>()
+
+function epochFor(scope: string): number {
+  return scopeEpoch.get(scope) ?? 0
+}
 
 function openDb(): Promise<IDBDatabase | null> {
   if (dbPromise) return dbPromise
   dbPromise = new Promise(resolve => {
-    if (typeof indexedDB === 'undefined') { resolve(null); return }
+    if (typeof indexedDB === 'undefined') { dbPromise = null; resolve(null); return }
     try {
       const request = indexedDB.open(DB_NAME, DB_VERSION)
       request.onupgradeneeded = () => {
@@ -103,9 +108,10 @@ function openDb(): Promise<IDBDatabase | null> {
         if (!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE)
       }
       request.onsuccess = () => resolve(request.result)
-      request.onerror = () => resolve(null)
-      request.onblocked = () => resolve(null)
+      request.onerror = () => { dbPromise = null; resolve(null) }
+      request.onblocked = () => { dbPromise = null; resolve(null) }
     } catch {
+      dbPromise = null
       resolve(null)
     }
   })
@@ -254,6 +260,7 @@ export async function invalidatePrefix(prefix: string, scope = 'public'): Promis
 
 /** Remove every entry that belongs to one user (called on sign-out). */
 export async function clearScope(scope: string): Promise<void> {
+  scopeEpoch.set(scope, epochFor(scope) + 1)
   const prefix = `${VERSION}:${scope}:`
   for (const key of [...memory.keys()]) {
     if (key.startsWith(prefix)) memory.delete(key)
@@ -263,6 +270,7 @@ export async function clearScope(scope: string): Promise<void> {
 }
 
 export async function clearAll(): Promise<void> {
+  for (const scope of scopeEpoch.keys()) scopeEpoch.set(scope, epochFor(scope) + 1)
   memory.clear()
   const keys = await idbKeys()
   await Promise.all(keys.map(idbDelete))
@@ -297,6 +305,7 @@ export async function cached<T>(
   policy: CachePolicy = {},
 ): Promise<T> {
   const scope = policy.scope ?? 'public'
+  const startEpoch = epochFor(scope)
   const ttl = policy.ttlMs ?? DEFAULT_TTL
   const maxAge = policy.maxAgeMs ?? DEFAULT_MAX_AGE
   const k = fullKey(key, scope)
@@ -305,10 +314,10 @@ export async function cached<T>(
 
   if (entry && age <= ttl) return entry.value
   if (entry && age <= maxAge) {
-    void revalidate(k, key, scope, fetcher, entry.value)
+    void revalidate(k, key, scope, fetcher, entry.value, startEpoch)
     return entry.value
   }
-  return revalidate(k, key, scope, fetcher, undefined)
+  return revalidate(k, key, scope, fetcher, undefined, startEpoch)
 }
 
 async function revalidate<T>(
@@ -317,6 +326,7 @@ async function revalidate<T>(
   scope: string,
   fetcher: () => Promise<T>,
   fallback: T | undefined,
+  startEpoch = epochFor(scope),
 ): Promise<T> {
   const running = inFlight.get(full)
   if (running) {
@@ -325,6 +335,7 @@ async function revalidate<T>(
   const task = (async () => {
     try {
       const value = await fetcher()
+      if (epochFor(scope) !== startEpoch) return value
       await set(key, value, scope)
       return value
     } catch (error) {

@@ -5,6 +5,7 @@ import {
   MessageCircle, MoreHorizontal, Pencil, Pin, Play, Repeat2, Share2, Sparkles, Trash2, VolumeX,
 } from 'lucide-react'
 import { relativeTime } from '../lib/db'
+import { useMenuDismiss } from '../lib/menuDismiss'
 import { extractPostFeatures } from '../lib/algorithm/features'
 import * as telemetry from '../lib/telemetry'
 import { useSignedMedia, useSignedMediaUrl } from '../lib/signedMedia'
@@ -192,6 +193,8 @@ export function PostCard({
   poll, onVote,
 }: PostCardProps) {
   const [menuOpen, setMenuOpen] = useState(false)
+  const menuWrapRef = useRef<HTMLDivElement | null>(null)
+  useMenuDismiss(menuOpen, () => setMenuOpen(false), () => [menuWrapRef.current])
   const [slide, setSlide] = useState(0)
   // Reel cards defer their video until the card nears the viewport: a long
   // feed would otherwise mint + preload video bytes for every reel loaded.
@@ -328,7 +331,7 @@ export function PostCard({
           <span className="post-idline">{post.handle&&<span>{post.handle}</span>}<i>·</i><span>{post.time}</span>{post.editedAt&&<><i>·</i><span className="edited-marker">edited {relativeTime(post.editedAt)}</span></>}{post.college&&<><i>·</i><span>{post.college}</span></>}</span>
         </span>
       </button>
-      <button className="icon-button more-button" onClick={() => setMenuOpen(v=>!v)} aria-label="More options"><MoreHorizontal size={20}/></button>{menuOpen&&<div className="post-menu">{isOwn&&<button onClick={()=>{onEdit();setMenuOpen(false)}}><Pencil size={15}/> Edit post</button>}{isOwn&&<button className="danger" onClick={()=>{onDelete();setMenuOpen(false)}}><Trash2 size={15}/> Delete post</button>}{onPin&&<button onClick={()=>{onPin();setMenuOpen(false)}}>{post.isPinned?<><Pin size={15}/> Unpin from top</>:<><Pin size={15}/> Pin to top</>}</button>}<button onClick={()=>{onReport();setMenuOpen(false)}}><Flag size={15}/> Report post</button><button onClick={()=>{onShare();setMenuOpen(false)}}><Share2 size={15}/> Copy post text</button>{canActOnAuthor&&!isOwn&&<button onClick={()=>{onMute();setMenuOpen(false)}}><VolumeX size={15}/> Mute {post.handle}</button>}{canActOnAuthor&&!isOwn&&<button onClick={()=>{onBlock();setMenuOpen(false)}}><EyeOff size={15}/> Block {post.handle}</button>}{canActOnAuthor&&!isOwn&&<button onClick={()=>{onMessage();setMenuOpen(false)}}><MessageCircle size={15}/> Message {post.handle}</button>}</div>}
+      <div ref={menuWrapRef} className="post-menu-wrap" style={{ display: 'contents' }}><button className="icon-button more-button" onClick={() => setMenuOpen(v=>!v)} aria-label="More options"><MoreHorizontal size={20}/></button>{menuOpen&&<div className="post-menu">{isOwn&&<button onClick={()=>{onEdit();setMenuOpen(false)}}><Pencil size={15}/> Edit post</button>}{isOwn&&<button className="danger" onClick={()=>{onDelete();setMenuOpen(false)}}><Trash2 size={15}/> Delete post</button>}{onPin&&<button onClick={()=>{onPin();setMenuOpen(false)}}>{post.isPinned?<><Pin size={15}/> Unpin from top</>:<><Pin size={15}/> Pin to top</>}</button>}<button onClick={()=>{onReport();setMenuOpen(false)}}><Flag size={15}/> Report post</button><button onClick={()=>{onShare();setMenuOpen(false)}}><Share2 size={15}/> Copy post text</button>{canActOnAuthor&&!isOwn&&<button onClick={()=>{onMute();setMenuOpen(false)}}><VolumeX size={15}/> Mute {post.handle}</button>}{canActOnAuthor&&!isOwn&&<button onClick={()=>{onBlock();setMenuOpen(false)}}><EyeOff size={15}/> Block {post.handle}</button>}{canActOnAuthor&&!isOwn&&<button onClick={()=>{onMessage();setMenuOpen(false)}}><MessageCircle size={15}/> Message {post.handle}</button>}</div>}</div>
     </div>
     <div className="post-content">
       {/* meaningful scope chip only: a college-scoped post announces exactly

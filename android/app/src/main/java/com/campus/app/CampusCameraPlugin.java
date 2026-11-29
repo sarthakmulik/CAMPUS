@@ -18,8 +18,17 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 @CapacitorPlugin(name = "CampusCamera")
 public class CampusCameraPlugin extends Plugin {
 
+    private volatile boolean launchInFlight = false;
+
     @PluginMethod
     public void open(PluginCall call) {
+        if (launchInFlight) {
+            JSObject ret = new JSObject();
+            ret.put("cancelled", true);
+            call.resolve(ret);
+            return;
+        }
+        launchInFlight = true;
         String mode = call.getString("mode", "chat");
         String peerName = call.getString("peerName", "Chat");
         String initialMedia = call.getString("initialMedia", "both");
@@ -28,11 +37,17 @@ public class CampusCameraPlugin extends Plugin {
         intent.putExtra(CampusCameraActivity.EXTRA_MODE, mode);
         intent.putExtra(CampusCameraActivity.EXTRA_PEER_NAME, peerName);
         intent.putExtra(CampusCameraActivity.EXTRA_INITIAL_MEDIA, initialMedia);
-        startActivityForResult(call, intent, "handleCameraResult");
+        try {
+            startActivityForResult(call, intent, "handleCameraResult");
+        } catch (Exception e) {
+            launchInFlight = false;
+            call.reject("Could not launch camera.", e);
+        }
     }
 
     @ActivityCallback
     private void handleCameraResult(PluginCall call, ActivityResult result) {
+        launchInFlight = false;
         if (call == null) return;
         Intent data = result.getData();
         if (result.getResultCode() != Activity.RESULT_OK || data == null) {

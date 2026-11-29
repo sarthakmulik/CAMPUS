@@ -34,7 +34,9 @@ import org.json.JSONObject;
  */
 public class ReplyReceiver extends BroadcastReceiver {
 
-    private static final ExecutorService IO = Executors.newSingleThreadExecutor();
+    private static final int CONNECT_TIMEOUT_MS = 4000;
+    private static final int READ_TIMEOUT_MS = 4000;
+    private static final ExecutorService IO = Executors.newCachedThreadPool();
 
     @Override
     public void onReceive(Context context, Intent intent) {
@@ -100,7 +102,7 @@ public class ReplyReceiver extends BroadcastReceiver {
         String refreshToken = prefs.getString("refresh_token", "");
         String userId = prefs.getString("user_id", "");
 
-        if (baseUrl.isEmpty() || anonKey.isEmpty() || accessToken.isEmpty() || userId.isEmpty()) {
+        if (baseUrl.isEmpty() || !baseUrl.startsWith("https://") || anonKey.isEmpty() || accessToken.isEmpty() || userId.isEmpty()) {
             CampusMessagingService.showReplyErrorNotification(
                     ctx, chatId, title, "Open CAMPUS once to enable quick reply.", resolvedTag, cancelId);
             return;
@@ -240,9 +242,12 @@ public class ReplyReceiver extends BroadcastReceiver {
     }
 
     private int executeHttp(String method, String fullUrl, String anonKey, String bearer, String jsonBody) throws Exception {
+        if (fullUrl == null || !fullUrl.startsWith("https://")) {
+            throw new IllegalArgumentException("HTTPS required");
+        }
         HttpURLConnection conn = (HttpURLConnection) new URL(fullUrl).openConnection();
-        conn.setConnectTimeout(10_000);
-        conn.setReadTimeout(10_000);
+        conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+        conn.setReadTimeout(READ_TIMEOUT_MS);
         conn.setRequestMethod(method);
         conn.setRequestProperty("apikey", anonKey);
         conn.setRequestProperty("Authorization", "Bearer " + bearer);
@@ -260,11 +265,12 @@ public class ReplyReceiver extends BroadcastReceiver {
     }
 
     private String[] refreshTokens(String cleanBase, String anonKey, String refreshToken) {
+        if (cleanBase == null || !cleanBase.startsWith("https://")) return null;
         HttpURLConnection conn = null;
         try {
             conn = (HttpURLConnection) new URL(cleanBase + "/auth/v1/token?grant_type=refresh_token").openConnection();
-            conn.setConnectTimeout(10_000);
-            conn.setReadTimeout(10_000);
+            conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(READ_TIMEOUT_MS);
             conn.setRequestMethod("POST");
             conn.setRequestProperty("apikey", anonKey);
             conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");

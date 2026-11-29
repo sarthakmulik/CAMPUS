@@ -305,6 +305,18 @@ function edgeWaitUntil(p: Promise<unknown>): boolean {
   return true
 }
 
+function timingSafeEqual(a: string, b: string): boolean {
+  const enc = new TextEncoder()
+  const ab = enc.encode(a)
+  const bb = enc.encode(b)
+  const len = Math.max(ab.length, bb.length)
+  let diff = ab.length ^ bb.length
+  for (let i = 0; i < len; i++) {
+    diff |= (ab[i] ?? 0) ^ (bb[i] ?? 0)
+  }
+  return diff === 0
+}
+
 /* ------------------------------------------------------------------ */
 /* Handler                                                             */
 /* ------------------------------------------------------------------ */
@@ -318,7 +330,7 @@ Deno.serve(async req => {
   // the secret any time without touching user accounts.
   const cronHeader = req.headers.get('x-campus-cron') ?? ''
   const cronMode = cronHeader !== ''
-  if (cronMode && (!CRON_SECRET || cronHeader !== CRON_SECRET)) {
+  if (cronMode && (!CRON_SECRET || !timingSafeEqual(cronHeader, CRON_SECRET))) {
     return json({ error: 'Invalid cron secret.' }, 401)
   }
 
@@ -360,6 +372,7 @@ Deno.serve(async req => {
     if (!OPENROUTER_KEY) return json({ error: 'OPENROUTER_API_KEY secret is not set on the server.', state: 'no-key' }, 200)
 
     // 3. daily budget — one successful generation per job-run row
+    const runId = crypto.randomUUID().slice(0, 8)
     const today = new Date().toISOString().slice(0, 10)
     const { count: todayCount } = await admin
       .from('pulse_job_runs')
@@ -368,7 +381,7 @@ Deno.serve(async req => {
       .eq('ok', true)
       .gte('ran_at', `${today}T00:00:00Z`)
     if ((todayCount ?? 0) >= dailyBudget) {
-      await admin.rpc('pulse_log_job', { p_job: 'ai.generate', p_idem: `${today}:budget-block`, p_ok: false,
+      await admin.rpc('pulse_log_job', { p_job: 'ai.generate', p_idem: `${today}:budget-block:${runId}`, p_ok: false,
         p_detail: { reason: 'budget', attempted: todayCount } })
       return json({ error: `Daily generation budget reached (${dailyBudget}). Try again tomorrow.`, state: 'budget' }, 200)
     }
@@ -429,42 +442,47 @@ Deno.serve(async req => {
     const runGeneration = async (): Promise<Response> => {
     let lastReason = 'unknown'
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      let insertedItemId: string | null = null
       try {
         const controller = new AbortController()
         const timer = setTimeout(() => controller.abort(), 45000)
-        const { raw, usage } = await callOpenRouter(model, buildPrompt(topic, recentTopics, seasonHint), controller.signal)
-        clearTimeout(timer)
+        let raw: string
+        let usage: unknown
+        try {
+          ({ raw, usage } = await callOpenRouter(model, buildPrompt(topic, recentTopics, seasonHint), controller.signal))
+        } finally {
+          clearTimeout(timer)
+        }
         const candidate = extractJson(raw)
         const verdict = validateQuiz(candidate, existingTitles)
         if (!verdict.ok) {
           lastReason = `validation: ${verdict.reason}`
-          await admin.rpc('pulse_log_job', { p_job: 'ai.generate', p_idem: `${today}:attempt-${attempt}`, p_ok: false,
+          await admin.rpc('pulse_log_job', { p_job: 'ai.generate', p_idem: `${today}:attempt-${attempt}:${runId}`, p_ok: false,
             p_detail: { reason: lastReason } })
           continue
         }
         const quiz = verdict.value
 
-        // 6. insert into the existing library. autoPublish ON → approved
-        //    (origin='ai'); the server-side approval trigger then notifies
-        //    the interest cohort automatically. OFF → draft, exactly 2.0.
-        //    origin degrades gracefully if 0073 hasn't been applied yet.
+        // 6. atomic insert: start in draft while child questions & results land,
+        //    then promote to approved if autoPublish is ON. Cleanup orphan parent on failure.
         const status = autoPublish ? 'approved' : 'draft'
         let item: { id: string } | null = null
         let itemErr: { message: string } | null = null
         {
           const r = await admin.from('pulse_items')
-            .insert({ kind: 'quiz', category: quiz.topic, body: quiz.title, version: 1, status, origin: 'ai' })
+            .insert({ kind: 'quiz', category: quiz.topic, body: quiz.title, version: 1, status: 'draft', origin: 'ai' })
             .select('id').single()
           item = r.data; itemErr = r.error
         }
         if (itemErr && /origin/i.test(itemErr.message ?? '')) {
           // pre-0073 database: insert without origin (treated as 'authored')
           const r = await admin.from('pulse_items')
-            .insert({ kind: 'quiz', category: quiz.topic, body: quiz.title, version: 1, status })
+            .insert({ kind: 'quiz', category: quiz.topic, body: quiz.title, version: 1, status: 'draft' })
             .select('id').single()
           item = r.data; itemErr = r.error
         }
         if (itemErr || !item) throw new Error(`insert item: ${itemErr?.message ?? 'no id'}`)
+        insertedItemId = item.id
 
         const qRows = quiz.questions.map((qq, i) => ({
           quiz_id: item.id, position: i + 1, prompt: qq.prompt,
@@ -478,6 +496,12 @@ Deno.serve(async req => {
         const { error: rErr } = await admin.from('pulse_quiz_results').insert(rRows)
         if (rErr) throw new Error(`insert results: ${rErr.message}`)
 
+        if (status === 'approved') {
+          const { error: pubErr } = await admin.from('pulse_items').update({ status: 'approved' }).eq('id', item.id)
+          if (pubErr) throw new Error(`publish item: ${pubErr.message}`)
+        }
+        insertedItemId = null
+
         await admin.rpc('pulse_log_job', { p_job: 'ai.generate', p_idem: `${today}:${item.id}`, p_ok: true,
           p_detail: { itemId: item.id, topic: quiz.topic, quizType: quiz.quizType, questions: quiz.questions.length, model, usage,
             cron: cronMode, status, demandTopic: cronMode ? topic : null } })
@@ -489,9 +513,12 @@ Deno.serve(async req => {
             ? 'Published automatically (autoPublish ON) — the interest cohort was notified by the server.'
             : 'Inserted as DRAFT — approve it in the Pulse admin content library.' }, 200)
       } catch (genErr) {
+        if (insertedItemId) {
+          await admin.from('pulse_items').delete().eq('id', insertedItemId).catch(() => {})
+        }
         lastReason = genErr instanceof Error ? genErr.message : String(genErr)
         if (lastReason.includes('The user aborted') || lastReason.includes('abort')) lastReason = 'openrouter timeout (45s)'
-        await admin.rpc('pulse_log_job', { p_job: 'ai.generate', p_idem: `${today}:attempt-${attempt}`, p_ok: false,
+        await admin.rpc('pulse_log_job', { p_job: 'ai.generate', p_idem: `${today}:attempt-${attempt}:${runId}`, p_ok: false,
           p_detail: { reason: lastReason.slice(0, 300) } })
       }
     }

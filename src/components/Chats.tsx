@@ -58,7 +58,7 @@ type ListFilter = 'all' | 'unread' | 'groups' | 'archived'
 type VoicePreview = { url: string; blob: Blob; seconds: number; mime: string }
 type ConfirmKind =
   | { kind: 'unsend'; messageId: string }
-  | { kind: 'clear' }
+  | { kind: 'clear'; conversationId?: string }
   | { kind: 'leave' }
 
 /**
@@ -309,6 +309,7 @@ export default function Chats({
      refresh is single-flight (never two in the air at once). User actions
      (opening a chat, changing prefs, answering a request) still get the
      immediate loader. */
+  const mountedRef = useRef(true)
   const refreshInFlightRef = useRef(false)
   const refreshQueuedRef = useRef(false)
   const lastRefreshAtRef = useRef(0)
@@ -316,17 +317,19 @@ export default function Chats({
   const REFRESH_MIN_GAP_MS = 1500
 
   const runConversationsRefresh = useCallback(async () => {
+    if (!mountedRef.current) return
     if (refreshInFlightRef.current) { refreshQueuedRef.current = true; return }
     refreshInFlightRef.current = true
     try {
       const rows = await db.fetchConversations()
+      if (!mountedRef.current) return
       setConversations(rows)
       listHydratedRef.current = true
     } catch { /* the list keeps its previous honest state */ }
     finally {
       refreshInFlightRef.current = false
       lastRefreshAtRef.current = Date.now()
-      if (refreshQueuedRef.current) {
+      if (mountedRef.current && refreshQueuedRef.current) {
         refreshQueuedRef.current = false
         scheduledRefreshRef.current = window.setTimeout(() => {
           scheduledRefreshRef.current = null
@@ -340,7 +343,7 @@ export default function Chats({
   /* coalesce bursts: one timer only; the first call schedules inside the
      min gap, later calls are no-ops until the refresh completes */
   const scheduleRefresh = useCallback(() => {
-    if (scheduledRefreshRef.current) return
+    if (!mountedRef.current || scheduledRefreshRef.current) return
     scheduledRefreshRef.current = window.setTimeout(() => {
       scheduledRefreshRef.current = null
       void runConversationsRefresh()
@@ -348,7 +351,9 @@ export default function Chats({
   }, [runConversationsRefresh])
 
   useEffect(() => {
+    mountedRef.current = true
     return () => {
+      mountedRef.current = false
       if (scheduledRefreshRef.current) {
         window.clearTimeout(scheduledRefreshRef.current)
         scheduledRefreshRef.current = null
@@ -495,7 +500,9 @@ export default function Chats({
         // pull the list to resolve the peer's name
         void db.fetchConversations()
           .then(list => {
+            if (!mountedRef.current) return
             setConversations(list)
+            if (openIdRef.current !== conversationId) return
             const found = list.find(c => c.id === conversationId)
             if (found) { setPeerName(found.peerName); setPeek(found) }
           })
@@ -660,6 +667,7 @@ export default function Chats({
       if (readMarkTimerRef.current) {
         window.clearTimeout(readMarkTimerRef.current)
         readMarkTimerRef.current = null
+        void db.markConversationRead(openId, identity?.id).catch(() => {})
       }
       unsubscribe()
       scheduleRefresh()
@@ -802,6 +810,8 @@ export default function Chats({
   const pendingJumpRef = useRef<string | null>(null)
 
   const jumpToMessage = useCallback(async (messageId: string) => {
+    const targetConv = openId
+    if (!targetConv) return
     setHighlightId(null)
     // ensure the message is actually loaded — page back until it is
     if (!messages.some(m => m.id === messageId)) {
@@ -809,7 +819,8 @@ export default function Chats({
       let attempts = 0
       while (oldest && attempts < 10) {
         attempts += 1
-        const older = await db.fetchChatMessages(openId!, oldest.createdAt, 40).catch(() => [])
+        const older = await db.fetchChatMessages(targetConv, oldest.createdAt, 40).catch(() => [])
+        if (openIdRef.current !== targetConv) return
         if (!older.length) break
         oldest = older[0]
         setMessages(list => {
@@ -821,6 +832,7 @@ export default function Chats({
         if (older.some(m => m.id === messageId)) break
       }
     }
+    if (openIdRef.current !== targetConv) return
     // the BubbleRow scrolls itself into view when it sees its id highlighted
     setHighlightId(messageId)
     window.setTimeout(() => setHighlightId(current => current === messageId ? null : current), 2600)
@@ -993,17 +1005,20 @@ export default function Chats({
   const uploadingRef = useRef<File | null>(null)
 
   const handleFiles = useCallback(async (files: FileList | File[], kind: 'media' | 'docs') => {
-    if (!openId) return
+    const targetConv = openId
+    if (!targetConv) return
     setThreadError(null)
     for (const file of Array.from(files)) {
+      if (openIdRef.current !== targetConv) break
       if (pendingAttachments.length >= 4) { setThreadError('A message can carry at most 4 attachments.'); break }
       uploadingRef.current = file
       setUploadingName(file.name)
       try {
-        const attachment = await db.uploadChatAttachment(openId, file)
+        const attachment = await db.uploadChatAttachment(targetConv, file)
+        if (openIdRef.current !== targetConv) break
         setPendingAttachments(list => [...list, attachment])
       } catch (error) {
-        setThreadError(db.friendlyMessage(error))
+        if (openIdRef.current === targetConv) setThreadError(db.friendlyMessage(error))
       } finally {
         setUploadingName(null)
         uploadingRef.current = null
@@ -1014,7 +1029,8 @@ export default function Chats({
 
   /** Direct camera capture -> upload & send immediately (+ optional caption & view-once). */
   const sendCapturedPhoto = useCallback(async (file: File, caption: string, viewOnce: boolean) => {
-    if (!openId || !identity) return
+    const targetConv = openId
+    if (!targetConv || !identity) return
     if (openStatus === 'unknown' || openStatus === 'declined' || (openStatus === 'pending' && !openMine) || myPendingUsed) {
       throw new Error('This conversation is closed for sending right now.')
     }
@@ -1023,11 +1039,13 @@ export default function Chats({
     sendingRef.current = true
     setSending(true)
     try {
-      const attachment = await db.uploadChatAttachment(openId, file, { viewOnce })
-      const sent = await db.sendChatMessage(openId, caption.trim(), identity.id, {
+      const attachment = await db.uploadChatAttachment(targetConv, file, { viewOnce })
+      if (openIdRef.current !== targetConv) return
+      const sent = await db.sendChatMessage(targetConv, caption.trim(), identity.id, {
         parentId: replyTo?.id ?? null,
         attachments: [attachment],
       })
+      if (openIdRef.current !== targetConv) return
       const withName = { ...sent, senderName: identity?.name ?? 'You' }
       realtimeTouchedRef.current.set(sent.id, withName)
       if (!seenIds.current.has(sent.id)) {
@@ -1035,7 +1053,7 @@ export default function Chats({
         setMessages(list => [...list, withName])
       }
       setReplyTo(null)
-      setConversations(list => list.map(c => c.id === openId
+      setConversations(list => list.map(c => c.id === targetConv
         ? { ...c, lastPreview: lastPreviewFor(sent), lastSenderId: identity.id, lastAt: sent.createdAt, lastSeen: false }
         : c))
     } catch (error) {
@@ -1129,6 +1147,10 @@ export default function Chats({
     }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      if (!mountedRef.current || openIdRef.current === null) {
+        stream.getTracks().forEach(track => track.stop())
+        return
+      }
       micStreamRef.current = stream
       // pick the first codec this browser actually supports (Safari ships mp4/aac,
       // Chrome + Firefox ship webm/opus); never assume one works everywhere
@@ -1218,10 +1240,12 @@ export default function Chats({
         { type: preview.mime },
       )
       const attachment = await db.uploadChatAttachment(open, file)
+      if (!mountedRef.current || openIdRef.current !== open) return
       const sent = await db.sendChatMessage(open, '', identity0.id, { attachments: [attachment] })
+      if (!mountedRef.current) return
       const withName = { ...sent, senderName: identity0?.name ?? 'You' }
       realtimeTouchedRef.current.set(sent.id, withName)
-      if (!seenIds.current.has(sent.id)) {
+      if (openIdRef.current === open && !seenIds.current.has(sent.id)) {
         seenIds.current.add(sent.id)
         setMessages(list => [...list, withName])
       }
@@ -1341,7 +1365,7 @@ export default function Chats({
     }
   }, [openId])
 
-  const forwardTo = useCallback(async (message: ChatMessage, targets: string[]) => {
+  const forwardTo = useCallback(async (message: ChatMessage, targets: string[], note = '') => {
     if (!targets.length) return
     if (message.attachments.some(a => a.viewOnce || a.view_once)) {
       setForwardFor(null)
@@ -1349,6 +1373,7 @@ export default function Chats({
       return
     }
     setForwardBusy(true)
+    const cleanNote = note.trim()
     const names = new Map(targets.map(id => [id, conversations.find(c => c.id === id)?.peerName ?? 'a chat']))
     const errors: string[] = []
     for (const targetId of targets) {
@@ -1358,6 +1383,9 @@ export default function Chats({
           await db.forwardChatMessage(message.id, targetId, copied)
         } else {
           await db.forwardChatMessage(message.id, targetId)
+        }
+        if (cleanNote && identity) {
+          await db.sendChatMessage(targetId, cleanNote, identity.id)
         }
       } catch (error) {
         errors.push(`${names.get(targetId)}: ${db.friendlyMessage(error)}`)
@@ -1370,7 +1398,7 @@ export default function Chats({
       setForwardFor(null)
       setListNotice(`Forwarded to ${targets.length} ${targets.length === 1 ? 'chat' : 'chats'}.`)
     }
-  }, [conversations])
+  }, [conversations, identity])
 
   /* group management */
   const addGroupMember = useCallback(async () => {
@@ -1504,7 +1532,6 @@ export default function Chats({
       : message.sharedKind === 'reel' || message.sharedKind === 'post' ? `#p/${message.sharedId}`
       : null
     if (hash && window.location.hash !== hash) {
-      window.history.replaceState(null, '', window.location.pathname + window.location.search)
       window.location.hash = hash
     }
   }, [onOpenProfile])
@@ -1730,7 +1757,7 @@ export default function Chats({
                   <button onClick={() => { setListMenuId(null); void applyPrefs(conversation.id, 'mark_unread') }}>
                     <MessageCircle size={13}/> Mark as unread
                   </button>
-                  <button className="danger" onClick={() => { setListMenuId(null); setConfirmAsk({ kind: 'clear' }) }}>
+                  <button className="danger" onClick={() => { setListMenuId(null); setConfirmAsk({ kind: 'clear', conversationId: conversation.id }) }}>
                     <Trash2 size={13}/> Clear for me
                   </button>
                 </div>
@@ -2266,7 +2293,7 @@ export default function Chats({
           conversations={conversations.filter(c => c.status === 'accepted' && c.id !== openId && !c.archived)}
           busy={forwardBusy}
           onClose={() => setForwardFor(null)}
-          onSend={targets => void forwardTo(forwardFor, targets)}
+          onSend={(targets, note) => void forwardTo(forwardFor, targets, note)}
         />
       )}
 
@@ -2293,16 +2320,19 @@ export default function Chats({
               setPickerFor(null)
               await unsendMessage(ask.messageId)
             } else if (ask.kind === 'clear') {
-              if (!openId) return
-              setDetailsOpen(false)
-              await applyPrefs(openId, 'clear')
-              threadHydratedRef.current = null
-              seenIds.current.clear()
-              realtimeTouchedRef.current.clear()
-              setMessages([])
-              voiceTeardownRef.current()
-              setOpenId(null)
-              setMobileThread(false)
+              const targetId = ask.conversationId ?? openId
+              if (!targetId) return
+              if (targetId === openId) setDetailsOpen(false)
+              await applyPrefs(targetId, 'clear')
+              if (targetId === openId) {
+                threadHydratedRef.current = null
+                seenIds.current.clear()
+                realtimeTouchedRef.current.clear()
+                setMessages([])
+                voiceTeardownRef.current()
+                setOpenId(null)
+                setMobileThread(false)
+              }
             } else {
               await leaveOpenGroup()
             }
@@ -3290,7 +3320,7 @@ function ForwardDialog({
   conversations: ChatSummary[]
   busy: boolean
   onClose: () => void
-  onSend: (targetIds: string[]) => void
+  onSend: (targetIds: string[], note: string) => void
 }) {
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [note, setNote] = useState('')
@@ -3343,7 +3373,7 @@ function ForwardDialog({
 
         <div className="wizard-actions inline">
           <button className="secondary-button" onClick={onClose} disabled={busy}>Cancel</button>
-          <button className="primary-button" disabled={busy || selected.size === 0} onClick={() => onSend([...selected])}>
+          <button className="primary-button" disabled={busy || selected.size === 0} onClick={() => onSend([...selected], note)}>
             {busy ? <span className="mini-spinner"/> : selected.size === 0 ? 'Choose chats' : `Forward to ${selected.size}`}
           </button>
         </div>

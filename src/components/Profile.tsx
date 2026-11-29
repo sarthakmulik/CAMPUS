@@ -235,8 +235,12 @@ export default function Profile({ profileId, myUserId, colleges, isMember, caps,
     })
   }, [canQuery, load, loadPosts, isSelf, isMember, myUserId, profileId])
 
+  const listReqRef = useRef(0)
+
   async function openMemberList(mode: 'followers' | 'following' | 'mutuals') {
     if (!stats || !profile) return
+    const req = ++listReqRef.current
+    const targetProfileId = profile.id
     setMemberList({ mode, rows: [] })
     if (mode === 'followers' && stats.followerCount === 0) return
     if (mode === 'following' && stats.followingCount === 0) return
@@ -245,7 +249,7 @@ export default function Profile({ profileId, myUserId, colleges, isMember, caps,
       // mutuals come from the graph service, paginated on the server; the rest
       // keep using the existing follower list RPC
       const rows: PersonResult[] = mode === 'mutuals'
-        ? (await fetchMutualList(profile.id, 50)).map((person: MutualPerson) => ({
+        ? (await fetchMutualList(targetProfileId, 50)).map((person: MutualPerson) => ({
           id: person.id,
           username: person.username,
           displayName: person.displayName,
@@ -255,13 +259,15 @@ export default function Profile({ profileId, myUserId, colleges, isMember, caps,
           isPrivate: false,
           isVerified: false,
         }))
-        : await db.fetchFollowersList(profile.id, mode === 'followers', 50)
+        : await db.fetchFollowersList(targetProfileId, mode === 'followers', 50)
+      if (req !== listReqRef.current) return
       setMemberList({ mode, rows })
     } catch (e) {
+      if (req !== listReqRef.current) return
       setError(friendlyMessage(e))
       setMemberList({ mode: null, rows: [] })
     } finally {
-      setListLoading(false)
+      if (req === listReqRef.current) setListLoading(false)
     }
   }
 

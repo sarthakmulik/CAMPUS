@@ -61,6 +61,8 @@ function tombstonePatch(message: ChatMessage, at: string, removerId: string | nu
 
 export default function CommunityChat({ communityId, identity, isModerator, notify, onOpenMention }: Props) {
   const [conversationId, setConversationId] = useState<string | null>(null)
+  const convIdRef = useRef<string | null>(null)
+  convIdRef.current = conversationId
   const [openStatus, setOpenStatus] = useState<'loading' | 'open' | 'blocked' | 'error'>('loading')
   const [openError, setOpenError] = useState<string | null>(null)
 
@@ -288,6 +290,18 @@ export default function CommunityChat({ communityId, identity, isModerator, noti
   /* throttled at 2 s (trailing): the near-bottom/visibility gate does the
      hygiene, and the burst never fires more than one UPDATE in the window */
   const markReadThrottleRef = useRef<number | null>(null)
+  useEffect(() => {
+    return () => {
+      if (markReadThrottleRef.current) {
+        window.clearTimeout(markReadThrottleRef.current)
+        markReadThrottleRef.current = null
+      }
+      if (ccTouchRef.current.timer) {
+        window.clearTimeout(ccTouchRef.current.timer)
+        ccTouchRef.current.timer = null
+      }
+    }
+  }, [])
   const markReadIfWatched = useCallback(() => {
     if (!conversationId) return
     const box = scrollRef.current
@@ -464,12 +478,12 @@ export default function CommunityChat({ communityId, identity, isModerator, noti
       : message.sharedKind === 'reel' || message.sharedKind === 'post' ? `#p/${message.sharedId}`
       : null
     if (hash && window.location.hash !== hash) {
-      window.history.replaceState(null, '', window.location.pathname + window.location.search)
       window.location.hash = hash
     }
   }, [onOpenMention])
 
   const jumpToMessage = useCallback(async (id: string) => {
+    const targetConv = conversationId
     const box = scrollRef.current
     const find = () => box?.querySelector<HTMLElement>(`[data-mid="${id}"]`)
     if (find()) {
@@ -477,16 +491,17 @@ export default function CommunityChat({ communityId, identity, isModerator, noti
       flash(id)
       return
     }
-    if (!conversationId || !messages.length) return
+    if (!targetConv || !messages.length) return
     let current = messages
     for (let guard = 0; guard < 10; guard += 1) {
       const cursor = current[0].createdAt
       let rows: db.ChatMessage[] = []
       try {
-        rows = await db.fetchChatMessages(conversationId, cursor, PAGE_SIZE)
+        rows = await db.fetchChatMessages(targetConv, cursor, PAGE_SIZE)
       } catch {
         break
       }
+      if (convIdRef.current !== targetConv) return
       if (!rows.length) break
       const known = new Set(current.map(m => m.id))
       current = [...rows.filter(r => !known.has(r.id)), ...current]
@@ -494,13 +509,14 @@ export default function CommunityChat({ communityId, identity, isModerator, noti
         setMessages(current)
         setOlderAvailable(current.length >= PAGE_SIZE)
         requestAnimationFrame(() => {
+          if (convIdRef.current !== targetConv) return
           find()?.scrollIntoView({ block: 'center', behavior: 'smooth' })
           flash(id)
         })
         return
       }
     }
-    notify('That message is outside the loaded history — try Search.')
+    if (convIdRef.current === targetConv) notify('That message is outside the loaded history — try Search.')
   }, [conversationId, messages, notify])
 
   /* ---------------------------------------------------------------- */
@@ -704,20 +720,23 @@ export default function CommunityChat({ communityId, identity, isModerator, noti
   const closeThread = () => { setThreadRoot(null); setThreadMsgs([]) }
 
   const openThread = useCallback(async (message: ChatMessage) => {
+    const targetConv = convIdRef.current
     setMenuFor(null)
     setThreadRoot(message)
     setThreadLoading(true)
     setThreadMsgs([])
     try {
       const rows = await db.fetchChatThread(message.id)
+      if (convIdRef.current !== targetConv) return
       const root = rows[0] ?? message
       setThreadRoot(root)
       setThreadMsgs(rows.slice(1))
     } catch (err) {
+      if (convIdRef.current !== targetConv) return
       notify(friendlyMessage(err))
       closeThread()
     } finally {
-      setThreadLoading(false)
+      if (convIdRef.current === targetConv) setThreadLoading(false)
     }
   }, [notify])
 

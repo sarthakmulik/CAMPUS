@@ -57,6 +57,9 @@ export default function ReelsFeed({ userId, identity, requireAuth, flash, onRepo
   const nextPage = useRef(0)
   const hasMore = useRef(true)
   const fetching = useRef(false)
+  const autoOpenIdRef = useRef(autoOpenId)
+  autoOpenIdRef.current = autoOpenId
+  const prevUserIdRef = useRef<string | null>(userId)
   const activeWatchRef = useRef<{ post: CampusPost; enteredAt: number } | null>(null)
 
   const recordReelDwell = useCallback((post: CampusPost, enteredAt: number) => {
@@ -95,7 +98,7 @@ export default function ReelsFeed({ userId, identity, requireAuth, flash, onRepo
           return rankReelsFeed(fresh, {
             model,
             personalizationEnabled: consent.personalizationEnabled,
-            pinnedReelId: autoOpenId,
+            pinnedReelId: autoOpenIdRef.current,
             seedKey: `reels:${new Date().toISOString().slice(0, 10)}`,
           }).map(r => r.post)
         }
@@ -117,9 +120,19 @@ export default function ReelsFeed({ userId, identity, requireAuth, flash, onRepo
       fetching.current = false
       setLoading(false)
     }
-  }, [autoOpenId, userId])
+  }, [userId])
 
-  useEffect(() => { void loadPage() }, [loadPage])
+  useEffect(() => {
+    if (prevUserIdRef.current !== userId) {
+      prevUserIdRef.current = userId
+      nextPage.current = 0
+      hasMore.current = true
+      setReels([])
+      setActiveIndex(0)
+      setLoading(true)
+    }
+    void loadPage()
+  }, [userId, loadPage])
 
   // Next-reel lookahead prefetch: pre-resolve signed URLs for both video media
   // and thumbnails for the next four slides so rapid vertical swiping paints cleanly.
@@ -431,11 +444,14 @@ function ReelSlide({
   const initials = post.anonymous ? '' : initialsFor(post.author, post.handle.replace('@', ''))
 
   useEffect(() => {
+    if (videoRef.current) videoRef.current.muted = muted
+  }, [muted])
+
+  useEffect(() => {
     const video = videoRef.current
     if (active) {
       setPausedByUser(false)
       if (!video) return
-      video.muted = muted
       const playback = video.play()
       if (playback) playback.catch(() => { /* autoplay blocked until the viewer taps */ })
     } else {
@@ -444,7 +460,7 @@ function ReelSlide({
     }
     // src dep: a slide deep-linked straight to active mounts its video only
     // after the mint settles — autoplay must kick in then, not just on scroll
-  }, [active, muted, src])
+  }, [active, src])
 
   // Pause when the app/tab leaves the foreground, resume the slide in view
   // when it returns (appStateChange on native, visibilitychange on web).

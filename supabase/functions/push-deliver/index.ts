@@ -282,7 +282,7 @@ async function apnsProviderToken(): Promise<string> {
 async function sendApns(device: DeviceTokenRow, payload: QueueRow['payload']): Promise<'ok' | 'stale' | 'failed'> {
   if (!apnsConfig) return 'failed'
   const attempt = async (host: string): Promise<{ status: number; reason: string }> => {
-    const res = await fetch(`https://${host}/3/device/${device.token}`, {
+    const res = await fetch(`https://${host}/3/device/${encodeURIComponent(device.token)}`, {
       method: 'POST',
       headers: {
         authorization: `bearer ${await apnsProviderToken()}`,
@@ -398,17 +398,17 @@ async function deliverRow(row: QueueRow): Promise<boolean> {
     }
   }
 
-  // A row that could not be delivered at all fails loudly. Retries are safe:
-  // in a correctly configured deployment this branch never runs.
-  if (misconfigured.length > 0) {
-    throw new Error(misconfigured.join(' | '))
-  }
-
   if (stale.length > 0) {
     await supabase.from('push_subscriptions').delete().in('endpoint', stale)
   }
   if (staleTokens.length > 0) {
     await supabase.from('device_tokens').delete().in('token', staleTokens)
+  }
+
+  // A row that could not be delivered at all fails loudly. Retries are safe:
+  // in a correctly configured deployment this branch never runs.
+  if (misconfigured.length > 0) {
+    throw new Error(misconfigured.join(' | '))
   }
   return !broadlyFailed
 }
@@ -452,12 +452,29 @@ const CORS = {
   'Access-Control-Allow-Methods': 'POST, OPTIONS',
 }
 
+function timingSafeEqual(a: string, b: string): boolean {
+  const enc = new TextEncoder()
+  const ab = enc.encode(a)
+  const bb = enc.encode(b)
+  const len = Math.max(ab.length, bb.length)
+  let diff = ab.length ^ bb.length
+  for (let i = 0; i < len; i++) {
+    diff |= (ab[i] ?? 0) ^ (bb[i] ?? 0)
+  }
+  return diff === 0
+}
+
 Deno.serve(async req => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: CORS })
+  if (req.method !== 'POST') {
+    return new Response(JSON.stringify({ error: 'method_not_allowed' }), {
+      status: 405, headers: { ...CORS, 'content-type': 'application/json' },
+    })
+  }
 
   // Only the service role (dashboard webhook / pg_cron) may trigger delivery.
   const auth = req.headers.get('authorization') ?? ''
-  if (!FUNCTION_SECRET || auth !== `Bearer ${FUNCTION_SECRET}`) {
+  if (!FUNCTION_SECRET || !timingSafeEqual(auth, `Bearer ${FUNCTION_SECRET}`)) {
     return new Response(JSON.stringify({ error: 'unauthorized' }), {
       status: 401, headers: { ...CORS, 'content-type': 'application/json' },
     })
@@ -474,6 +491,7 @@ Deno.serve(async req => {
   } catch { /* empty body → sweep */ }
 
   const rows: QueueRow[] = []
+  const seenIds = new Set<string>()
 
   if (body.record?.id) {
     // single-row delivery straight from the enqueue webhook
@@ -483,16 +501,14 @@ Deno.serve(async req => {
       .eq('id', body.record.id)
       .eq('status', 'pending')
       .maybeSingle<QueueRow & { status: string }>()
-    if (error || !data) {
-      return new Response(JSON.stringify({ delivered: 0 }), {
-        status: 200, headers: { ...CORS, 'content-type': 'application/json' },
-      })
+    if (!error && data) {
+      seenIds.add(data.id)
+      rows.push(data)
     }
-    rows.push(data)
   }
 
-  // sweep: bounded, backoff-aware batch (failed rows leave pending status,
-  // so sweeps never loop forever and never hammer a dying provider)
+  // sweep: bounded, backoff-aware batch (skipping any row already queued above
+  // so webhook INSERT triggers never double-deliver the same notification).
   const { data: due, error } = await supabase
     .from('push_queue')
     .select('id, notification_id, recipient_id, payload, attempts, status')
@@ -501,7 +517,14 @@ Deno.serve(async req => {
     .order('next_attempt_at', { ascending: true })
     .limit(50)
     .returns<QueueRow[]>()
-  if (!error && due) rows.push(...due)
+  if (!error && due) {
+    for (const row of due) {
+      if (!seenIds.has(row.id)) {
+        seenIds.add(row.id)
+        rows.push(row)
+      }
+    }
+  }
 
   for (const row of rows) await handleQueueRow(row, row.attempts ?? 0)
 

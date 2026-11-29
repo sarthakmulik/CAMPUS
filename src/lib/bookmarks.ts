@@ -164,12 +164,14 @@ async function persistSavedResource(resourceId: string, saved: boolean): Promise
  */
 export async function toggleSaved(kind: SavedKind, id: string): Promise<boolean> {
   const key = keyOf(kind, id)
+  const activeUser = lastUser
 
-  // collapse rapid taps: if a write is already in flight, remember only the
-  // newest intent — it is applied by the in-flight call after it settles
+  // collapse rapid taps: flip against the currently queued intent so odd/even
+  // tap sequences always settle on the expected boolean state
   if (pending.has(key)) {
-    const queued = !isSaved(kind, id)
+    const queued = !(pending.get(key) ?? isSaved(kind, id))
     pending.set(key, queued)
+    savedStoreSet(kind, id, queued)
     return queued
   }
 
@@ -184,18 +186,22 @@ export async function toggleSaved(kind: SavedKind, id: string): Promise<boolean>
     else if (kind === 'event') persisted = await toggleSavedEvent(id, target)
     else persisted = await toggleSavedListing(id)
 
+    if (lastUser !== activeUser) return persisted
     // the server may disagree (its RPCs re-check ownership and eligibility)
-    if (persisted !== target) savedStoreSet(kind, id, persisted)
     const queued = pending.get(key)
     pending.delete(key)
-    if (queued !== undefined && queued !== isSaved(kind, id)) {
-      // a second tap raced the write: run its difference once, quietly
-      await toggleSaved(kind, id)
+    if (queued !== undefined && queued !== persisted) {
+      // a second tap raced the write: apply its intent from server state cleanly
+      savedStoreSet(kind, id, persisted)
+      return toggleSaved(kind, id)
     }
+    if (persisted !== isSaved(kind, id)) savedStoreSet(kind, id, persisted)
     return isSaved(kind, id)
   } catch (error) {
-    pending.delete(key)
-    savedStoreSet(kind, id, previous) // honest rollback
+    if (lastUser === activeUser) {
+      pending.delete(key)
+      savedStoreSet(kind, id, previous) // honest rollback
+    }
     throw error
   }
 }
@@ -205,25 +211,30 @@ export async function toggleSaved(kind: SavedKind, id: string): Promise<boolean>
 /* -------------------------------------------------------------------------- */
 
 /** One batched query: which of these posts does the member have bookmarked? */
-export async function hydratePostSaves(ids: string[]): Promise<Set<string>> {
+export async function hydratePostSaves(ids: string[], mergeKind: 'post' | 'reel' | null = 'post'): Promise<Set<string>> {
   const real = ids.filter(id => /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(id))
   if (!supabase || real.length === 0) return new Set()
+  const activeUser = lastUser
   const user = (await supabase.auth.getUser()).data.user
-  if (!user) return new Set()
+  if (!user || lastUser !== activeUser) return new Set()
   const { data, error } = await supabase
     .from('post_bookmarks')
     .select('post_id')
     .eq('user_id', user.id)
     .in('post_id', real)
   if (error) throw new Error(friendlyMessage(error))
-  savedStoreMerge((data ?? []).map((row: { post_id: string }) => ({ kind: 'post', id: row.post_id, saved: true })))
-  return new Set((data ?? []).map((row: { post_id: string }) => row.post_id))
+  if (lastUser !== activeUser) return new Set()
+  const savedSet = new Set((data ?? []).map((row: { post_id: string }) => row.post_id))
+  if (mergeKind) {
+    savedStoreMerge((data ?? []).map((row: { post_id: string }) => ({ kind: mergeKind, id: row.post_id, saved: true })))
+  }
+  return savedSet
 }
 
 /** Mark loaded post rows saved/unsaved (posts AND reels live in posts). */
 export async function syncPostSaves(posts: { id: string; kind: string }[]): Promise<void> {
   if (posts.length === 0) return
-  const savedIds = await hydratePostSaves(posts.map(p => p.id))
+  const savedIds = await hydratePostSaves(posts.map(p => p.id), null)
   savedStoreMerge(posts.map(p => ({
     kind: p.kind === 'reel' ? 'reel' : 'post',
     id: p.id,

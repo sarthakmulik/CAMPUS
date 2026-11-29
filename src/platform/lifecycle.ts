@@ -1,4 +1,5 @@
 import { App as CapacitorApp } from '@capacitor/app'
+import type { PluginListenerHandle } from '@capacitor/core'
 import { isNativeApp } from './platform'
 
 /**
@@ -10,25 +11,36 @@ import { isNativeApp } from './platform'
  * events missed while disconnected.
  */
 
-export function onAppResume(callback: () => void): () => void {
-  if (isNativeApp) {
-    const listener = CapacitorApp.addListener('appStateChange', ({ isActive }) => {
-      if (isActive) callback()
+function registerAppState(matchActive: boolean, callback: () => void): () => void {
+  let active = true
+  let handle: PluginListenerHandle | null = null
+  void CapacitorApp.addListener('appStateChange', ({ isActive }) => {
+    if (active && isActive === matchActive) callback()
+  })
+    .then(h => {
+      if (!active) void h.remove().catch(() => {})
+      else handle = h
     })
-    return () => { void listener.then(handle => handle.remove()) }
+    .catch(() => {})
+  return () => {
+    active = false
+    if (handle) {
+      const h = handle
+      handle = null
+      void h.remove().catch(() => {})
+    }
   }
+}
+
+export function onAppResume(callback: () => void): () => void {
+  if (isNativeApp) return registerAppState(true, callback)
   const onVisible = () => { if (!document.hidden) callback() }
   document.addEventListener('visibilitychange', onVisible)
   return () => document.removeEventListener('visibilitychange', onVisible)
 }
 
 export function onAppPause(callback: () => void): () => void {
-  if (isNativeApp) {
-    const listener = CapacitorApp.addListener('appStateChange', ({ isActive }) => {
-      if (!isActive) callback()
-    })
-    return () => { void listener.then(handle => handle.remove()) }
-  }
+  if (isNativeApp) return registerAppState(false, callback)
   const onHidden = () => { if (document.hidden) callback() }
   document.addEventListener('visibilitychange', onHidden)
   return () => document.removeEventListener('visibilitychange', onHidden)

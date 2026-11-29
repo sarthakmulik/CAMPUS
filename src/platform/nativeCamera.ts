@@ -38,11 +38,14 @@ export function hasNativeCamera(): boolean {
   return isNativeApp && Capacitor.getPlatform() === 'android'
 }
 
+let activeCameraPromise: Promise<NativeCameraCapture | null> | null = null
+
 /** Launch native Android CameraX capture + review screen and return a Web File. */
 export async function openNativeCamera(
   options: string | NativeCameraOptions = 'Chat',
 ): Promise<NativeCameraCapture | null> {
   if (!hasNativeCamera()) return null
+  if (activeCameraPromise) return activeCameraPromise
   const opts: NativeCameraOptions = typeof options === 'string'
     ? { mode: 'chat', peerName: options || 'Chat', initialMedia: 'both' }
     : {
@@ -51,26 +54,32 @@ export async function openNativeCamera(
         initialMedia: options.initialMedia ?? 'both',
       }
 
-  const res = await CampusCamera.open(opts)
-  if (!res || res.cancelled || !res.filePath) return null
+  const run = (async () => {
+    const res = await CampusCamera.open(opts)
+    if (!res || res.cancelled || !res.filePath) return null
 
-  const srcUrl = Capacitor.convertFileSrc(res.filePath)
-  const response = await fetch(srcUrl)
-  if (!response.ok) {
-    throw new Error('Could not read captured media from camera cache.')
-  }
-  const blob = await response.blob()
-  const mime = res.mime || blob.type || (res.mediaKind === 'video' ? 'video/mp4' : 'image/jpeg')
-  const isVideo = res.mediaKind === 'video' || mime.startsWith('video/')
-  const fallbackExt = isVideo ? 'mp4' : 'jpg'
-  const name = res.name || `campus-snap-${Date.now()}.${fallbackExt}`
-  const file = new File([blob], name, { type: mime })
+    const srcUrl = Capacitor.convertFileSrc(res.filePath)
+    const response = await fetch(srcUrl)
+    if (!response.ok) {
+      throw new Error('Could not read captured media from camera cache.')
+    }
+    const blob = await response.blob()
+    const mime = res.mime || blob.type || (res.mediaKind === 'video' ? 'video/mp4' : 'image/jpeg')
+    const isVideo = res.mediaKind === 'video' || mime.startsWith('video/')
+    const fallbackExt = isVideo ? 'mp4' : 'jpg'
+    const name = res.name || `campus-snap-${Date.now()}.${fallbackExt}`
+    const file = new File([blob], name, { type: mime })
 
-  return {
-    file,
-    caption: (res.caption ?? '').trim(),
-    viewOnce: Boolean(res.viewOnce),
-    attachOnly: Boolean(res.attachOnly),
-    mediaKind: isVideo ? 'video' : 'photo',
-  }
+    return {
+      file,
+      caption: (res.caption ?? '').trim(),
+      viewOnce: Boolean(res.viewOnce),
+      attachOnly: Boolean(res.attachOnly),
+      mediaKind: isVideo ? 'video' : 'photo',
+    } as NativeCameraCapture
+  })().finally(() => {
+    activeCameraPromise = null
+  })
+  activeCameraPromise = run
+  return run
 }

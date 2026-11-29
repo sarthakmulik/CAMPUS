@@ -44,6 +44,7 @@ import android.widget.ProgressBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import androidx.activity.OnBackPressedCallback;
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.annotation.NonNull;
@@ -127,6 +128,10 @@ public class CampusCameraActivity extends AppCompatActivity {
     private float maxZoom = 4f;
     private boolean isRecording = false;
     private boolean isStoppingRecording = false;
+    private volatile boolean isTakingPhoto = false;
+    private boolean isPaused = false;
+    private boolean mediaPrepared = false;
+    private boolean deliveredResult = false;
     private boolean viewOnce = false;
     private boolean reviewMuted = false;
 
@@ -166,6 +171,7 @@ public class CampusCameraActivity extends AppCompatActivity {
     private ImageView reviewImageView;
     private TextureView reviewTextureView;
     private MediaPlayer mediaPlayer;
+    private Surface mediaSurface;
     private TextView sendToPill;
     private LinearLayout privacyRow;
     private TextView keepBtn;
@@ -231,6 +237,21 @@ public class CampusCameraActivity extends AppCompatActivity {
 
         cleanOldCache();
         buildUi();
+        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+            @Override
+            public void handleOnBackPressed() {
+                if (reviewContainer != null && reviewContainer.getVisibility() == View.VISIBLE) {
+                    returnToCamera();
+                    return;
+                }
+                if (isRecording) {
+                    stopVideoRecording();
+                    return;
+                }
+                setResult(RESULT_CANCELED);
+                finish();
+            }
+        });
         requestCameraAndAudioIfNeeded();
     }
 
@@ -902,7 +923,8 @@ public class CampusCameraActivity extends AppCompatActivity {
     }
 
     private void takePhoto() {
-        if (imageCapture == null || isRecording) return;
+        if (imageCapture == null || isRecording || isTakingPhoto) return;
+        isTakingPhoto = true;
         shutterView.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
         flashOverlay.setVisibility(View.VISIBLE);
         flashOverlay.setAlpha(0.85f);
@@ -924,6 +946,7 @@ public class CampusCameraActivity extends AppCompatActivity {
                 //noinspection ResultOfMethodCallIgnored
                 rawFile.delete();
                 mainHandler.post(() -> {
+                    isTakingPhoto = false;
                     busySpinner.setVisibility(View.GONE);
                     if (finalFile == null || !finalFile.exists()) {
                         Toast.makeText(CampusCameraActivity.this, "Could not process photo.", Toast.LENGTH_SHORT).show();
@@ -933,13 +956,16 @@ public class CampusCameraActivity extends AppCompatActivity {
                     capturedMime = "image/jpeg";
                     capturedName = finalFile.getName();
                     isVideoCaptured = false;
-                    showReviewScreen();
+                    if (!isPaused) {
+                        showReviewScreen();
+                    }
                 });
             }
 
             @Override
             public void onError(@NonNull ImageCaptureException exception) {
                 mainHandler.post(() -> {
+                    isTakingPhoto = false;
                     busySpinner.setVisibility(View.GONE);
                     Toast.makeText(CampusCameraActivity.this, "Photo capture failed.", Toast.LENGTH_SHORT).show();
                 });
@@ -1036,7 +1062,11 @@ public class CampusCameraActivity extends AppCompatActivity {
     }
 
     private void startVideoRecording() {
-        if (videoCapture == null || isRecording || isStoppingRecording) return;
+        if (videoCapture == null) {
+            Toast.makeText(this, "Video recording is unavailable on this camera.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (isRecording || isStoppingRecording || isTakingPhoto) return;
         File dir = new File(getCacheDir(), "campus_cam");
         if (!dir.exists()) //noinspection ResultOfMethodCallIgnored
             dir.mkdirs();
@@ -1082,7 +1112,9 @@ public class CampusCameraActivity extends AppCompatActivity {
                     capturedMime = "video/mp4";
                     capturedName = mp4File.getName();
                     isVideoCaptured = true;
-                    showReviewScreen();
+                    if (!isPaused && !isFinishing() && !isDestroyed()) {
+                        showReviewScreen();
+                    }
                 } else {
                     //noinspection ResultOfMethodCallIgnored
                     mp4File.delete();
@@ -1182,18 +1214,29 @@ public class CampusCameraActivity extends AppCompatActivity {
         releaseMediaPlayer();
         if (capturedFile == null || !capturedFile.exists()) return;
         try {
+            mediaPrepared = false;
+            mediaSurface = new Surface(surfaceTexture);
             mediaPlayer = new MediaPlayer();
             mediaPlayer.setDataSource(capturedFile.getAbsolutePath());
-            mediaPlayer.setSurface(new Surface(surfaceTexture));
+            mediaPlayer.setSurface(mediaSurface);
             mediaPlayer.setLooping(true);
             mediaPlayer.setOnVideoSizeChangedListener((mp, vw, vh) -> adjustTextureAspect(vw, vh));
+            mediaPlayer.setOnErrorListener((mp, what, extra) -> {
+                releaseMediaPlayer();
+                Toast.makeText(this, "Could not preview video.", Toast.LENGTH_SHORT).show();
+                return true;
+            });
             mediaPlayer.setOnPreparedListener(mp -> {
+                mediaPrepared = true;
                 float vol = reviewMuted ? 0f : 1f;
                 mp.setVolume(vol, vol);
-                mp.start();
+                if (!isPaused) {
+                    mp.start();
+                }
             });
             mediaPlayer.prepareAsync();
         } catch (Exception e) {
+            releaseMediaPlayer();
             Toast.makeText(this, "Could not preview video.", Toast.LENGTH_SHORT).show();
         }
     }
@@ -1221,19 +1264,28 @@ public class CampusCameraActivity extends AppCompatActivity {
     private void toggleReviewMute() {
         reviewMuted = !reviewMuted;
         muteBtn.setText(reviewMuted ? "🔇" : "🔊");
-        if (mediaPlayer != null) {
-            float vol = reviewMuted ? 0f : 1f;
-            mediaPlayer.setVolume(vol, vol);
+        if (mediaPlayer != null && mediaPrepared) {
+            try {
+                float vol = reviewMuted ? 0f : 1f;
+                mediaPlayer.setVolume(vol, vol);
+            } catch (Exception ignored) {}
         }
     }
 
     private void releaseMediaPlayer() {
+        mediaPrepared = false;
         if (mediaPlayer != null) {
             try {
                 if (mediaPlayer.isPlaying()) mediaPlayer.stop();
                 mediaPlayer.release();
             } catch (Exception ignored) {}
             mediaPlayer = null;
+        }
+        if (mediaSurface != null) {
+            try {
+                mediaSurface.release();
+            } catch (Exception ignored) {}
+            mediaSurface = null;
         }
     }
 
@@ -1269,6 +1321,7 @@ public class CampusCameraActivity extends AppCompatActivity {
 
     private void finishWithResult(boolean attachOnly) {
         if (capturedFile == null || !capturedFile.exists()) return;
+        deliveredResult = true;
         releaseMediaPlayer();
         Intent res = new Intent();
         res.putExtra(RESULT_FILE_PATH, capturedFile.getAbsolutePath());
@@ -1286,17 +1339,27 @@ public class CampusCameraActivity extends AppCompatActivity {
     @Override
     protected void onPause() {
         super.onPause();
+        isPaused = true;
         if (isRecording) stopVideoRecording();
-        if (mediaPlayer != null && mediaPlayer.isPlaying()) {
-            mediaPlayer.pause();
+        if (mediaPlayer != null && mediaPrepared) {
+            try {
+                if (mediaPlayer.isPlaying()) mediaPlayer.pause();
+            } catch (Exception ignored) {}
         }
     }
 
     @Override
     protected void onResume() {
         super.onResume();
-        if (mediaPlayer != null && reviewContainer.getVisibility() == View.VISIBLE) {
-            mediaPlayer.start();
+        isPaused = false;
+        if (capturedFile != null && capturedFile.exists() && reviewContainer.getVisibility() != View.VISIBLE) {
+            showReviewScreen();
+            return;
+        }
+        if (mediaPlayer != null && mediaPrepared && reviewContainer.getVisibility() == View.VISIBLE) {
+            try {
+                if (!mediaPlayer.isPlaying()) mediaPlayer.start();
+            } catch (Exception ignored) {}
         }
     }
 
@@ -1305,6 +1368,10 @@ public class CampusCameraActivity extends AppCompatActivity {
         super.onDestroy();
         mainHandler.removeCallbacksAndMessages(null);
         releaseMediaPlayer();
+        if (!deliveredResult && capturedFile != null && capturedFile.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            capturedFile.delete();
+        }
         if (cameraProvider != null) {
             cameraProvider.unbindAll();
         }

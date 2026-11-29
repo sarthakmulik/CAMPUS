@@ -9,8 +9,9 @@ import {
   type ReactNode,
 } from 'react'
 import { supabase, isSupabaseConfigured } from './supabase'
-import { publicWebOrigin } from '../platform/platform'
+import { isNativeApp, publicWebOrigin } from '../platform/platform'
 import { cleanupNativePushOnLogout } from '../platform/nativePush'
+import { disablePush as disableWebPush } from './webPush'
 import { applyNativeRefreshedTokens, clearNativeAuthSession, syncNativeAuthSession } from '../platform/nativeAuthSync'
 import { onAppResume } from '../platform/lifecycle'
 import * as db from './db'
@@ -36,9 +37,13 @@ const LOCAL_ONBOARDING_KEY = 'campus.onboarding'
 
 type LocalOnboarding = { step: number; done: boolean }
 
-function readLocalOnboarding(): LocalOnboarding {
+function localOnboardingKey(userId?: string | null): string {
+  return userId ? `${LOCAL_ONBOARDING_KEY}.${userId}` : LOCAL_ONBOARDING_KEY
+}
+
+function readLocalOnboarding(userId?: string | null): LocalOnboarding {
   try {
-    const raw = window.localStorage.getItem(LOCAL_ONBOARDING_KEY)
+    const raw = window.localStorage.getItem(localOnboardingKey(userId))
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<LocalOnboarding>
       return { step: Number(parsed.step) || 0, done: Boolean(parsed.done) }
@@ -49,9 +54,9 @@ function readLocalOnboarding(): LocalOnboarding {
   return { step: 0, done: false }
 }
 
-function writeLocalOnboarding(next: LocalOnboarding): void {
+function writeLocalOnboarding(next: LocalOnboarding, userId?: string | null): void {
   try {
-    window.localStorage.setItem(LOCAL_ONBOARDING_KEY, JSON.stringify(next))
+    window.localStorage.setItem(localOnboardingKey(userId), JSON.stringify(next))
   } catch {
     /* storage blocked */
   }
@@ -123,6 +128,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [gateInfo, setGateInfo] = useState<GateInfo>(null)
   /** The last signed-in id, so a session expiry can clear that user's cache. */
   const lastUserId = useRef<string | null>(null)
+  /** Monotonic counter invalidating stale in-flight loadMember calls on signOut/switch. */
+  const memberSeq = useRef(0)
+  const profileNameRef = useRef<string | null>(null)
+  profileNameRef.current = profile?.display_name ?? null
 
   const notify = useCallback((message: string) => {
     setNotice(message)
@@ -137,8 +146,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (results[2].status === 'fulfilled') setClubs(results[2].value)
   }, [])
 
-  const computeStatus = useCallback((row: db.Profile | null, currentCaps: db.Caps): AccountStatus => {
-    const local = readLocalOnboarding()
+  const computeStatus = useCallback((row: db.Profile | null, currentCaps: db.Caps, uid?: string | null): AccountStatus => {
+    const local = readLocalOnboarding(uid ?? row?.id ?? lastUserId.current)
     // Without the migration columns the completion flag only lives on this
     // device, so a cleared/new device would replay the wizard. Fall back to
     // "this profile already declared its identity" (username + college).
@@ -155,7 +164,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const loadMember = useCallback(
-    async (nextUser: AuthUser) => {
+    async (nextUser: AuthUser, session?: import('@supabase/supabase-js').Session | null) => {
+      const seq = ++memberSeq.current
+      const previous = lastUserId.current
+      if (previous && previous !== nextUser.id) {
+        void db.clearUserCaches(previous)
+      }
       setProfileError(null)
       lastUserId.current = nextUser.id
       db.setCacheScope(nextUser.id)
@@ -170,21 +184,26 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (cachedCaps) setCaps(cachedCaps)
       if (cachedProfile) {
         setProfile(cachedProfile)
-        setStatus(computeStatus(cachedProfile, nextCaps))
+        setStatus(computeStatus(cachedProfile, nextCaps, nextUser.id))
       }
 
       try {
         nextCaps = await db.probeCaps()
+        if (seq !== memberSeq.current) return
         setCaps(nextCaps)
       } catch {
+        if (seq !== memberSeq.current) return
         setCaps(db.EMPTY_CAPS)
       }
       void refreshDirectory()
       try {
         const row = await db.ensureProfile(nextUser)
+        if (seq !== memberSeq.current) return
         setProfile(row)
-        setStatus(computeStatus(row, nextCaps))
+        setStatus(computeStatus(row, nextCaps, nextUser.id))
+        if (session) syncNativeAuthSession(session, row?.display_name ?? null)
       } catch (error) {
+        if (seq !== memberSeq.current) return
         setProfile(null)
         setProfileError(db.friendlyMessage(error))
         setStatus('onboarding')
@@ -204,11 +223,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
       // Support the email confirmation redirect (?code=... PKCE flow).
       try {
-        const params = new URLSearchParams(window.location.search)
-        const code = params.get('code')
+        const url = new URL(window.location.href)
+        const code = url.searchParams.get('code')
         if (code) {
           await supabase.auth.exchangeCodeForSession(code)
-          window.history.replaceState({}, document.title, window.location.pathname)
+          url.searchParams.delete('code')
+          window.history.replaceState({}, document.title, url.pathname + url.search + url.hash)
         }
       } catch {
         /* link may already have been used */
@@ -217,13 +237,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       await applyNativeRefreshedTokens()
       const { data } = await supabase.auth.getSession()
       if (cancelled) return
-      syncNativeAuthSession(data.session, profile?.display_name ?? null)
+      syncNativeAuthSession(data.session, profileNameRef.current)
       const sessionUser = data.session?.user
         ? { id: data.session.user.id, email: data.session.user.email }
         : null
       setUser(sessionUser)
       if (sessionUser) {
-        await loadMember(sessionUser)
+        await loadMember(sessionUser, data.session)
       } else {
         db.setCacheScope(null)
         setStatus('visitor')
@@ -233,13 +253,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     void boot()
 
-    const listener = supabase?.auth.onAuthStateChange((_event, session) => {
-      syncNativeAuthSession(session, profile?.display_name ?? null)
+    const listener = supabase?.auth.onAuthStateChange((event, session) => {
+      // boot() owns the initial getSession() + loadMember() pass.
+      if (event === 'INITIAL_SESSION') return
+      syncNativeAuthSession(session, profileNameRef.current)
       const nextUser = session?.user ? { id: session.user.id, email: session.user.email } : null
       setUser(nextUser)
       if (nextUser) {
-        void loadMember(nextUser)
+        void loadMember(nextUser, session)
       } else {
+        memberSeq.current += 1
         const previous = lastUserId.current
         lastUserId.current = null
         db.setCacheScope(null)
@@ -254,7 +277,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         await applyNativeRefreshedTokens()
         if (!supabase) return
         const { data } = await supabase.auth.getSession()
-        if (data.session) syncNativeAuthSession(data.session)
+        if (data.session) syncNativeAuthSession(data.session, profileNameRef.current)
       })()
     })
 
@@ -286,8 +309,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   )
 
   const signOut = useCallback(async () => {
+    memberSeq.current += 1
     // remove this device's push registration while the RPC is still authenticated
-    await cleanupNativePushOnLogout()
+    await Promise.all([
+      cleanupNativePushOnLogout(),
+      !isNativeApp ? disableWebPush().catch(() => undefined) : Promise.resolve(),
+    ])
     clearNativeAuthSession()
     const previous = lastUserId.current
     lastUserId.current = null
@@ -327,13 +354,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (merged) setProfile(merged)
         // Profile changes can change the account state itself — finishing
         // onboarding must move the member from the wizard into the app.
-        setStatus(computeStatus(merged, caps))
+        setStatus(computeStatus(merged, caps, user.id))
         if (patch.onboarding_step !== undefined) {
-          const local = readLocalOnboarding()
-          writeLocalOnboarding({ step: patch.onboarding_step, done: local.done })
+          const local = readLocalOnboarding(user.id)
+          writeLocalOnboarding({ step: patch.onboarding_step, done: local.done }, user.id)
           setStepState(patch.onboarding_step)
         }
-        if (patch.onboarding_completed_at) writeLocalOnboarding({ step: 6, done: true })
+        if (patch.onboarding_completed_at) writeLocalOnboarding({ step: 6, done: true }, user.id)
         return null
       } catch (error) {
         return db.friendlyMessage(error)
@@ -345,8 +372,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const setStep = useCallback(
     (next: number) => {
       setStepState(next)
-      const local = readLocalOnboarding()
-      writeLocalOnboarding({ step: next, done: local.done })
+      const uid = user?.id ?? lastUserId.current
+      const local = readLocalOnboarding(uid)
+      writeLocalOnboarding({ step: next, done: local.done }, uid)
       if (user && caps.profileExtras) void db.saveProfile(user.id, { onboarding_step: next }, caps).catch(() => undefined)
     },
     [user, caps],
@@ -359,7 +387,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       db.writeCachedProfile(user.id, row)
       setProfile(row)
       setProfileError(null)
-      setStatus(computeStatus(row, caps))
+      setStatus(computeStatus(row, caps, user.id))
     } catch (error) {
       setProfileError(db.friendlyMessage(error))
     }

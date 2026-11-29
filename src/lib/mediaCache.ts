@@ -111,7 +111,14 @@ async function prune(): Promise<void> {
     const cache = await caches.open(CACHE_NAME)
     await Promise.all(doomed.map(path => cache.delete(cacheRequest(path)).catch(() => false)))
   } catch { /* ignore */ }
-  for (const path of doomed) delete idx[path]
+  for (const path of doomed) {
+    delete idx[path]
+    const hot = memory.get(path)
+    if (hot) {
+      memory.delete(path)
+      try { URL.revokeObjectURL(hot) } catch { /* ignore */ }
+    }
+  }
   saveIndex()
 }
 
@@ -217,6 +224,10 @@ export function prefetchPublicImages(urls: Array<string | null | undefined>, lim
 
 /** Drop every cached image (settings / storage pressure). */
 export async function clearMediaCache(): Promise<void> {
+  if (saveTimer) {
+    window.clearTimeout(saveTimer)
+    saveTimer = undefined
+  }
   for (const url of memory.values()) {
     try { URL.revokeObjectURL(url) } catch { /* ignore */ }
   }
