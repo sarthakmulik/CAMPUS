@@ -11,6 +11,7 @@ import RichText from './RichText'
 import ReportDialog, { type ReportTarget } from './ReportDialog'
 import ChatSharedCard from './chat/ChatSharedCard'
 import { useMenuDismiss } from '../lib/menuDismiss'
+import { tapHaptic } from '../platform/haptics'
 import { onAppResume } from '../platform/lifecycle'
 
 type Identity = { id: string; name: string; username: string; initials: string }
@@ -79,6 +80,11 @@ export default function CommunityChat({ communityId, identity, isModerator, noti
 
   const [menuFor, setMenuFor] = useState<string | null>(null)
   const [pickerFor, setPickerFor] = useState<string | null>(null)
+  const [ccSwipe, setCcSwipe] = useState<{ id: string; dx: number } | null>(null)
+  const [ccPressingId, setCcPressingId] = useState<string | null>(null)
+  const ccTouchRef = useRef<{ id: string | null; timer: number | null; moved: boolean; armed: boolean; x: number; y: number }>({
+    id: null, timer: null, moved: false, armed: false, x: 0, y: 0,
+  })
 
   const [mentionQuery, setMentionQuery] = useState<string | null>(null)
   const [mentionTargets, setMentionTargets] = useState<db.MentionTarget[]>([])
@@ -827,6 +833,61 @@ export default function CommunityChat({ communityId, identity, isModerator, noti
 
     const resolveUrl = (att: ChatAttachment): string | null => attachmentUrls[att.path] ?? null
 
+    const swipingDx = ccSwipe?.id === message.id ? ccSwipe.dx : 0
+    const startCcTouch = (event: React.TouchEvent) => {
+      if (deleted) return
+      setCcPressingId(message.id)
+      if (ccTouchRef.current.timer) window.clearTimeout(ccTouchRef.current.timer)
+      const t = event.touches[0]
+      ccTouchRef.current = {
+        id: message.id, timer: null, moved: false, armed: false,
+        x: t?.clientX ?? 0, y: t?.clientY ?? 0,
+      }
+      ccTouchRef.current.timer = window.setTimeout(() => {
+        if (!ccTouchRef.current.moved) {
+          setCcPressingId(null)
+          tapHaptic(14)
+          setPickerFor(null)
+          setMenuFor(message.id)
+        }
+      }, 420)
+    }
+    const moveCcTouch = (event: React.TouchEvent) => {
+      if (deleted || ccTouchRef.current.id !== message.id) return
+      const t = event.touches[0]
+      if (!t) return
+      const dx = t.clientX - ccTouchRef.current.x
+      const dy = t.clientY - ccTouchRef.current.y
+      if (Math.abs(dx) + Math.abs(dy) > 9) {
+        setCcPressingId(null)
+        if (ccTouchRef.current.timer) { window.clearTimeout(ccTouchRef.current.timer); ccTouchRef.current.timer = null }
+        ccTouchRef.current.moved = true
+      }
+      if (dx > 10 && Math.abs(dx) > Math.abs(dy) * 1.35) {
+        const raw = dx - 10
+        const damped = raw <= 44 ? raw : 44 + (raw - 44) * 0.35
+        const clamped = Math.min(72, Math.round(damped * 10) / 10)
+        if (clamped >= 42 && !ccTouchRef.current.armed) {
+          ccTouchRef.current.armed = true
+          tapHaptic(8)
+        } else if (clamped < 40) {
+          ccTouchRef.current.armed = false
+        }
+        setCcSwipe({ id: message.id, dx: clamped })
+      }
+    }
+    const endCcTouch = () => {
+      setCcPressingId(cur => (cur === message.id ? null : cur))
+      if (ccTouchRef.current.timer) { window.clearTimeout(ccTouchRef.current.timer); ccTouchRef.current.timer = null }
+      if (!deleted && ccSwipe?.id === message.id && ccSwipe.dx >= 42) {
+        setReplyTo(message)
+        setEditing(null)
+        setMenuFor(null)
+        requestAnimationFrame(() => inputRef.current?.focus())
+      }
+      if (ccSwipe?.id === message.id) setCcSwipe(null)
+    }
+
     return (
       <div
         key={message.id}
@@ -836,8 +897,27 @@ export default function CommunityChat({ communityId, identity, isModerator, noti
           mine ? 'mine' : 'theirs',
           grouped ? 'grouped' : '',
           highlightId === message.id ? 'flash' : '',
+          swipingDx > 0 ? 'swiping-reply' : '',
+          ccPressingId === message.id ? 'pressing' : '',
         ].filter(Boolean).join(' ')}
+        style={swipingDx > 0 ? { transform: `translate3d(${swipingDx}px, 0, 0)` } : undefined}
+        onTouchStart={startCcTouch}
+        onTouchMove={moveCcTouch}
+        onTouchEnd={endCcTouch}
+        onTouchCancel={endCcTouch}
       >
+        {swipingDx > 6 && (
+          <span
+            className={`chat-swipe-reply-badge${swipingDx >= 42 ? ' armed' : ''}`}
+            style={{
+              opacity: Math.min(1, swipingDx / 36),
+              transform: `translateY(-50%) scale(${Math.min(1, 0.55 + (swipingDx / 44) * 0.45)})`,
+            }}
+            aria-hidden="true"
+          >
+            <CornerUpLeft size={13}/>
+          </span>
+        )}
         {!mine && (
           <span className="avatar small" title={message.senderName}>
             {message.senderAvatarUrl
@@ -920,6 +1000,15 @@ export default function CommunityChat({ communityId, identity, isModerator, noti
                 <small title={new Date(message.createdAt).toLocaleString()}>
                   {relativeTime(message.createdAt)}{message.editedAt ? ' · edited' : ''}{message.pinnedAt ? ' · pinned' : ''}
                 </small>
+                {!threadRoot && message.replyCount > 0 && (
+                  <button
+                    type="button"
+                    className="cc-thread-pill"
+                    onClick={event => { event.stopPropagation(); void openThread(message) }}
+                  >
+                    <MessageSquare size={11}/> {message.replyCount} {message.replyCount === 1 ? 'reply' : 'replies'}
+                  </button>
+                )}
               </div>
 
               {reactionRows.length > 0 && (
@@ -939,6 +1028,21 @@ export default function CommunityChat({ communityId, identity, isModerator, noti
 
               {menuOpen && (
                 <div className="chat-msg-menu" role="menu">
+                  <button type="button" role="menuitem" onClick={() => {
+                    setReplyTo(message); setEditing(null); setMenuFor(null)
+                    requestAnimationFrame(() => inputRef.current?.focus())
+                  }}><Reply size={13}/> Reply</button>
+                  <button type="button" role="menuitem" onClick={() => {
+                    setMenuFor(null); setPickerFor(message.id)
+                  }}><SmilePlus size={13}/> React</button>
+                  {message.body && (
+                    <button type="button" role="menuitem" onClick={() => {
+                      setMenuFor(null)
+                      void navigator.clipboard.writeText(message.body)
+                        .then(() => notify('Message text copied.'))
+                        .catch(() => notify('Your browser blocked copying — select the text instead.'))
+                    }}><FileText size={13}/> Copy text</button>
+                  )}
                   {canEdit && (
                     <button type="button" role="menuitem" onClick={() => {
                       setEditing(message); setDraft(message.body); setReplyTo(null)
@@ -1030,7 +1134,7 @@ export default function CommunityChat({ communityId, identity, isModerator, noti
   }
 
   return (
-    <section className="community-chat cc-root" aria-label="Community chat">
+    <section className="community-chat cc-root" aria-label="Community chat" data-no-page-swipe="true">
       <header className="cc-head">
         <button className="cc-head-btn" aria-label="Search this community chat"
           aria-expanded={searchOpen}

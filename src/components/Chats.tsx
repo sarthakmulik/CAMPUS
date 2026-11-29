@@ -2491,7 +2491,10 @@ function BubbleRow({
   onOpenShared: (message: ChatMessage) => void
 }) {
   const rowRef = useRef<HTMLDivElement | null>(null)
-  const longPress = useRef<{ timer: number | null; moved: boolean; x: number; y: number }>({ timer: null, moved: false, x: 0, y: 0 })
+  const stackRef = useRef<HTMLDivElement | null>(null)
+  const longPress = useRef<{ timer: number | null; moved: boolean; armed: boolean; x: number; y: number }>({
+    timer: null, moved: false, armed: false, x: 0, y: 0,
+  })
   const lastTapMs = useRef(0)
 
   /* this row scrolls itself into view when a search hit / quote targets it */
@@ -2509,40 +2512,62 @@ function BubbleRow({
   const rowMenuOpen = actionsFor === message.id || pickerFor === message.id
   useMenuDismiss(rowMenuOpen, onMenuClose, () => [rowRef.current])
 
-  /* viewport-anchored popup: pinned to the ⋯ trigger, flipped when the row sits
-     near the bottom edge and clamped so it can never leave the viewport */
+  /* viewport-anchored popup: pinned to the ⋯ trigger when visible on desktop,
+     or to the message bubble stack on touch/Android where ⋯ is hidden */
   useLayoutEffect(() => {
     if (!rowMenuOpen) { setMenuAnchor(null); return }
-    const triggerRect = triggerRef.current?.getBoundingClientRect() ?? rowRef.current?.getBoundingClientRect()
-    if (!triggerRect) return
+    const triggerBox = triggerRef.current?.getBoundingClientRect()
+    const hasVisibleTrigger = Boolean(triggerBox && triggerBox.width > 0 && triggerBox.height > 0)
+    const anchorRect = hasVisibleTrigger
+      ? triggerBox!
+      : (stackRef.current?.getBoundingClientRect() ?? rowRef.current?.getBoundingClientRect())
+    if (!anchorRect) return
     const vw = window.innerWidth
     const vh = window.innerHeight
-    const guessedWidth = pickerFor === message.id ? 300 : 156
-    let left = Math.min(Math.max(triggerRect.left - 4, 8), vw - guessedWidth - 8)
-    let top = triggerRect.bottom + 4
+    const guessedWidth = pickerFor === message.id ? 300 : 164
+    let left = hasVisibleTrigger
+      ? Math.min(Math.max(anchorRect.left - 4, 8), vw - guessedWidth - 8)
+      : mine
+        ? Math.max(8, Math.min(anchorRect.right - guessedWidth, vw - guessedWidth - 8))
+        : Math.min(Math.max(anchorRect.left, 8), vw - guessedWidth - 8)
+    let top = anchorRect.bottom + 6
     /* refine with the real rendered menu before the browser paints */
     const measured = menuElRef.current?.getBoundingClientRect()
     if (measured && measured.height > 0) {
-      if (top + measured.height > vh - 8) top = Math.max(8, triggerRect.top - measured.height - 4)
-      if (left + measured.width > vw - 8) left = Math.max(8, vw - 8 - measured.width)
+      if (top + measured.height > vh - 12) top = Math.max(12, anchorRect.top - measured.height - 6)
+      if (!hasVisibleTrigger && mine) {
+        left = Math.max(8, Math.min(anchorRect.right - measured.width, vw - measured.width - 8))
+      } else if (left + measured.width > vw - 8) {
+        left = Math.max(8, vw - 8 - measured.width)
+      }
     }
     const next = { left: Math.round(left), top: Math.round(top) }
     setMenuAnchor(current => (current && current.left === next.left && current.top === next.top ? current : next))
   }, [rowMenuOpen, pickerFor, message.id, mine])
 
+  const [pressing, setPressing] = useState(false)
   const startLongPress = (event: React.TouchEvent) => {
     if (system) return
-    longPress.current = { timer: null, moved: false, x: event.touches[0]?.clientX ?? 0, y: event.touches[0]?.clientY ?? 0 }
+    setPressing(true)
+    longPress.current = {
+      timer: null, moved: false, armed: false,
+      x: event.touches[0]?.clientX ?? 0,
+      y: event.touches[0]?.clientY ?? 0,
+    }
     longPress.current.timer = window.setTimeout(() => {
-      if (!longPress.current.moved) onOpenContextMenu(message.id)
-    }, 480)
+      if (!longPress.current.moved) {
+        setPressing(false)
+        tapHaptic(14)
+        onOpenContextMenu(message.id)
+      }
+    }, 420)
   }
   const [swipeDx, setSwipeDx] = useState(0)
   const [openingOnce, setOpeningOnce] = useState<string | null>(null)
   const cancelLongPress = () => {
+    setPressing(false)
     if (longPress.current.timer) { window.clearTimeout(longPress.current.timer); longPress.current.timer = null }
-    if (!system && !message.deletedAt && swipeDx >= 46) {
-      tapHaptic(8)
+    if (!system && !message.deletedAt && swipeDx >= 42) {
       onReply(message)
     }
     if (swipeDx !== 0) setSwipeDx(0)
@@ -2552,13 +2577,23 @@ function BubbleRow({
     if (!touch) return
     const dx = touch.clientX - longPress.current.x
     const dy = touch.clientY - longPress.current.y
-    if (Math.abs(dx) + Math.abs(dy) > 10) {
+    if (Math.abs(dx) + Math.abs(dy) > 9) {
+      setPressing(false)
       if (longPress.current.timer) { window.clearTimeout(longPress.current.timer); longPress.current.timer = null }
       longPress.current.moved = true
     }
-    // Swipe right on a bubble -> reply gesture
-    if (!system && !message.deletedAt && dx > 12 && Math.abs(dx) > Math.abs(dy) * 1.4) {
-      setSwipeDx(Math.min(60, dx - 12))
+    // 1:1 swipe-right reply gesture with smooth rubber-band resistance past 44px
+    if (!system && !message.deletedAt && dx > 10 && Math.abs(dx) > Math.abs(dy) * 1.35) {
+      const raw = dx - 10
+      const damped = raw <= 44 ? raw : 44 + (raw - 44) * 0.35
+      const clamped = Math.min(72, Math.round(damped * 10) / 10)
+      if (clamped >= 42 && !longPress.current.armed) {
+        longPress.current.armed = true
+        tapHaptic(8)
+      } else if (clamped < 40) {
+        longPress.current.armed = false
+      }
+      setSwipeDx(clamped)
     }
   }
 
@@ -2589,15 +2624,22 @@ function BubbleRow({
   return (
     <div
       ref={rowRef}
-      className={`chat-bubble-row ${mine ? 'mine' : 'theirs'} ${highlightId === message.id ? 'highlighted' : ''}${swipeDx > 0 ? ' swiping-reply' : ''}`}
-      style={swipeDx > 0 ? { transform: `translateX(${swipeDx}px)` } : undefined}
+      className={`chat-bubble-row ${mine ? 'mine' : 'theirs'} ${highlightId === message.id ? 'highlighted' : ''}${swipeDx > 0 ? ' swiping-reply' : ''}${pressing ? ' pressing' : ''}`}
+      style={swipeDx > 0 ? { transform: `translate3d(${swipeDx}px, 0, 0)` } : undefined}
       onTouchStart={startLongPress}
       onTouchMove={onTouchMove}
       onTouchEnd={cancelLongPress}
       onTouchCancel={cancelLongPress}
     >
-      {swipeDx >= 26 && (
-        <span className="chat-swipe-reply-badge" aria-hidden="true">
+      {swipeDx > 6 && (
+        <span
+          className={`chat-swipe-reply-badge${swipeDx >= 42 ? ' armed' : ''}`}
+          style={{
+            opacity: Math.min(1, swipeDx / 36),
+            transform: `translateY(-50%) scale(${Math.min(1, 0.55 + (swipeDx / 44) * 0.45)})`,
+          }}
+          aria-hidden="true"
+        >
           <CornerUpLeft size={13} />
         </span>
       )}
@@ -2644,7 +2686,7 @@ function BubbleRow({
         </div>
       )}
 
-      <div className="chat-msg-stack">
+      <div className="chat-msg-stack" ref={stackRef}>
         {isGroup && !mine && <small className="chat-sender">{message.senderName}</small>}
 
         {quote && (

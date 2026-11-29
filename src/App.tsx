@@ -200,7 +200,7 @@ const scaffoldNav = allNav.filter(label => !['Home', 'Discover', 'Search', 'Safe
 const swipeOwnedSelector =
   'input, textarea, select, [contenteditable="true"], .overlay, .bottom-sheet, .post-menu, .reel-more-pop, ' +
   '.carousel, .carousel-track, .carousel-dots, .picker-thumb, .mobile-bottom-nav, .feed-tabs, ' +
-  '.chats-filters, .chat-thread-pane, .pulse-deck2, [role="tablist"], [data-no-page-swipe]'
+  '.chats-filters, .chat-thread-pane, .cc-stage, .community-chat, .pulse-deck2, [role="tablist"], [data-no-page-swipe]'
 
 const localSwipeOwner = (target: EventTarget | null, boundary?: HTMLElement | null): Element | null => {
   const element = target as Element | null

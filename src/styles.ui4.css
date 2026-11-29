@@ -2971,21 +2971,29 @@ img.avatar {
 }
 
 .chat-bubble-row.swiping-reply {
-  transition: none;
+  transition: none !important;
+  will-change: transform;
 }
 .chat-swipe-reply-badge {
   position: absolute;
-  left: -28px;
+  left: -30px;
   top: 50%;
   transform: translateY(-50%);
-  width: 24px;
-  height: 24px;
+  width: 26px;
+  height: 26px;
   border-radius: 50%;
-  background: var(--brand, #6654f5);
-  color: #fff;
+  background: rgba(102, 84, 245, 0.2);
+  color: var(--brand, #6654f5);
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  pointer-events: none;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+.chat-swipe-reply-badge.armed {
+  background: var(--brand, #6654f5);
+  color: #fff;
+  box-shadow: 0 4px 12px rgba(102, 84, 245, 0.36);
 }
 
 
@@ -3383,7 +3391,10 @@ html.native-app .chat-compose,
 html.native-app .college-pill,
 html.native-app .event-datechip,
 html.native-app .mk-save,
-html.native-app .modal-backdrop {
+html.native-app .modal-backdrop,
+html.native-app .chat-drop-veil,
+html.native-app .chat-lightbox-btn,
+html.native-app .cc-thread-head {
   -webkit-backdrop-filter: none !important;
   backdrop-filter: none !important;
 }
@@ -3413,12 +3424,161 @@ html.native-app .conf-list {
   overflow-anchor: none;
 }
 
+html.native-app .main-column,
+html.native-app .chat-scroll,
+html.native-app .cc-scroll,
+html.native-app .reels-stage,
+html.native-app .sheet-card,
+html.native-app .modal-card,
+html.native-app .events-filter-sheet {
+  overscroll-behavior-y: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
 html.native-app .post-card,
 html.native-app .feed-card,
 html.native-app .chat-row,
-html.native-app .dm-bubble {
+html.native-app .chat-bubble-row,
+html.native-app .dpost,
+html.native-app .mk-card,
+html.native-app .event-card,
+html.native-app .community-card {
   contain: layout style;
   overflow-anchor: none;
+}
+
+/* Android Chats: swipe-to-reply + long-press replace three-dots clutter and
+   prevent browser copy-selection handles from hijacking press-and-hold gestures. */
+html.native-app .chat-msg-actions,
+html.native-app .cc-actions {
+  display: none !important;
+}
+
+html.native-app .chat-bubble-row,
+html.native-app .chat-bubble,
+html.native-app .mobile-bottom-nav,
+html.native-app .mobile-header,
+html.native-app .feed-tabs {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+
+html.native-app .chat-bubble-row.pressing .chat-bubble {
+  transform: scale(0.975);
+  transition: transform 110ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+html.native-app .chat-bubble {
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+html.native-app .chat-msg-menu,
+html.native-app .cc-reaction-picker {
+  padding: 6px;
+  border-radius: 16px;
+  box-shadow: 0 14px 36px rgba(15, 23, 42, 0.24);
+  transform-origin: top center;
+  animation: campus-pop-in 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+html.native-app .chat-msg-menu button {
+  min-height: 40px;
+  padding: 8px 12px;
+  font-size: 13px;
+  font-weight: 550;
+  border-radius: 11px;
+}
+
+@media (prefers-color-scheme: dark) {
+  html.native-app .chat-msg-menu,
+  html.native-app .cc-reaction-picker {
+    box-shadow: 0 16px 40px rgba(0, 0, 0, 0.56);
+    border-color: rgba(148, 163, 184, 0.2);
+  }
+}
+
+.cc-thread-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 0;
+  background: rgba(102, 84, 245, 0.14);
+  color: inherit;
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 650;
+  margin-left: 6px;
+  cursor: pointer;
+}
+.chat-bubble.mine .cc-thread-pill {
+  background: rgba(255, 255, 255, 0.2);
+  color: #fff;
+}
+
+/* Constrain rich chat media cleanly on narrow Android screens */
+@media (max-width: 650px) {
+  .chat-att-video,
+  .chat-att-grid,
+  .chat-voice {
+    max-width: 100%;
+  }
+  .chat-msg-menu button {
+    min-height: 40px;
+    padding: 8px 12px;
+    font-size: 13px;
+  }
+  .overlay > .sheet-card,
+  .events-filter-sheet,
+  .comments-sheet {
+    padding-bottom: max(18px, var(--safe-inset-bottom));
+  }
+}
+
+/* Immediate pointer-down tactile feedback across all Android surfaces */
+@media (prefers-reduced-motion: no-preference) {
+  html.native-app .mobile-bottom-nav button,
+  html.native-app .feed-tabs button,
+  html.native-app .chat-row,
+  html.native-app .post-actions button,
+  html.native-app .dpost,
+  html.native-app .event-card,
+  html.native-app .mk-card,
+  html.native-app .reel-rail-item button,
+  html.native-app .media-pick-btn,
+  html.native-app .chat-msg-menu button,
+  html.native-app .feature-card {
+    transition: transform 95ms ease-out;
+  }
+  html.native-app .mobile-bottom-nav button:active,
+  html.native-app .post-actions button:active,
+  html.native-app .reel-rail-item button:active,
+  html.native-app .media-pick-btn:active,
+  html.native-app .chat-msg-menu button:active {
+    transform: scale(0.95);
+  }
+  html.native-app .feed-tabs button:active,
+  html.native-app .chat-row:active,
+  html.native-app .dpost:active,
+  html.native-app .event-card:active,
+  html.native-app .mk-card:active,
+  html.native-app .feature-card:active {
+    transform: scale(0.985);
+  }
+}
+
+@keyframes campus-pop-in {
+  from { opacity: 0; transform: scale(0.94); }
+  to { opacity: 1; transform: scale(1); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html.native-app *,
+  .chat-bubble-row {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
 }
 
 /* Composer Camera + Gallery dual picker buttons */

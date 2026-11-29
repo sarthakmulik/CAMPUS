@@ -3818,7 +3818,7 @@
   }
   .chat-thread-pane.open { transform: translateX(0); }
   .chat-back { display: inline-flex; }
-  .chat-bubble-row { max-width: 86%; }
+  .chat-bubble-row { max-width: 88%; }
   .chat-day-start { margin-top: 12px; }
   .chat-scroll { padding-bottom: 14px; }
 }
@@ -4346,8 +4346,13 @@
 .reel-author-link.reel-author-name { font-weight: 700; text-align: left; }
 .reel-author-link:hover { text-decoration: underline; }
 
-/* ---- Instagram message actions: hover ⋯, Edit / Unsend, tombstones ----- */
-.chat-bubble-row { position: relative; align-items: center; }
+/* ---- Instagram message actions: hover ⋯ on desktop, swipe/long-press on touch ---- */
+.chat-bubble-row {
+  position: relative;
+  align-items: center;
+  touch-action: pan-y;
+  transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
 .chat-msg-actions {
   flex: none;
   display: inline-flex;
@@ -4364,7 +4369,9 @@
   cursor: pointer;
 }
 .chat-bubble-row:hover .chat-msg-actions { visibility: visible; }
-@media (hover: none) { .chat-msg-actions { visibility: visible; opacity: .75; } }
+@media (hover: none) {
+  .chat-msg-actions { display: none; }
+}
 .chat-msg-actions:hover { background: var(--soft); color: var(--muted); }
 /* JS-anchored message menus: fixed to the viewport at open time — below the
    ⋯ trigger by default, flipped above when the row sits near the bottom edge
