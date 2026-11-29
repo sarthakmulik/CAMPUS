@@ -1710,66 +1710,7 @@ textarea:disabled {
 @keyframes pulse-skel-shimmer { from { background-position: 180% 0 } to { background-position: -80% 0 } }
 .pulse-skel-card { gap: 12px }
 
-/* staff console — pulse tab additions */
-.pulse-config-grid { display: flex; flex-direction: column; gap: 6px }
-.pulse-config-row {
-  display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: center;
-  padding: 6px 0; border-bottom: 1px solid var(--line);
-}
-.pulse-config-row span { font-size: var(--fs-micro); color: var(--ink-secondary) }
-.pulse-config-controls { display: inline-flex; gap: 6px; align-items: center }
-.pulse-config-controls input {
-  width: 90px; padding: 9px 9px;   /* ~35px tall: a real form field on touch */
-  border: 1px solid var(--line-strong); border-radius: 8px;
-  background: var(--surface); color: var(--ink);
-  font-size: 13px;
-}
-/* pulse 2.0 — AI generation card controls */
-.pulse-ai-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center }
-.pulse-ai-row input {
-  flex: 1 1 220px; min-width: 0;
-  padding: 9px 9px;
-  border: 1px solid var(--line-strong); border-radius: 8px;
-  background: var(--surface); color: var(--ink);
-  font-size: 13px;
-}
-.pulse-ai-row input.pulse-ai-num { flex: 0 1 84px }
-.pulse-ai-row select {
-  padding: 9px 8px; min-height: 44px;   /* 44: minimum comfortable touch target */
-  border: 1px solid var(--line-strong); border-radius: 8px;
-  background: var(--surface); color: var(--ink);
-  font-size: 13px; max-width: 100%;
-}
-.staff-filter-row { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 }
-.staff-chip {
-  border: 1px solid var(--line-strong); background: var(--surface);
-  color: var(--ink-secondary); border-radius: 999px;
-  font-size: var(--fs-micro); font-weight: 600;
-  padding: 5px 11px; min-height: 36px; cursor: pointer;   /* 36: touch-friendly filter chip */
-}
-.staff-chip.selected { border-color: var(--brand); color: var(--brand-ink); background: var(--brand-soft) }
-.staff-status-select { display: inline-flex; gap: 4px }
-.staff-status-select button {
-  border: 1px solid var(--line-strong); background: var(--surface);
-  color: var(--ink-secondary); border-radius: 8px;
-  font-size: var(--fs-micro); font-weight: 700;
-  padding: 4px 8px; min-height: 36px; min-width: 38px; cursor: pointer;
-}
-.staff-status-select button:hover:not(:disabled) { border-color: var(--brand); color: var(--brand-ink) }
-.staff-status-select button.selected { border-color: var(--brand); color: var(--brand-ink); background: var(--brand-soft) }
-.staff-status-select button:disabled { opacity: .5; cursor: default }
-/* pulse 2.1 — autonomy toggles + manual push buttons */
-.pulse-autonomy-row { margin-top: 6px }
-.pulse-autonomy-toggle {
-  display: inline-flex; align-items: center; gap: 8px;
-  font-size: 12.5px; color: var(--ink-secondary);
-  min-height: 44px; cursor: pointer;   /* 44: minimum comfortable touch target */
-}
-.pulse-autonomy-toggle input { width: 17px; height: 17px; accent-color: var(--brand); cursor: pointer }
-.pulse-push-select { margin-left: 6px }
-.pulse-push-select button {
-  border-color: var(--brand); color: var(--brand-ink); background: var(--brand-soft)
-}
+/* (staff console & pulse admin rules live in styles.staff.css) */
 
 @media (max-width: 480px) {
   /* results restack on phones: label on its own line (no 80px truncate),
