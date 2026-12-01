@@ -1938,6 +1938,295 @@ textarea:disabled {
 .pulse-feedback-btn:active { transform: scale(.92) }
 .pulse-feedback-noted { margin: 2px 0 0 !important }
 
+/* ---- engagement + leaderboard HUD strip ---- */
+.pulse-engage-bar {
+  display: flex; flex-wrap: wrap; gap: 7px; align-items: center;
+  margin-top: 8px;
+}
+.pulse-engage-pill {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 6px 11px; border-radius: 999px;
+  font-size: 12px; color: var(--ink-secondary);
+  background: var(--surface-raised); border: 1px solid var(--line);
+}
+.pulse-engage-pill b { color: var(--ink-strong); font-weight: 700 }
+.pulse-engage-pill svg { color: var(--brand) }
+.pulse-engage-link {
+  cursor: pointer; min-height: 36px;
+  background: var(--brand-soft); border-color: color-mix(in srgb, var(--brand) 28%, transparent);
+  color: var(--brand-ink);
+  transition: transform .12s ease, border-color .14s ease, background-color .14s ease;
+}
+.pulse-engage-link b { color: var(--brand-ink) }
+.pulse-engage-link:hover { border-color: var(--brand) }
+.pulse-engage-link:active { transform: scale(.97) }
+
+/* ---- section header & tile XP pill ---- */
+.pulse-section-head { display: flex; align-items: center; justify-content: space-between; gap: 10px }
+.pulse-section-count {
+  font-size: 11px; font-weight: 700; color: var(--brand-ink);
+  background: var(--brand-soft); padding: 3px 9px; border-radius: 999px;
+}
+.pulse-quiz-pts {
+  position: absolute; top: 6px; right: 6px;
+  font-size: 10px; font-weight: 800; letter-spacing: .01em;
+  color: #fff; background: rgba(18, 24, 48, .66);
+  padding: 3px 7px; border-radius: 999px;
+  backdrop-filter: blur(6px);
+}
+
+/* ---- active quiz HUD, back & retry ---- */
+.pulse-quiz-topbar {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+}
+.pulse-quiz-back {
+  display: inline-flex; align-items: center; gap: 4px;
+  min-height: 36px; padding: 4px 10px 4px 7px;
+  border-radius: 999px; border: 1px solid var(--line);
+  background: var(--surface-raised); color: var(--ink-strong);
+  font-size: 12px; font-weight: 600; cursor: pointer;
+}
+.pulse-quiz-back:hover:not(:disabled) { border-color: var(--brand) }
+.pulse-quiz-catpill {
+  font-size: 12px; font-weight: 650; color: var(--ink-secondary);
+}
+.pulse-quiz-xp-tag {
+  font-size: 11px; font-weight: 700; color: var(--brand-ink);
+  background: var(--brand-soft); padding: 3px 8px; border-radius: 999px;
+}
+.pulse-option.picked {
+  border-color: var(--pt-ring, var(--brand));
+  background: var(--brand-soft);
+  color: var(--brand-ink); font-weight: 700;
+}
+.pulse-option-check { margin-left: auto; flex: none; color: var(--brand-ink) }
+.pulse-quiz-retry {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  padding: 10px 12px; border-radius: 12px;
+  background: rgba(235, 76, 137, .09); border: 1px solid rgba(235, 76, 137, .35);
+  color: var(--pink-ink); font-size: 12.5px;
+}
+
+/* ---- all caught up & completed quizzes shelf ---- */
+.pulse-quiz-caughtup {
+  display: flex; flex-direction: row; align-items: center; gap: 12px; flex-wrap: wrap;
+  padding: 16px;
+}
+.pulse-caughtup-icon { font-size: 28px; line-height: 1; flex: none }
+.pulse-quiz-caughtup > div { flex: 1; min-width: 180px }
+.pulse-quiz-caughtup b { display: block; font-size: var(--fs-body); color: var(--ink-strong) }
+.pulse-quiz-caughtup p { margin: 2px 0 0; font-size: var(--fs-small); color: var(--ink-secondary); line-height: 1.45 }
+.pulse-completed-shelf {
+  margin-top: 10px;
+  border: 1px solid var(--line); border-radius: 14px;
+  background: var(--surface); overflow: hidden;
+}
+.pulse-completed-toggle {
+  width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 11px 14px; min-height: 44px;
+  background: transparent; border: none; color: var(--ink-strong);
+  font-size: var(--fs-small); font-weight: 700; cursor: pointer;
+}
+.pulse-completed-toggle span { display: inline-flex; align-items: center; gap: 6px }
+.pulse-completed-toggle svg { transition: transform .2s ease; color: var(--ink-secondary) }
+.pulse-completed-toggle svg.open { transform: rotate(180deg) }
+.pulse-completed-list {
+  display: flex; flex-direction: column;
+  border-top: 1px solid var(--line);
+}
+.pulse-completed-row {
+  display: flex; align-items: center; gap: 11px; text-align: left;
+  padding: 10px 14px; min-height: 54px;
+  background: transparent; border: none; border-bottom: 1px solid var(--line);
+  cursor: pointer; transition: background-color .14s ease;
+}
+.pulse-completed-row:last-child { border-bottom: none }
+.pulse-completed-row:hover { background: var(--surface-raised) }
+.pulse-completed-badge {
+  width: 36px; height: 36px; border-radius: 10px; flex: none;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 19px; color: #fff;
+}
+.pulse-completed-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px }
+.pulse-completed-info b {
+  font-size: var(--fs-small); font-weight: 700; color: var(--ink-strong);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.pulse-completed-info small { font-size: 11.5px; color: var(--ink-secondary) }
+.pulse-completed-cta {
+  font-size: 11.5px; font-weight: 700; color: var(--brand-ink);
+  background: var(--brand-soft); padding: 5px 10px; border-radius: 999px; flex: none;
+}
+
+/* ---- result hero + XP pill + campus breakdown ---- */
+.pulse-result-hero { position: relative; overflow: hidden }
+.pulse-result-hero > :not(.pulse-topic-fx) { position: relative; z-index: 2 }
+.pulse-result-topic-badge {
+  font-size: 11px; font-weight: 700; letter-spacing: .02em;
+  background: rgba(255, 255, 255, .2); color: #fff;
+  padding: 3px 10px; border-radius: 999px; backdrop-filter: blur(6px);
+}
+.pulse-xp-toast {
+  display: inline-flex; align-items: center; gap: 5px;
+  margin-top: 4px; padding: 4px 11px; border-radius: 999px;
+  font-size: 12px; font-weight: 800; color: #1b2238;
+  background: #fde047; box-shadow: 0 3px 12px rgba(0, 0, 0, .2);
+}
+.pulse-xp-toast.subtle {
+  background: rgba(255, 255, 255, .2); color: #fff; font-weight: 650; box-shadow: none;
+}
+.pulse-result-dist {
+  display: flex; flex-direction: column; gap: 7px;
+  margin: 4px 4px 2px; padding: 11px 12px;
+  border-radius: 12px; background: var(--surface-raised); border: 1px solid var(--line);
+  text-align: left;
+}
+.pulse-dist-head {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  font-size: 12px; color: var(--ink-secondary);
+}
+.pulse-dist-head b { color: var(--brand-ink) }
+.pulse-dist-row {
+  display: grid; grid-template-columns: minmax(90px, 1.2fr) 1.5fr auto;
+  align-items: center; gap: 8px;
+}
+.pulse-dist-row.mine .pulse-dist-label { color: var(--brand-ink); font-weight: 700 }
+.pulse-dist-label {
+  font-size: 12px; color: var(--ink);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.pulse-dist-track {
+  height: 7px; border-radius: 999px; background: var(--line); overflow: hidden; display: block;
+}
+.pulse-dist-fill {
+  display: block; height: 100%; border-radius: 999px;
+  background: linear-gradient(90deg, var(--brand), var(--pink));
+}
+.pulse-dist-row.mine .pulse-dist-fill { background: var(--pt-ring, var(--brand)) }
+.pulse-dist-pct { font-size: 11.5px; color: var(--ink-secondary); font-variant-numeric: tabular-nums }
+.pulse-dist-pending { text-align: center; padding: 0 4px }
+
+/* ---- topic-specific quiz completion animations (GPU transform/opacity) ---- */
+.pulse-topic-fx {
+  position: absolute; inset: 0; pointer-events: none; overflow: hidden; z-index: 1;
+}
+.pulse-topic-fx-backdrop, .pulse-topic-fx-ring {
+  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+  border-radius: 999px; opacity: 0;
+}
+.pulse-topic-fx-ring {
+  width: 92px; height: 92px;
+  border: 2px solid rgba(255, 255, 255, .65);
+}
+.pulse-topic-particle {
+  position: absolute; left: 50%; top: 48%;
+  font-size: 19px; line-height: 1; opacity: 0;
+  will-change: transform, opacity;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .pulse-xp-toast { animation: pulse-xp-pop .48s var(--ease-out, ease-out) both .2s }
+  @keyframes pulse-xp-pop {
+    from { opacity: 0; transform: translateY(8px) scale(.85) }
+    to   { opacity: 1; transform: none }
+  }
+  .pulse-dist-fill { animation: pulse-bar-grow .6s var(--ease-out, ease-out) both .15s; transform-origin: left center }
+  @keyframes pulse-bar-grow { from { transform: scaleX(0) } to { transform: scaleX(1) } }
+
+  /* Ring pulse shared base */
+  .pulse-topic-fx-ring { animation: pulse-fx-ring 1.1s ease-out .06s both }
+  @keyframes pulse-fx-ring {
+    0%   { opacity: .8; transform: translate(-50%, -50%) scale(.4) }
+    100% { opacity: 0;  transform: translate(-50%, -50%) scale(2.4) }
+  }
+
+  /* 1. Burst (exams / sports) */
+  .fx-burst .pulse-topic-particle { animation: pulse-fx-burst var(--dur, 1.2s) cubic-bezier(.16,1,.3,1) var(--delay, 0ms) both }
+  @keyframes pulse-fx-burst {
+    0%   { opacity: 0; transform: translate(-50%, -50%) scale(.35) rotate(0deg) }
+    24%  { opacity: 1 }
+    100% { opacity: 0; transform: translate(calc(-50% + var(--tx)), calc(-50% + var(--ty))) scale(1.15) rotate(var(--rot)) }
+  }
+
+  /* 2. Confetti showcase (fests) */
+  .fx-confetti .pulse-topic-fx-backdrop {
+    width: 240px; height: 240px;
+    background: conic-gradient(from 0deg, rgba(255,255,255,.22), transparent 35%, rgba(255,255,255,.16) 60%, transparent 85%);
+    animation: pulse-fx-sweep 2.2s linear infinite;
+    opacity: .6;
+  }
+  @keyframes pulse-fx-sweep {
+    from { transform: translate(-50%, -50%) rotate(0deg) }
+    to   { transform: translate(-50%, -50%) rotate(360deg) }
+  }
+  .fx-confetti .pulse-topic-particle { animation: pulse-fx-confetti 1.35s ease-out var(--delay, 0ms) both }
+  @keyframes pulse-fx-confetti {
+    0%   { opacity: 0; transform: translate(-50%, -70%) scale(.4) rotate(0deg) }
+    22%  { opacity: 1 }
+    65%  { opacity: .95; transform: translate(calc(-50% + var(--tx)), calc(-50% + var(--ty) * .5)) scale(1.15) rotate(calc(var(--rot) * 1.4)) }
+    100% { opacity: 0; transform: translate(calc(-50% + var(--tx) * 1.15), calc(-50% + 48px)) scale(.85) rotate(calc(var(--rot) * 2.4)) }
+  }
+
+  /* 3. Rise (campus_life / placements) */
+  .fx-rise .pulse-topic-particle { animation: pulse-fx-rise 1.4s ease-out var(--delay, 0ms) both }
+  @keyframes pulse-fx-rise {
+    0%   { opacity: 0; transform: translate(calc(-50% + var(--tx) * .45), 14px) scale(.55) }
+    25%  { opacity: 1 }
+    100% { opacity: 0; transform: translate(calc(-50% + var(--tx)), calc(-78px + var(--ty) * .45)) scale(1.08) rotate(var(--rot)) }
+  }
+
+  /* 4. Steam swirl (food) */
+  .fx-steam .pulse-topic-fx-backdrop {
+    width: 170px; height: 170px;
+    background: radial-gradient(circle, rgba(255,255,255,.24), transparent 68%);
+    animation: pulse-fx-ring 1.5s ease-out both;
+  }
+  .fx-steam .pulse-topic-particle { animation: pulse-fx-steam 1.45s ease-out var(--delay, 0ms) both }
+  @keyframes pulse-fx-steam {
+    0%   { opacity: 0; transform: translate(calc(-50% + var(--tx) * .35), 22px) scale(.6) }
+    30%  { opacity: .95 }
+    65%  { transform: translate(calc(-50% + var(--tx) * .9), -26px) scale(1.05) rotate(calc(var(--rot) * .5)) }
+    100% { opacity: 0; transform: translate(calc(-50% + var(--tx) * .6), -76px) scale(1.2) }
+  }
+
+  /* 5. Twinkle sky (hostel / entertainment) */
+  .fx-twinkle .pulse-topic-particle { animation: pulse-fx-twinkle 1.6s ease-in-out var(--delay, 0ms) both }
+  @keyframes pulse-fx-twinkle {
+    0%   { opacity: 0; transform: translate(calc(-50% + var(--tx) * .85), calc(-50% + var(--ty) * .75)) scale(.4) }
+    35%  { opacity: 1; transform: translate(calc(-50% + var(--tx)), calc(-50% + var(--ty))) scale(1.18) rotate(var(--rot)) }
+    70%  { opacity: .8; transform: translate(calc(-50% + var(--tx)), calc(-50% + var(--ty))) scale(.9) }
+    100% { opacity: 0; transform: translate(calc(-50% + var(--tx)), calc(-50% + var(--ty) - 14px)) scale(.5) }
+  }
+
+  /* 6. Speed streaks (commute) */
+  .fx-zoom .pulse-topic-particle { animation: pulse-fx-zoom 1.05s cubic-bezier(.2,.8,.3,1) var(--delay, 0ms) both }
+  @keyframes pulse-fx-zoom {
+    0%   { opacity: 0; transform: translate(-170px, calc(-50% + var(--ty) * .45)) scale(.8) }
+    30%  { opacity: 1 }
+    100% { opacity: 0; transform: translate(170px, calc(-50% + var(--ty) * .45)) scale(1.05) }
+  }
+
+  /* 7. Tech circuit pulse (technology) */
+  .fx-circuit .pulse-topic-fx-backdrop {
+    width: 100%; height: 100%; left: 0; top: 0; transform: none; border-radius: 0;
+    background: repeating-linear-gradient(90deg, rgba(255,255,255,.12) 0 1px, transparent 1px 28px);
+    animation: pulse-fx-scan 1.3s ease-out both;
+  }
+  @keyframes pulse-fx-scan {
+    0%   { opacity: 0; transform: translateY(-20px) }
+    35%  { opacity: .7 }
+    100% { opacity: 0; transform: translateY(20px) }
+  }
+  .fx-circuit .pulse-topic-particle { animation: pulse-fx-burst 1.2s steps(6, end) var(--delay, 0ms) both }
+
+  /* 8. Rocket launch (entrepreneurship) */
+  .fx-rocket .pulse-topic-particle { animation: pulse-fx-rocket 1.25s cubic-bezier(.18,.89,.32,1.1) var(--delay, 0ms) both }
+  @keyframes pulse-fx-rocket {
+    0%   { opacity: 0; transform: translate(calc(-50% + var(--tx) * .25), 34px) scale(.5) }
+    28%  { opacity: 1 }
+    100% { opacity: 0; transform: translate(calc(-50% + var(--tx) * .9), -94px) scale(1.22) rotate(var(--rot)) }
+  }
+}
+
 /* ---- insight stories ---- */
 .pulse-insight-main { flex: 1; min-width: 0 }
 .pulse-insight-sample {

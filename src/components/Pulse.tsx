@@ -1,18 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from 'react'
 import {
-  BarChart3, Check, Clock, Copy, Flag, HeartHandshake, Settings, Sparkles, Trophy, X,
+  ArrowLeft, BarChart3, Check, CheckCircle2, ChevronDown, Clock, Copy, Flag, Flame,
+  HeartHandshake, RotateCcw, Settings, Sparkles, Trophy, X,
 } from 'lucide-react'
 import * as db from '../lib/db'
 import type {
   PulseDailyView, PulseStatementCard, PulseQuizSummary, PulseInsight,
-  PulseMilestoneRow, PulseAttemptRow,
+  PulseMilestoneRow, PulseAttemptRow, PulseEngagement, PulseQuizDistItem,
 } from '../lib/db'
 import {
   PULSE_REACTIONS, MILESTONES, MILESTONE_KEYS, TOPICS, TOPIC_KEYS, TOPIC_THEMES,
   type MilestoneKey, type TopicKey,
 } from '../lib/pulse/config'
 import {
-  formatInsight, rankQuizzes, quizDurationLabel, nextInterestScore,
+  formatInsight, rankQuizzes, partitionQuizzes, quizDurationLabel, nextInterestScore,
   NEUTRAL_PROFILE, type InterestProfile,
 } from '../lib/pulse/engine'
 import { syncExplicitTopicsToScope } from '../lib/algorithm/userModel'
@@ -28,6 +29,8 @@ type Props = {
   notify: (message: string) => void
   /** Opens the existing composer with pre-filled share text (voluntary). */
   onSharePost?: (body: string) => boolean
+  /** Navigates directly to the campus Leaderboard tab. */
+  onOpenLeaderboard?: () => void
 }
 
 /* ------------------------------------------------------------------ */
@@ -42,6 +45,61 @@ function topicTheme(category: string): { grad: string; ring: string } {
 function topicMeta(category: string): { label: string; emoji: string } {
   return (TOPICS as Record<string, { label: string; emoji: string }>)[category]
     ?? { label: category, emoji: '🧩' }
+}
+
+type TopicFxKind = 'rise' | 'burst' | 'steam' | 'twinkle' | 'zoom' | 'confetti' | 'circuit' | 'rocket'
+
+const TOPIC_CELEBRATION_FX: Record<string, { kind: TopicFxKind; glyphs: string[]; accent: string }> = {
+  campus_life:      { kind: 'rise',     glyphs: ['🎓', '✨', '🌟', '🏛️', '⭐', '🎓'], accent: 'Academic glow' },
+  exams:            { kind: 'burst',    glyphs: ['📚', '💯', '⚡', '✨', '📝', '🏆'], accent: 'Brainpower burst' },
+  food:             { kind: 'steam',    glyphs: ['🍜', '☕', '🍕', '✨', '🔥', '😋'], accent: 'Warm aroma' },
+  hostel:           { kind: 'twinkle',  glyphs: ['🌙', '✨', '🛋️', '🎧', '⭐', '💫'], accent: 'Late-night chill' },
+  commute:          { kind: 'zoom',     glyphs: ['🚌', '💨', '🎧', '🛣️', '⚡', '✨'], accent: 'Express lane' },
+  fests:            { kind: 'confetti', glyphs: ['🎉', '🪩', '✨', '🎊', '🎶', '🎆'], accent: 'Stage spotlight' },
+  technology:       { kind: 'circuit',  glyphs: ['💻', '⚡', '🤖', '🔌', '✨', '💠'], accent: 'System unlocked' },
+  placements:       { kind: 'rise',     glyphs: ['🧭', '💼', '✨', '🌟', '📈', '🏆'], accent: 'Career compass' },
+  sports:           { kind: 'burst',    glyphs: ['🏏', '🏆', '⚡', '🔥', '💨', '✨'], accent: 'Match point' },
+  entertainment:    { kind: 'twinkle',  glyphs: ['🎬', '🍿', '🌟', '🎵', '✨', '🎭'], accent: 'Marquee lights' },
+  entrepreneurship: { kind: 'rocket',   glyphs: ['🚀', '🔥', '💡', '✨', '📈', '🌟'], accent: 'Launch ignition' },
+}
+
+const CELEBRATION_SLOTS = [
+  { tx: '-112px', ty: '-44px', rot: '-18deg', delay: '0ms',   dur: '1.15s' },
+  { tx: '108px',  ty: '-48px', rot: '20deg',  delay: '70ms',  dur: '1.2s' },
+  { tx: '-86px',  ty: '-82px', rot: '-26deg', delay: '110ms', dur: '1.3s' },
+  { tx: '88px',   ty: '-84px', rot: '24deg',  delay: '150ms', dur: '1.25s' },
+  { tx: '-128px', ty: '14px',  rot: '-12deg', delay: '190ms', dur: '1.22s' },
+  { tx: '126px',  ty: '16px',  rot: '14deg',  delay: '220ms', dur: '1.28s' },
+]
+
+/** Topic-matched celebratory visual layer behind the quiz result hero. */
+function QuizTopicCelebration({ category, playKey }: { category: string; playKey: string }) {
+  const fx = TOPIC_CELEBRATION_FX[category] ?? {
+    kind: 'burst' as TopicFxKind,
+    glyphs: ['✨', '🌟', '🎉', '⭐', '⚡', '🏆'],
+    accent: 'Unlocked',
+  }
+  return (
+    <div key={playKey} className={`pulse-topic-fx fx-${fx.kind}`} aria-hidden="true">
+      <span className="pulse-topic-fx-backdrop" />
+      <span className="pulse-topic-fx-ring" />
+      {CELEBRATION_SLOTS.map((slot, i) => (
+        <span
+          key={i}
+          className="pulse-topic-particle"
+          style={{
+            '--tx': slot.tx,
+            '--ty': slot.ty,
+            '--rot': slot.rot,
+            '--delay': slot.delay,
+            '--dur': slot.dur,
+          } as CSSProperties}
+        >
+          {fx.glyphs[i % fx.glyphs.length]}
+        </span>
+      ))}
+    </div>
+  )
 }
 
 const prefersReducedMotion = (): boolean =>
@@ -257,7 +315,22 @@ function SettingsSheet({ profile, busy, onClose, onCycleTopic, onTogglePersonali
  * fire-and-forget whitelisted analytics. No authoritative number ever moved
  * to the client.
  */
-export default function Pulse({ identity, configured, isMember, requireAuth, notify, onSharePost }: Props) {
+type OutcomeState = {
+  quiz: PulseQuizSummary
+  resultKey: number
+  label: string
+  emoji: string
+  blurb: string
+  pointsAwarded?: number
+  firstAttempt?: boolean
+  isSavedReview?: boolean
+  sampleSize?: number
+  minSample?: number
+  distribution?: PulseQuizDistItem[] | null
+  playKey: string
+}
+
+export default function Pulse({ identity, configured, isMember, requireAuth, notify, onSharePost, onOpenLeaderboard }: Props) {
   const [daily, setDaily] = useState<PulseDailyView | null>(null)
   const [dailyEmpty, setDailyEmpty] = useState(false)
   const [statements, setStatements] = useState<PulseStatementCard[]>([])
@@ -266,9 +339,13 @@ export default function Pulse({ identity, configured, isMember, requireAuth, not
   const [attempts, setAttempts] = useState<PulseAttemptRow[]>([])
   const [insights, setInsights] = useState<PulseInsight[]>([])
   const [milestones, setMilestones] = useState<PulseMilestoneRow[]>([])
+  const [engagement, setEngagement] = useState<PulseEngagement | null>(null)
   const [profile, setProfile] = useState<InterestProfile | null>(null)
   const [activeQuiz, setActiveQuiz] = useState<{ quiz: PulseQuizSummary; answers: (number | null)[]; step: number } | null>(null)
-  const [outcome, setOutcome] = useState<{ quiz: PulseQuizSummary; resultKey: number; label: string; emoji: string; blurb: string } | null>(null)
+  const [outcome, setOutcome] = useState<OutcomeState | null>(null)
+  const [pickingOption, setPickingOption] = useState<number | null>(null)
+  const [quizSubmitError, setQuizSubmitError] = useState<string | null>(null)
+  const [completedOpen, setCompletedOpen] = useState(false)
   const [busy, setBusy] = useState(false)
   const [pending, setPending] = useState(false)
   const [loading, setLoading] = useState(true)
@@ -285,6 +362,13 @@ export default function Pulse({ identity, configured, isMember, requireAuth, not
   const flight = useRef(0)
   const dragStart = useRef<{ id: string; x: number } | null>(null)
   const viewed = useRef<Set<string>>(new Set())
+  const pickTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const shareTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  useEffect(() => () => {
+    if (pickTimerRef.current) clearTimeout(pickTimerRef.current)
+    if (shareTimerRef.current) clearTimeout(shareTimerRef.current)
+  }, [])
 
   // opening a quiz or landing on its result must bring that card into view —
   // the Personality section sits below the statement deck (≈1.3k px of scroll
@@ -307,7 +391,7 @@ export default function Pulse({ identity, configured, isMember, requireAuth, not
     const ticket = ++flight.current
     setLoading(true)
     setError(null)
-    const [dailyRes, deckRes, quizRes, insightRes, milestoneRes, attemptRes, profileRes] = await Promise.allSettled([
+    const [dailyRes, deckRes, quizRes, insightRes, milestoneRes, attemptRes, profileRes, engagementRes] = await Promise.allSettled([
       db.pulseEnsureDaily(),
       db.pulseStatements(),
       db.pulseQuizList(),
@@ -315,6 +399,7 @@ export default function Pulse({ identity, configured, isMember, requireAuth, not
       db.pulseMilestonesMine(),
       db.pulseMyAttempts(),
       db.pulseProfileGet(),
+      db.pulseMyEngagement(),
     ])
     if (ticket !== flight.current) return   // a reload raced this response — discard
     const reasonOf = (r: PromiseSettledResult<unknown>): string =>
@@ -332,6 +417,9 @@ export default function Pulse({ identity, configured, isMember, requireAuth, not
     setInsights(insightRes.status === 'fulfilled' ? (insightRes.value.insights ?? []) : [])
     setMilestones(milestoneRes.status === 'fulfilled' ? milestoneRes.value : [])
     setAttempts(attemptRes.status === 'fulfilled' ? attemptRes.value : [])
+    if (engagementRes.status === 'fulfilled' && !('error' in engagementRes.value)) {
+      setEngagement(engagementRes.value)
+    }
     if (profileRes.status === 'fulfilled') {
       const p = profileRes.value
       const interests: Record<string, number> = {}
@@ -361,9 +449,14 @@ export default function Pulse({ identity, configured, isMember, requireAuth, not
   }, [daily])
 
   const awarded = useMemo(() => new Set(milestones.map(m => m.key)), [milestones])
-  const myAttemptsByQuiz = useMemo(() => {
+  // Latest attempt keyed by quizId (version-agnostic so editing a quiz never
+  // forces everyone who already completed it to see it as brand-new).
+  const myAttemptsByQuizId = useMemo(() => {
     const map = new Map<string, PulseAttemptRow>()
-    for (const a of attempts) map.set(`${a.quizId}:${a.version}`, a)
+    const sorted = [...attempts].sort((a, b) => (a.at < b.at ? 1 : -1))
+    for (const a of sorted) {
+      if (!map.has(a.quizId)) map.set(a.quizId, a)
+    }
     return map
   }, [attempts])
 
@@ -389,6 +482,10 @@ export default function Pulse({ identity, configured, isMember, requireAuth, not
       lastCompletedCategory: lastCategory,
     })
   }, [quizzes, attempts, profile, identity])
+  const { pending: pendingQuizzes, completed: completedQuizzes } = useMemo(
+    () => partitionQuizzes(ranked),
+    [ranked],
+  )
   const quizById = useMemo(() => new Map(quizzes.map(q => [q.id, q])), [quizzes])
 
   /* ---- vote / skip (double-tap safe: server keeps the FIRST vote) ---- */
@@ -499,37 +596,100 @@ export default function Pulse({ identity, configured, isMember, requireAuth, not
   /* ---- quiz flow (server re-scores everything) ---- */
   const startQuiz = (quiz: PulseQuizSummary) => {
     if (!requireAuth('complete a Campus Personality quiz')) return
+    if (pickTimerRef.current) clearTimeout(pickTimerRef.current)
     db.pulseEventLog('quiz_opened', 'quiz', quiz.id, { category: quiz.category })
+    setPickingOption(null)
+    setQuizSubmitError(null)
     setOutcome(null)
     setActiveQuiz({ quiz, answers: quiz.questions.map(() => null), step: 0 })
   }
 
+  const viewCompletedResult = async (quiz: PulseQuizSummary, attempt: PulseAttemptRow) => {
+    const matched = quiz.results.find(r => r.resultKey === attempt.resultKey) ?? quiz.results[0]
+    if (!matched) { startQuiz(quiz); return }
+    setActiveQuiz(null)
+    setQuizSubmitError(null)
+    setFeedbackGiven(null)
+    setOutcome({
+      quiz,
+      resultKey: matched.resultKey,
+      label: matched.label,
+      emoji: matched.emoji,
+      blurb: matched.blurb,
+      isSavedReview: true,
+      playKey: `review-${quiz.id}-${Date.now()}`,
+    })
+    try {
+      const stats = await db.pulseQuizStats(quiz.id)
+      if (!stats.error) {
+        setOutcome(cur => (cur && cur.quiz.id === quiz.id
+          ? { ...cur, sampleSize: stats.sampleSize, minSample: stats.minSample, distribution: stats.distribution }
+          : cur))
+      }
+    } catch { /* saved result still renders cleanly without distribution */ }
+  }
+
+  const stepBackQuiz = () => {
+    if (!activeQuiz || busy || activeQuiz.step === 0) return
+    if (pickTimerRef.current) clearTimeout(pickTimerRef.current)
+    setPickingOption(null)
+    setQuizSubmitError(null)
+    setActiveQuiz({ ...activeQuiz, step: activeQuiz.step - 1 })
+  }
+
   const answerQuestion = (optionIndex: number) => {
-    if (!activeQuiz) return
+    if (!activeQuiz || busy || pickingOption !== null) return
     try { navigator.vibrate?.(6) } catch { /* best effort */ }
+    setQuizSubmitError(null)
     const answers = activeQuiz.answers.slice()
     answers[activeQuiz.step] = optionIndex
-    if (activeQuiz.step < activeQuiz.quiz.questions.length - 1) {
-      setActiveQuiz({ ...activeQuiz, answers, step: activeQuiz.step + 1 })
+    const isLast = activeQuiz.step >= activeQuiz.quiz.questions.length - 1
+    const advance = () => {
+      setPickingOption(null)
+      if (!isLast) {
+        setActiveQuiz(cur => (cur ? { ...cur, answers, step: cur.step + 1 } : null))
+        return
+      }
+      setActiveQuiz(cur => (cur ? { ...cur, answers } : null))
+      void finishQuiz(activeQuiz.quiz, answers)
+    }
+    if (prefersReducedMotion()) {
+      advance()
       return
     }
-    void finishQuiz(activeQuiz.quiz, answers)
+    setPickingOption(optionIndex)
+    pickTimerRef.current = setTimeout(advance, 170)
   }
 
   const finishQuiz = async (quiz: PulseQuizSummary, answers: (number | null)[]) => {
     if (answers.some(a => a === null) || !identity) return
     setBusy(true)
+    setQuizSubmitError(null)
     try {
       const res = await db.pulseQuizSubmit(quiz.id, quiz.version, answers as number[])
       if (res.error || res.label === undefined) throw new Error(res.error ?? 'The quiz could not be scored.')
-      setOutcome({ quiz, resultKey: res.resultKey ?? 0, label: res.label, emoji: res.emoji ?? '🙂', blurb: res.blurb ?? '' })
+      setOutcome({
+        quiz,
+        resultKey: res.resultKey ?? 0,
+        label: res.label,
+        emoji: res.emoji ?? '🙂',
+        blurb: res.blurb ?? '',
+        pointsAwarded: res.pointsAwarded ?? 0,
+        firstAttempt: res.firstAttempt,
+        sampleSize: res.sampleSize,
+        minSample: res.minSample,
+        distribution: res.distribution,
+        playKey: `done-${quiz.id}-${Date.now()}`,
+      })
       setFeedbackGiven(null)
       setActiveQuiz(null)
       db.pulseEventLog('quiz_completed', 'quiz', quiz.id, { resultKey: res.resultKey ?? 0, category: quiz.category })
       void load()
     } catch (quizError) {
-      notify(db.friendlyMessage(quizError))
-      setActiveQuiz(null)
+      // Preserve answered steps so the student can retry without re-doing the whole quiz
+      const msg = db.friendlyMessage(quizError)
+      setQuizSubmitError(msg)
+      notify(msg)
     } finally {
       setBusy(false)
     }
@@ -540,7 +700,8 @@ export default function Pulse({ identity, configured, isMember, requireAuth, not
     if (onSharePost && onSharePost(text)) { notify('Take it into the composer to post.'); return }
     void navigator.clipboard?.writeText(text).then(() => {
       setCopied(true)
-      setTimeout(() => setCopied(false), 1800)
+      if (shareTimerRef.current) clearTimeout(shareTimerRef.current)
+      shareTimerRef.current = setTimeout(() => setCopied(false), 1800)
       notify('Result copied — paste it anywhere on CAMPUS.')
     }, () => notify('Could not copy the result.'))
   }
@@ -666,6 +827,30 @@ export default function Pulse({ identity, configured, isMember, requireAuth, not
               )
             })}
       </div>
+      {engagement && (
+        <div className="pulse-engage-bar" aria-label="Your Pulse activity and leaderboard points">
+          <span className="pulse-engage-pill" title="Consecutive active Pulse days">
+            <Flame size={13} aria-hidden="true" /> <b>{engagement.dailyStreak}d</b> streak
+          </span>
+          <span className="pulse-engage-pill" title="Unique Campus Personality quizzes completed">
+            <CheckCircle2 size={13} aria-hidden="true" /> <b>{engagement.quizzesCompleted}/{engagement.totalQuizzes}</b> quizzes
+          </span>
+          {onOpenLeaderboard ? (
+            <button
+              type="button"
+              className="pulse-engage-pill pulse-engage-link"
+              onClick={onOpenLeaderboard}
+              title="Open Leaderboard — every quiz and daily Pulse builds your rank"
+            >
+              <Trophy size={13} aria-hidden="true" /> <b>{engagement.pulsePointsWeek} pts</b> this week · Leaderboard →
+            </button>
+          ) : (
+            <span className="pulse-engage-pill">
+              <Trophy size={13} aria-hidden="true" /> <b>{engagement.pulsePointsWeek} pts</b> this week
+            </span>
+          )}
+        </div>
+      )}
       <p className="pulse-hero-note">Milestones are optional keepsakes — skipping a day never costs you anything.</p>
     </div>
   )
@@ -863,43 +1048,144 @@ export default function Pulse({ identity, configured, isMember, requireAuth, not
 
       {/* ---------------- Campus Personality ---------------- */}
       <section className="pulse-section" aria-label="Campus Personality">
-        <h2 className="pulse-kicker"><Trophy size={15}/> Campus Personality</h2>
+        <div className="pulse-section-head">
+          <h2 className="pulse-kicker"><Trophy size={15}/> Campus Personality</h2>
+          {!activeQuiz && !outcome && !loading && quizzes.length > 0 && (
+            <span className="pulse-section-count">
+              {pendingQuizzes.length > 0 ? `${pendingQuizzes.length} to explore` : 'All caught up'}
+            </span>
+          )}
+        </div>
         {activeQuiz ? (
-          <div className="pulse-card pulse-quiz" ref={quizCardRef}>
-            <div className="pulse-quiz-progress" role="progressbar" aria-valuemin={1} aria-valuemax={activeQuiz.quiz.questions.length} aria-valuenow={activeQuiz.step + 1}>
-              <span style={{ width: `${((activeQuiz.step + 1) / activeQuiz.quiz.questions.length) * 100}%` }} />
-            </div>
-            <p className="pulse-quiz-step">{activeQuiz.step + 1} / {activeQuiz.quiz.questions.length}</p>
-            <div className="pulse-quiz-stepwrap" key={activeQuiz.step}>
-              <h3 className="pulse-question">{activeQuiz.quiz.questions[activeQuiz.step].prompt}</h3>
-              <div className="pulse-options">
-                {activeQuiz.quiz.questions[activeQuiz.step].options.map((opt, i) => (
-                  <button key={i} className="pulse-option" style={{ '--i': i } as CSSProperties} disabled={busy} onClick={() => answerQuestion(i)}>
-                    <span>{opt.text}</span>
-                  </button>
-                ))}
+          (() => {
+            const theme = topicTheme(activeQuiz.quiz.category)
+            const meta = topicMeta(activeQuiz.quiz.category)
+            const curStep = activeQuiz.step
+            const totalSteps = activeQuiz.quiz.questions.length
+            const selectedPrior = activeQuiz.answers[curStep]
+            const alreadyTaken = myAttemptsByQuizId.has(activeQuiz.quiz.id)
+            const quizReward = engagement?.quizPointsReward ?? 0
+            return (
+              <div className="pulse-card pulse-quiz" ref={quizCardRef} style={{ '--pt-ring': theme.ring } as CSSProperties}>
+                <div className="pulse-quiz-topbar">
+                  {curStep > 0 ? (
+                    <button type="button" className="pulse-quiz-back" onClick={stepBackQuiz} disabled={busy}>
+                      <ArrowLeft size={14} /> Back
+                    </button>
+                  ) : (
+                    <span className="pulse-quiz-catpill">{meta.emoji} {meta.label}</span>
+                  )}
+                  <span className="pulse-quiz-step">{curStep + 1} / {totalSteps}</span>
+                  {!alreadyTaken && quizReward > 0 && (
+                    <span className="pulse-quiz-xp-tag">+{quizReward} pts</span>
+                  )}
+                </div>
+                <div className="pulse-quiz-progress" role="progressbar" aria-valuemin={1} aria-valuemax={totalSteps} aria-valuenow={curStep + 1}>
+                  <span style={{ width: `${((curStep + 1) / totalSteps) * 100}%` }} />
+                </div>
+                <div className="pulse-quiz-stepwrap" key={curStep}>
+                  <h3 className="pulse-question">{activeQuiz.quiz.questions[curStep].prompt}</h3>
+                  <div className="pulse-options">
+                    {activeQuiz.quiz.questions[curStep].options.map((opt, i) => {
+                      const isPicked = pickingOption === i || selectedPrior === i
+                      return (
+                        <button
+                          key={i}
+                          className={`pulse-option ${isPicked ? 'picked' : ''}`}
+                          style={{ '--i': i } as CSSProperties}
+                          disabled={busy || pickingOption !== null}
+                          onClick={() => answerQuestion(i)}
+                        >
+                          <span>{opt.text}</span>
+                          {isPicked && <Check size={15} className="pulse-option-check" aria-hidden="true" />}
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+                {quizSubmitError && (
+                  <div className="pulse-quiz-retry" role="alert">
+                    <span>{quizSubmitError} — your answers are saved.</span>
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      disabled={busy}
+                      onClick={() => void finishQuiz(activeQuiz.quiz, activeQuiz.answers)}
+                    >
+                      {busy ? 'Retrying…' : 'Retry submit'}
+                    </button>
+                  </div>
+                )}
+                <button className="pulse-skip" onClick={() => { setQuizSubmitError(null); setActiveQuiz(null) }}>
+                  Quit for now — no result is saved midway
+                </button>
               </div>
-            </div>
-            <button className="pulse-skip" onClick={() => setActiveQuiz(null)}>Quit for now — no result is saved midway</button>
-          </div>
+            )
+          })()
         ) : outcome ? (
           (() => {
             const theme = topicTheme(outcome.quiz.category)
+            const meta = topicMeta(outcome.quiz.category)
+            const dist = outcome.distribution
+            const myDistRow = dist?.find(d => d.resultKey === outcome.resultKey)
             return (
-              <div className="pulse-card pulse-quiz-result" ref={resultCardRef} style={{ '--pt-ring': theme.ring } as CSSProperties}>
+              <div className={`pulse-card pulse-quiz-result ${prefersReducedMotion() ? 'reduced' : ''}`} ref={resultCardRef} style={{ '--pt-ring': theme.ring } as CSSProperties}>
                 <div className="pulse-result-hero" style={{ background: theme.grad }}>
+                  {!prefersReducedMotion() && (
+                    <QuizTopicCelebration category={outcome.quiz.category} playKey={outcome.playKey} />
+                  )}
+                  <span className="pulse-result-topic-badge">{meta.emoji} {meta.label}</span>
                   <span className="pulse-result-emoji" aria-hidden="true">{outcome.emoji}</span>
                   <p className="pulse-result-label">{outcome.label}</p>
+                  {typeof outcome.pointsAwarded === 'number' && outcome.pointsAwarded > 0 ? (
+                    <span className="pulse-xp-toast">+{outcome.pointsAwarded} Leaderboard pts earned!</span>
+                  ) : outcome.isSavedReview ? (
+                    <span className="pulse-xp-toast subtle"><CheckCircle2 size={12} aria-hidden="true" /> Saved quiz result</span>
+                  ) : outcome.firstAttempt === false ? (
+                    <span className="pulse-xp-toast subtle">Replayed · Leaderboard pts already claimed</span>
+                  ) : null}
                 </div>
                 <p className="pulse-result-blurb">{outcome.blurb}</p>
                 <p className="pulse-result-owner">
                   {identity ? `${identity.name} · ` : ''}{outcome.quiz.title} · CAMPUS Campus Pulse
                 </p>
+                {dist && dist.length > 0 ? (
+                  <div className="pulse-result-dist" aria-label="How your campus compares">
+                    <div className="pulse-dist-head">
+                      <span>How your campus answered ({outcome.sampleSize ?? 0} students)</span>
+                      {myDistRow && <b>{myDistRow.share}% got {outcome.label}</b>}
+                    </div>
+                    {dist.map(d => {
+                      const mine = d.resultKey === outcome.resultKey
+                      return (
+                        <div key={d.resultKey} className={`pulse-dist-row ${mine ? 'mine' : ''}`}>
+                          <span className="pulse-dist-label">{d.emoji} {d.label}</span>
+                          <span className="pulse-dist-track" aria-hidden="true">
+                            <span className="pulse-dist-fill" style={{ width: `${Math.max(4, Math.min(100, d.share))}%` }} />
+                          </span>
+                          <span className="pulse-dist-pct">{d.share}%</span>
+                        </div>
+                      )
+                    })}
+                  </div>
+                ) : typeof outcome.sampleSize === 'number' && typeof outcome.minSample === 'number' && outcome.sampleSize < outcome.minSample ? (
+                  <p className="pulse-quiet pulse-dist-pending">
+                    Campus breakdown unlocks at {outcome.minSample} responses ({outcome.sampleSize}/{outcome.minSample} so far).
+                  </p>
+                ) : null}
                 <div className="pulse-actions">
                   <button className="secondary-button" onClick={() => shareResult(`${outcome.emoji} ${outcome.label} — ${outcome.quiz.title}. Find your campus legend in CAMPUS Pulse.`)}>
                     {onSharePost ? 'Share' : <><Copy size={14}/> {copied ? 'Copied' : 'Copy result'}</>}
                   </button>
-                  <button className="pulse-skip" onClick={() => startQuiz(outcome.quiz)}>Retake</button>
+                  {onOpenLeaderboard && (
+                    <button className="secondary-button" onClick={onOpenLeaderboard}>
+                      <Trophy size={14} /> Leaderboard
+                    </button>
+                  )}
+                  <button className="pulse-skip" onClick={() => startQuiz(outcome.quiz)}>
+                    <RotateCcw size={13} /> Retake
+                  </button>
+                  <button className="pulse-skip" onClick={() => setOutcome(null)}>Done</button>
                 </div>
                 {feedbackGiven !== outcome.quiz.id ? (
                   <div className="pulse-feedback" role="group" aria-label="Was this quiz interesting?">
@@ -924,34 +1210,94 @@ export default function Pulse({ identity, configured, isMember, requireAuth, not
         ) : quizzes.length === 0 ? (
           <div className="pulse-card pulse-empty-card small"><p>No quizzes yet — the first one is being authored.</p></div>
         ) : (
-          <div className="pulse-quiz-grid">
-            {ranked.map(rq => {
-              const quiz = quizById.get(rq.id)
-              if (!quiz) return null
-              const attempt = myAttemptsByQuiz.get(`${quiz.id}:${quiz.version}`)
-              const earnedLabel = attempt ? (quiz.results.find(r => r.resultKey === attempt.resultKey)?.label ?? null) : null
-              const theme = topicTheme(quiz.category)
-              const meta = topicMeta(quiz.category)
-              return (
+          <>
+            {pendingQuizzes.length > 0 ? (
+              <div className="pulse-quiz-grid">
+                {pendingQuizzes.map(rq => {
+                  const quiz = quizById.get(rq.id)
+                  if (!quiz) return null
+                  const theme = topicTheme(quiz.category)
+                  const meta = topicMeta(quiz.category)
+                  const reward = engagement?.quizPointsReward ?? 0
+                  return (
+                    <button
+                      key={quiz.id}
+                      className="pulse-quiz-tile2"
+                      style={{ '--pt-ring': theme.ring } as CSSProperties}
+                      onClick={() => startQuiz(quiz)}
+                    >
+                      <span className="pulse-quiz-cover" style={{ background: theme.grad }}>
+                        <span className="pulse-quiz-cover-emoji" aria-hidden="true">{meta.emoji}</span>
+                        {rq.pickedForYou && <span className="pulse-quiz-picked">✦ Picked for you</span>}
+                        {reward > 0 && <span className="pulse-quiz-pts">+{reward} pts</span>}
+                      </span>
+                      <span className="pulse-quiz-title">{quiz.title}</span>
+                      <span className="pulse-quiz-meta">
+                        {meta.label} · {quiz.questions.length} Qs · {quizDurationLabel(quiz.questions.length)}
+                      </span>
+                    </button>
+                  )
+                })}
+              </div>
+            ) : (
+              <div className="pulse-card pulse-quiz-caughtup">
+                <span className="pulse-caughtup-icon" aria-hidden="true">🏆</span>
+                <div>
+                  <b>You’ve completed all {completedQuizzes.length} campus {completedQuizzes.length === 1 ? 'quiz' : 'quizzes'}!</b>
+                  <p>New quizzes drop automatically — come back soon or see how your points rank across campus.</p>
+                </div>
+                {onOpenLeaderboard && (
+                  <button type="button" className="secondary-button" onClick={onOpenLeaderboard}>
+                    See Leaderboard
+                  </button>
+                )}
+              </div>
+            )}
+
+            {completedQuizzes.length > 0 && (
+              <div className="pulse-completed-shelf">
                 <button
-                  key={quiz.id}
-                  className="pulse-quiz-tile2"
-                  style={{ '--pt-ring': theme.ring } as CSSProperties}
-                  onClick={() => startQuiz(quiz)}
+                  type="button"
+                  className="pulse-completed-toggle"
+                  aria-expanded={completedOpen}
+                  onClick={() => setCompletedOpen(o => !o)}
                 >
-                  <span className="pulse-quiz-cover" style={{ background: theme.grad }}>
-                    <span className="pulse-quiz-cover-emoji" aria-hidden="true">{meta.emoji}</span>
-                    {rq.pickedForYou && <span className="pulse-quiz-picked">✦ Picked for you</span>}
-                  </span>
-                  <span className="pulse-quiz-title">{quiz.title}</span>
-                  <span className="pulse-quiz-meta">
-                    {meta.label} · {quiz.questions.length} questions · {quizDurationLabel(quiz.questions.length)}
-                    {earnedLabel && <span className="pulse-quiz-earned"> · last time: {earnedLabel}</span>}
-                  </span>
+                  <span><CheckCircle2 size={14} aria-hidden="true" /> Completed quizzes ({completedQuizzes.length})</span>
+                  <ChevronDown size={15} className={completedOpen ? 'open' : ''} aria-hidden="true" />
                 </button>
-              )
-            })}
-          </div>
+                {completedOpen && (
+                  <div className="pulse-completed-list">
+                    {completedQuizzes.map(rq => {
+                      const quiz = quizById.get(rq.id)
+                      if (!quiz) return null
+                      const attempt = myAttemptsByQuizId.get(quiz.id)
+                      const earned = attempt ? quiz.results.find(r => r.resultKey === attempt.resultKey) : undefined
+                      const theme = topicTheme(quiz.category)
+                      const meta = topicMeta(quiz.category)
+                      return (
+                        <button
+                          key={quiz.id}
+                          type="button"
+                          className="pulse-completed-row"
+                          style={{ '--pt-ring': theme.ring } as CSSProperties}
+                          onClick={() => attempt ? void viewCompletedResult(quiz, attempt) : startQuiz(quiz)}
+                        >
+                          <span className="pulse-completed-badge" style={{ background: theme.grad }} aria-hidden="true">
+                            {earned?.emoji ?? meta.emoji}
+                          </span>
+                          <span className="pulse-completed-info">
+                            <b>{quiz.title}</b>
+                            <small>{earned ? `${earned.label} · ${meta.label}` : meta.label}</small>
+                          </span>
+                          <span className="pulse-completed-cta">View result</span>
+                        </button>
+                      )
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+          </>
         )}
       </section>
 

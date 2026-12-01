@@ -15,6 +15,8 @@ import {
   seasonCategoriesFor,
   pickStatementDeck,
   pickQuizOrder,
+  rankQuizzes,
+  partitionQuizzes,
   quizScore,
   formatInsight,
   seededJitter,
@@ -244,6 +246,26 @@ test('pickQuizOrder without history still yields a complete ordering', () => {
   const order = pickQuizOrder({ scopeKey: 's', date: '2026-10-28', quizzes })
   assert.equal(order.length, 3)
   assert.ok(new Set(order.map(q => q.id)).size === 3, 'no duplicates')
+})
+
+test('rankQuizzes + partitionQuizzes hides completed quizzes from pending queue', () => {
+  const ranked = rankQuizzes({
+    scopeKey: 'user-1',
+    date: '2026-10-28',
+    lastCompletedCategory: 'exams',
+    profile: { personalization: true, interests: { technology: 0.9 }, explicit: { technology: true } },
+    quizzes: [
+      { id: 'q-done-1', title: 'Exam archetype', category: 'exams', questionCount: 4, attemptCount: 1, lastAttemptDate: '2026-10-27' },
+      { id: 'q-new-tech', title: 'Dev stack', category: 'technology', questionCount: 5, attemptCount: 0, lastAttemptDate: null },
+      { id: 'q-new-food', title: 'Mess order', category: 'food', questionCount: 4, attemptCount: 0, lastAttemptDate: null },
+      { id: 'q-done-2', title: 'Night hostel', category: 'hostel', questionCount: 4, attemptCount: 2, lastAttemptDate: '2026-10-20' },
+    ],
+  })
+  const { pending, completed } = partitionQuizzes(ranked)
+  assert.deepEqual(pending.map(q => q.id), ['q-new-tech', 'q-new-food'])
+  assert.equal(completed.length, 2)
+  assert.ok(completed.every(q => q.attemptCount > 0))
+  assert.ok(pending.every(q => q.attemptCount === 0))
 })
 
 // --- insight formatting (whitelist) ---------------------------------------------

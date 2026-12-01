@@ -4834,12 +4834,45 @@ export type PulseQuizSummary = {
   results: { resultKey: number; label: string; emoji: string; blurb: string }[]
 }
 
+export type PulseQuizDistItem = {
+  resultKey: number
+  label: string
+  emoji: string
+  count: number
+  share: number
+}
+
+export type PulseQuizStats = {
+  error?: string
+  sampleSize: number
+  minSample: number
+  distribution: PulseQuizDistItem[] | null
+}
+
 export type PulseQuizResult = {
   error?: string
   resultKey?: number
   label?: string
   emoji?: string
   blurb?: string
+  firstAttempt?: boolean
+  pointsAwarded?: number
+  sampleSize?: number
+  minSample?: number
+  distribution?: PulseQuizDistItem[] | null
+}
+
+export type PulseEngagement = {
+  quizzesCompleted: number
+  totalQuizzes: number
+  dailyVotes: number
+  statementReacts: number
+  dailyStreak: number
+  pulsePointsWeek: number
+  pulsePointsAll: number
+  quizPointsReward: number
+  dailyPointsReward: number
+  reactPointsReward: number
 }
 
 export type PulseInsight = {
@@ -4894,6 +4927,16 @@ export function pulseQuizList(): Promise<{ error?: string; quizzes: PulseQuizSum
 /** Server re-scores before persisting; the client's count is never trusted. */
 export function pulseQuizSubmit(quizId: string, version: number, answers: number[]): Promise<PulseQuizResult> {
   return pulseRpc('pulse_quiz_submit', { v_quiz: quizId, p_version: version, p_answers: answers })
+}
+
+/** Privacy-guarded outcome distribution for one quiz (unlocked above minSample). */
+export function pulseQuizStats(quizId: string): Promise<PulseQuizStats> {
+  return pulseRpc('pulse_quiz_stats', { v_quiz: quizId })
+}
+
+/** Caller's Pulse + quiz participation & leaderboard point counters. */
+export function pulseMyEngagement(): Promise<PulseEngagement> {
+  return pulseRpc('pulse_my_engagement', undefined)
 }
 
 export type PulseInsightsResult = { error?: string; state?: string; insights: PulseInsight[] }

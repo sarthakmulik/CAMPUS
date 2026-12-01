@@ -497,6 +497,23 @@ export function rankQuizzes(input: RankQuizzesInput): RecRanked[] {
     .sort((a, b) => b.score - a.score)
 }
 
+/**
+ * Separates ranked quizzes into unattempted ("pending") and already-completed
+ * quizzes while preserving each group's personalized rank order.
+ */
+export function partitionQuizzes<T extends RecRanked>(ranked: T[]): {
+  pending: T[]
+  completed: T[]
+} {
+  const pending: T[] = []
+  const completed: T[] = []
+  for (const item of ranked) {
+    if (item.attemptCount > 0) completed.push(item)
+    else pending.push(item)
+  }
+  return { pending, completed }
+}
+
 /** Estimated completion time for a quiz card (honest: ~18s per question). */
 export function quizDurationLabel(questionCount: number): string {
   const total = Math.max(1, Math.round((questionCount * 18) / 10) * 10)

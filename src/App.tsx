@@ -3710,6 +3710,7 @@ function CAMPUSApp() {
                     isMember={status === 'member'}
                     requireAuth={requireAuth}
                     notify={message => flash(message)}
+                    onOpenLeaderboard={() => navigate('Leaderboard')}
                     onSharePost={body => {
                       // voluntary sharing (Phase 8): opens the real composer prefilled
                       setDraft(body)
