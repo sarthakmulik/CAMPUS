@@ -1000,3 +1000,158 @@
 }
 .games-gps-banner.ok { background: #ecfdf5; border-color: #10b981; color: #065f46 }
 .games-gps-banner.bad { background: #fef2f2; border-color: #ef4444; color: #991b1b }
+
+/* Phase 4–6: Live Match HUD, Turn Navigation, Abilities & Post-Match Results */
+.games-match-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 13px 15px;
+  border-radius: 16px;
+  color: #ffffff;
+}
+.games-match-banner.hunter { background: linear-gradient(135deg, #9f1239, #e11d48) }
+.games-match-banner.runner { background: linear-gradient(135deg, #065f46, #059669) }
+.games-match-banner-left { display: flex; flex-direction: column; gap: 3px }
+.games-match-role-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 850;
+  letter-spacing: .06em;
+}
+.games-match-banner-left small { font-size: 12px; opacity: .9 }
+.games-match-clock { text-align: right; flex: none }
+.games-match-clock small { display: block; font-size: 9.5px; letter-spacing: .08em; opacity: .8 }
+.games-match-clock strong {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 20px;
+  font-variant-numeric: tabular-nums;
+}
+
+.games-zone-alert {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: #fef2f2;
+  border: 1px solid #ef4444;
+  color: #991b1b;
+  font-size: 12.5px;
+  font-weight: 700;
+}
+.games-zone-alert.warn { background: #fffbeb; border-color: #f59e0b; color: #92400e }
+.games-stealth-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 11px;
+  border-radius: 999px;
+  background: #ede9fe;
+  color: #5b21b6;
+  font-size: 12px;
+  font-weight: 750;
+  align-self: flex-start;
+}
+
+.games-turn-card {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  background: var(--surface);
+  border: 1px solid var(--brand);
+}
+.games-turn-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  background: var(--brand-soft);
+  color: var(--brand-ink);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+.games-turn-copy { flex: 1; min-width: 0 }
+.games-turn-copy b { display: block; font-size: 13.5px; color: var(--ink-strong) }
+.games-turn-copy small { font-size: 12px; color: var(--ink-secondary) }
+
+.games-ability-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 8px;
+}
+.games-ability-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--brand-line);
+  background: var(--brand-soft);
+  color: var(--ink-strong);
+  text-align: left;
+  cursor: pointer;
+}
+.games-ability-btn svg { color: var(--brand-ink) }
+.games-ability-btn b { font-size: 13px }
+.games-ability-btn small { font-size: 11.5px; color: var(--ink-secondary) }
+.games-ability-btn.cooling, .games-ability-btn:disabled { opacity: .52; cursor: not-allowed }
+
+.games-event-feed {
+  margin: 0;
+  padding: 0 0 0 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+}
+.games-emergency-bar { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line) }
+.games-confirm-strip { display: flex; align-items: center; gap: 8px; flex-wrap: wrap }
+.games-danger-btn { color: #dc2626; border-color: #fecaca }
+
+.games-results-hero { text-align: center; display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 22px 16px }
+.games-results-hero.win { border-color: #10b981; background: #ecfdf5 }
+.games-results-hero.loss { border-color: #f43f5e; background: #fff1f2 }
+.games-results-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 850;
+  letter-spacing: .06em;
+  color: var(--ink-strong);
+}
+.games-results-hero h2 { margin: 2px 0 0; font-size: 20px; color: var(--ink-strong) }
+.games-results-hero p { margin: 0; font-size: 13px; color: var(--ink-secondary) }
+.games-results-my-xp {
+  margin-top: 6px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.games-results-my-xp span { font-size: 12px; color: var(--ink-secondary) }
+.games-results-my-xp strong { font-size: 15px; color: var(--brand-ink) }
+
+.games-role-tag {
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 800;
+  text-transform: uppercase;
+}
+.games-role-tag.hunter { background: #ffe4e6; color: #be123c }
+.games-role-tag.runner { background: #d1fae5; color: #047857 }

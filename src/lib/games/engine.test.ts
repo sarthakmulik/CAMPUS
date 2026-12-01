@@ -2,13 +2,17 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   bearingDegrees,
+  cooldownSecondsRemaining,
+  formatCountdownClock,
   formatSurvivalDuration,
   GAME_MANIFEST,
   haversineMeters,
+  HUNTER_ABILITIES,
   isValidRoomCode,
   levelFromXp,
   normalizeRoomCode,
   recommendHunterCount,
+  RUNNER_ABILITIES,
   turnDirectionLabel,
   validateRoomConfig,
   xpProgressInLevel,
@@ -126,4 +130,16 @@ test('geo helpers generate closed boundary rings and accurate vectors', () => {
   assert.ok(Math.abs(vec.bearingDeg) < 1 || Math.abs(vec.bearingDeg - 360) < 1)
   assert.equal(formatDistanceMeters(340.6), '341 m')
   assert.equal(formatDistanceMeters(1450), '1.45 km')
+})
+
+test('abilities manifest & cooldown timer helpers behave accurately', () => {
+  assert.equal(HUNTER_ABILITIES.length, 4)
+  assert.equal(RUNNER_ABILITIES.length, 4)
+  const now = 1_700_000_000_000
+  const future = new Date(now + 14_200).toISOString()
+  assert.equal(cooldownSecondsRemaining(future, now), 15)
+  assert.equal(cooldownSecondsRemaining(new Date(now - 1000).toISOString(), now), 0)
+  assert.equal(cooldownSecondsRemaining(null, now), 0)
+  assert.equal(formatCountdownClock(125), '02:05')
+  assert.equal(formatCountdownClock(-4), '00:00')
 })

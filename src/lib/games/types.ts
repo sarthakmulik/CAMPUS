@@ -133,6 +133,7 @@ export type GameRoomDetail = {
   abilitiesEnabled: boolean
   locationMode: GameLocationMode
   status: 'lobby' | 'starting' | 'in_progress' | 'ended' | 'cancelled'
+  activeMatchId?: string | null
   playerCount: number
   readyCount: number
   createdAt: string
@@ -226,4 +227,104 @@ export type GamesLeaderboardEntry = {
   totalCaptures: number
   totalEscapes: number
   rankPosition: number
+}
+
+export type GameMatchPhase = 'head_start' | 'active' | 'final_hunt' | 'ended' | 'cancelled'
+
+export type GameHunterAbilityKey =
+  | 'radar_pulse'
+  | 'footprint_scanner'
+  | 'area_scan'
+  | 'bounty_target'
+
+export type GameRunnerAbilityKey =
+  | 'ghost_mode'
+  | 'decoy_signal'
+  | 'smoke_screen'
+  | 'emergency_escape'
+
+export type GameAbilityKey = GameHunterAbilityKey | GameRunnerAbilityKey
+
+export type GameMatchPlayer = {
+  userId: string
+  displayName: string
+  username: string | null
+  avatarUrl: string | null
+  role: 'hunter' | 'runner'
+  status: 'active' | 'captured' | 'left' | 'eliminated'
+  capturesCount: number
+  objectivesCount: number
+  xpEarned: number
+  isBounty: boolean
+  ghostActive: boolean
+  revealed: boolean
+  insideSafeZone: boolean
+  hasPosition: boolean
+  lat: number | null
+  lng: number | null
+  headingDeg: number | null
+  accuracyM: number | null
+  positionUpdatedAt: string | null
+}
+
+export type GameMatchObjective = {
+  id: string
+  title: string
+  kind: 'supply_drop' | 'extraction_beacon' | 'intel_node'
+  lat: number
+  lng: number
+  radiusM: number
+  xpReward: number
+  status: 'active' | 'completed'
+  completedBy: string | null
+}
+
+export type GameCluePing = {
+  id: string
+  kind: 'radar' | 'footprint' | 'area_scan' | 'decoy' | 'bounty'
+  label: string
+  lat: number
+  lng: number
+  radiusM: number
+  expiresAt: string
+}
+
+export type GameMatchEvent = {
+  id: string
+  eventType: string
+  actorId: string | null
+  payload: Record<string, unknown>
+  createdAt: string
+}
+
+export type GameMatchState = {
+  id: string
+  roomId: string
+  gameKey: string
+  modeKey: GameRoomModeKey
+  arenaName: string
+  centerLat: number
+  centerLng: number
+  initialRadiusM: number
+  currentSafeRadiusM: number
+  zoneShrinkSpeed: GameZoneShrinkSpeed
+  locationMode: GameLocationMode
+  abilitiesEnabled: boolean
+  captureRadiusM: number
+  phase: GameMatchPhase
+  winnerSide: 'hunters' | 'runners' | 'cancelled' | null
+  endReason: string | null
+  smokeActive: boolean
+  startedAt: string
+  huntStartsAt: string
+  endsAt: string
+  endedAt: string | null
+  serverNow: string
+  myRole: 'hunter' | 'runner'
+  myStatus: 'active' | 'captured' | 'left' | 'eliminated'
+  myGhostUntil: string | null
+  players: GameMatchPlayer[]
+  objectives: GameMatchObjective[]
+  clues: GameCluePing[]
+  events: GameMatchEvent[]
 }

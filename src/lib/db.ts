@@ -5096,8 +5096,10 @@ export async function pulseGenerateQuiz(topic?: string): Promise<{ ok?: boolean;
 
 import type {
   CreateRoomInput,
+  GameAbilityKey,
   GameInvitableFriend,
   GameLeaderboardScope,
+  GameMatchState,
   GameRoomDetail,
   GamesHomeSummary,
   GamesLeaderboardEntry,
@@ -5335,6 +5337,177 @@ export function subscribeGameInvites(userId: string, onChange: () => void): () =
       () => onChange(),
     )
     .subscribe()
+  return () => {
+    void client.removeChannel(channel)
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* CAMPUS GAMES — Phase 4 & 5: Manhunt Live Match, GPS & Abilities (0088/89)  */
+/* -------------------------------------------------------------------------- */
+
+function unwrapMatchResponse(
+  data: unknown,
+  fallback: string,
+): {
+  match: GameMatchState
+  cooldowns?: Record<string, string>
+  message?: string
+  warning?: string
+  cooldownUntil?: string
+  insideSafeZone?: boolean
+  distanceToCenterM?: number
+} {
+  const payload = (data ?? {}) as {
+    ok?: boolean
+    error?: string
+    match?: GameMatchState
+    cooldowns?: Record<string, string>
+    message?: string
+    warning?: string
+    cooldownUntil?: string
+    insideSafeZone?: boolean
+    distanceToCenterM?: number
+  }
+  if (payload.error) throw new Error(payload.error)
+  if (!payload.match) throw new Error(fallback)
+  return {
+    match: payload.match,
+    cooldowns: payload.cooldowns,
+    message: payload.message,
+    warning: payload.warning,
+    cooldownUntil: payload.cooldownUntil,
+    insideSafeZone: payload.insideSafeZone,
+    distanceToCenterM: payload.distanceToCenterM,
+  }
+}
+
+export async function startGameMatch(roomId: string): Promise<GameMatchState> {
+  if (!supabase) throw new Error('CAMPUS is not connected.')
+  const { data, error } = await supabase.rpc('game_start_match', { p_room_id: roomId })
+  if (error) throw new Error(friendlyMessage(error))
+  return unwrapMatchResponse(data, 'Could not start match.').match
+}
+
+export async function fetchGameMatchState(matchId: string): Promise<{
+  match: GameMatchState
+  cooldowns: Record<string, string>
+}> {
+  if (!supabase) throw new Error('CAMPUS is not connected.')
+  const { data, error } = await supabase.rpc('game_match_state', { p_match_id: matchId })
+  if (error) throw new Error(friendlyMessage(error))
+  const res = unwrapMatchResponse(data, 'Match data unavailable.')
+  return { match: res.match, cooldowns: res.cooldowns ?? {} }
+}
+
+export async function updateMatchGps(
+  matchId: string,
+  fix: {
+    lat: number
+    lng: number
+    accuracyM: number
+    headingDeg: number | null
+    speedMps: number | null
+  },
+) {
+  if (!supabase) throw new Error('CAMPUS is not connected.')
+  const { data, error } = await supabase.rpc('game_update_gps', {
+    p_match_id: matchId,
+    p_lat: fix.lat,
+    p_lng: fix.lng,
+    p_accuracy_m: fix.accuracyM,
+    p_heading_deg: fix.headingDeg,
+    p_speed_mps: fix.speedMps,
+  })
+  if (error) throw new Error(friendlyMessage(error))
+  return unwrapMatchResponse(data, 'GPS sync failed.')
+}
+
+export async function attemptMatchCapture(matchId: string, targetUserId: string): Promise<GameMatchState> {
+  if (!supabase) throw new Error('CAMPUS is not connected.')
+  const { data, error } = await supabase.rpc('game_attempt_capture', {
+    p_match_id: matchId,
+    p_target_user: targetUserId,
+  })
+  if (error) throw new Error(friendlyMessage(error))
+  return unwrapMatchResponse(data, 'Capture failed.').match
+}
+
+export async function useMatchAbility(
+  matchId: string,
+  abilityKey: GameAbilityKey,
+  targetUserId?: string,
+) {
+  if (!supabase) throw new Error('CAMPUS is not connected.')
+  const { data, error } = await supabase.rpc('game_use_ability', {
+    p_match_id: matchId,
+    p_ability_key: abilityKey,
+    p_target_user: targetUserId ?? null,
+  })
+  if (error) throw new Error(friendlyMessage(error))
+  return unwrapMatchResponse(data, 'Could not activate ability.')
+}
+
+export async function completeMatchObjective(matchId: string, objectiveId: string) {
+  if (!supabase) throw new Error('CAMPUS is not connected.')
+  const { data, error } = await supabase.rpc('game_complete_objective', {
+    p_match_id: matchId,
+    p_objective_id: objectiveId,
+  })
+  if (error) throw new Error(friendlyMessage(error))
+  return unwrapMatchResponse(data, 'Could not complete objective.')
+}
+
+export async function emergencyExitMatch(matchId: string): Promise<GameMatchState> {
+  if (!supabase) throw new Error('CAMPUS is not connected.')
+  const { data, error } = await supabase.rpc('game_emergency_exit', { p_match_id: matchId })
+  if (error) throw new Error(friendlyMessage(error))
+  return unwrapMatchResponse(data, 'Could not exit match.').match
+}
+
+export async function cancelMatchAsHost(matchId: string): Promise<GameMatchState> {
+  if (!supabase) throw new Error('CAMPUS is not connected.')
+  const { data, error } = await supabase.rpc('game_cancel_match', { p_match_id: matchId })
+  if (error) throw new Error(friendlyMessage(error))
+  return unwrapMatchResponse(data, 'Could not cancel match.').match
+}
+
+/** Realtime watcher for match phase, players, objectives, events & clues (never raw GPS table). */
+export function subscribeGameMatch(
+  matchId: string,
+  onChange: () => void,
+  onStatus?: (status: string) => void,
+): () => void {
+  if (!supabase || !matchId) return () => {}
+  const client = supabase
+  const channel = client
+    .channel(`game-match:${matchId}`)
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'game_matches', filter: `id=eq.${matchId}` },
+      () => onChange(),
+    )
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'game_match_players', filter: `match_id=eq.${matchId}` },
+      () => onChange(),
+    )
+    .on(
+      'postgres_changes',
+      { event: 'INSERT', schema: 'public', table: 'game_match_events', filter: `match_id=eq.${matchId}` },
+      () => onChange(),
+    )
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'game_match_objectives', filter: `match_id=eq.${matchId}` },
+      () => onChange(),
+    )
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'game_clue_pings', filter: `match_id=eq.${matchId}` },
+      () => onChange(),
+    )
+    .subscribe(status => onStatus?.(status))
   return () => {
     void client.removeChannel(channel)
   }

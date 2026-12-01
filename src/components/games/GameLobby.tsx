@@ -13,6 +13,7 @@ import {
 import type {
   GameInvitableFriend,
   GameLocationMode,
+  GameMatchState,
   GameRoomDetail,
   GameRoomVisibility,
   GameZoneShrinkSpeed,
@@ -25,6 +26,7 @@ type Props = {
   currentUserId: string
   notify: (msg: string) => void
   onRoomUpdated: (room: GameRoomDetail | null) => void
+  onMatchStarted: (matchId: string, initial?: GameMatchState) => void
   onBackHome: () => void
   onOpenProfile: (profileId: string) => void
 }
@@ -34,6 +36,7 @@ export default function GameLobby({
   currentUserId,
   notify,
   onRoomUpdated,
+  onMatchStarted,
   onBackHome,
   onOpenProfile,
 }: Props) {
@@ -121,6 +124,32 @@ export default function GameLobby({
       window.clearInterval(fallback)
     }
   }, [room.id, refreshRoom])
+
+  useEffect(() => {
+    if (room.status === 'in_progress' && room.activeMatchId) {
+      onMatchStarted(room.activeMatchId)
+    }
+  }, [room.status, room.activeMatchId, onMatchStarted])
+
+  const handleStartMatch = async () => {
+    if (!allReady) {
+      notify('Need at least 2 ready players with safety guidelines confirmed.')
+      return
+    }
+    if (gpsStatus !== 'granted') {
+      const granted = await enableGpsAccess()
+      if (!granted) return
+    }
+    setBusyAction('start')
+    try {
+      const match = await db.startGameMatch(room.id)
+      onMatchStarted(match.id, match)
+    } catch (err) {
+      notify(db.friendlyMessage(err))
+    } finally {
+      setBusyAction(null)
+    }
+  }
 
   const copyRoomCode = async () => {
     const shareText = `Join my CAMPUS Manhunt room "${room.name}" — code: ${room.code}\n${window.location.origin}/#game/${room.code}`
@@ -612,15 +641,10 @@ export default function GameLobby({
             <button
               type="button"
               className="primary-button games-start-btn"
-              onClick={() => {
-                if (!allReady) {
-                  notify('Need at least 2 ready players with safety guidelines confirmed.')
-                  return
-                }
-                notify('Lobby & roles ready! Next step unlocks 3D Map & Live Manhunt Start Engine.')
-              }}
+              disabled={busyAction === 'start'}
+              onClick={() => void handleStartMatch()}
             >
-              <Play size={14} /> Start Match
+              <Play size={14} /> {busyAction === 'start' ? 'Starting…' : 'Start Match'}
             </button>
           )}
         </div>

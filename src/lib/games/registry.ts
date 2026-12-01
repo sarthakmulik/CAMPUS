@@ -193,3 +193,49 @@ export function validateRoomConfig(input: {
   }
   return null
 }
+
+export type GameAbilitySpec = {
+  key:
+    | 'radar_pulse'
+    | 'footprint_scanner'
+    | 'area_scan'
+    | 'bounty_target'
+    | 'ghost_mode'
+    | 'decoy_signal'
+    | 'smoke_screen'
+    | 'emergency_escape'
+  label: string
+  shortHint: string
+  cooldownSec: number
+}
+
+export const HUNTER_ABILITIES: GameAbilitySpec[] = [
+  { key: 'radar_pulse', label: 'Radar Pulse', shortHint: 'Reveal nearby runners', cooldownSec: 45 },
+  { key: 'footprint_scanner', label: 'Footprints', shortHint: 'Show recent trails', cooldownSec: 40 },
+  { key: 'area_scan', label: 'Area Scan', shortHint: 'Locate sector ring', cooldownSec: 50 },
+  { key: 'bounty_target', label: 'Bounty', shortHint: 'Mark priority runner', cooldownSec: 75 },
+]
+
+export const RUNNER_ABILITIES: GameAbilitySpec[] = [
+  { key: 'ghost_mode', label: 'Ghost Mode', shortHint: 'Hide for 20s', cooldownSec: 55 },
+  { key: 'decoy_signal', label: 'Decoy', shortHint: 'Drop fake runner ping', cooldownSec: 45 },
+  { key: 'smoke_screen', label: 'Smoke Screen', shortHint: 'Scramble hunter radar', cooldownSec: 75 },
+  { key: 'emergency_escape', label: 'Escape Boost', shortHint: 'Clear bounty + 12s stealth', cooldownSec: 90 },
+]
+
+export function cooldownSecondsRemaining(
+  cooldownUntilIso: string | null | undefined,
+  nowMs = Date.now(),
+): number {
+  if (!cooldownUntilIso) return 0
+  const ts = Date.parse(cooldownUntilIso)
+  if (!Number.isFinite(ts)) return 0
+  return Math.max(0, Math.ceil((ts - nowMs) / 1000))
+}
+
+export function formatCountdownClock(seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds))
+  const m = Math.floor(s / 60)
+  const rem = s % 60
+  return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`
+}

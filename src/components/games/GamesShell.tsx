@@ -15,12 +15,14 @@ import type {
   GameArena,
   GameCatalogEntry,
   GameLeaderboardScope,
+  GameMatchState,
   GameRoomDetail,
   GamesHomeSummary,
   GamesLeaderboardEntry,
 } from '../../lib/games/types'
 import CreateRoomModal from './CreateRoomModal'
 import GameLobby from './GameLobby'
+import LiveMatchHud from './LiveMatchHud'
 import '../../styles.games.css'
 
 const TacticalMap3D = lazy(() => import('./TacticalMap3D'))
@@ -80,6 +82,8 @@ export default function GamesShell({
   const [selectedArena, setSelectedArena] = useState<GameArena | null>(null)
 
   const [activeRoom, setActiveRoom] = useState<GameRoomDetail | null>(null)
+  const [activeMatchId, setActiveMatchId] = useState<string | null>(null)
+  const [initialMatchSnapshot, setInitialMatchSnapshot] = useState<GameMatchState | null>(null)
   const [createOpen, setCreateOpen] = useState(false)
   const [joinOpen, setJoinOpen] = useState(false)
   const [joinCode, setJoinCode] = useState('')
@@ -99,6 +103,9 @@ export default function GamesShell({
       setSummary(res)
       if (res.currentRoom) {
         setActiveRoom(res.currentRoom)
+        if (res.currentRoom.status === 'in_progress' && res.currentRoom.activeMatchId) {
+          setActiveMatchId(res.currentRoom.activeMatchId)
+        }
       }
       setSelectedGame(prev => prev ?? (res.catalog.find(g => g.status === 'live') ?? res.catalog[0] ?? null))
       setSelectedArena(prev => prev ?? (res.arenas[0] ?? null))
@@ -312,6 +319,20 @@ export default function GamesShell({
             <RefreshCw size={14} /> Try again
           </button>
         </div>
+      ) : activeMatchId && tab === 'home' ? (
+        <LiveMatchHud
+          matchId={activeMatchId}
+          initialMatch={initialMatchSnapshot}
+          currentUserId={identity.id}
+          isHost={activeRoom?.hostId === identity.id}
+          notify={notify}
+          onFinishedExit={() => {
+            setActiveMatchId(null)
+            setInitialMatchSnapshot(null)
+            setActiveRoom(null)
+            void loadHome()
+          }}
+        />
       ) : activeRoom && tab === 'home' ? (
         <GameLobby
           room={activeRoom}
@@ -320,6 +341,10 @@ export default function GamesShell({
           onRoomUpdated={next => {
             setActiveRoom(next)
             if (!next) void loadHome()
+          }}
+          onMatchStarted={(matchId, initial) => {
+            setInitialMatchSnapshot(initial ?? null)
+            setActiveMatchId(matchId)
           }}
           onBackHome={() => {
             setActiveRoom(null)
@@ -766,9 +791,28 @@ export default function GamesShell({
               <b>Recent Match History</b>
               <span className="games-muted-pill">{summary?.recentMatches.length ?? 0}</span>
             </div>
-            <p className="games-empty-inline">
-              No completed matches yet. Every played Manhunt match and scoreboard breakdown will appear here.
-            </p>
+            {summary && summary.recentMatches.length > 0 ? (
+              <ul className="games-mini-list">
+                {summary.recentMatches.map(m => (
+                  <li key={m.matchId} className="games-mini-row">
+                    <div className="games-mini-copy">
+                      <b>
+                        {m.arenaName} ·{' '}
+                        <span className={`games-role-tag ${m.role}`}>{m.role}</span>
+                      </b>
+                      <small>
+                        {m.won ? 'Victory' : 'Completed'} · {db.relativeTime(m.endedAt)}
+                      </small>
+                    </div>
+                    <span className="games-lb-xp">+{m.xpEarned} XP</span>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="games-empty-inline">
+                No completed matches yet. Every played Manhunt match and scoreboard breakdown will appear here.
+              </p>
+            )}
           </section>
         </div>
       )}
