@@ -7,7 +7,7 @@ import {
   Repeat2, Share2, Flag, MoreHorizontal, X, Send, ChevronDown, TrendingUp,
   Settings, LogOut, UserRound, Check, Hash, Menu, ArrowLeft, CircleHelp,
   GraduationCap, Megaphone, SlidersHorizontal, EyeOff, VolumeX, AlertCircle,
-  Pencil, Trash2, BadgeCheck, ShieldCheck, Loader2, Globe
+  Pencil, Trash2, BadgeCheck, ShieldCheck, Loader2, Globe, Gamepad2
 } from 'lucide-react'
 import { AuthProvider, hasSeenWelcome, markWelcomeSeen, useAuth } from './lib/auth'
 import { saveComposerDraft, loadComposerDraft, clearComposerDraft, type ComposerDraftMeta } from './lib/drafts'
@@ -79,6 +79,7 @@ const MyCollege = lazy(() => import('./components/MyCollege'))
 const Discovery = lazy(() => import('./components/Discovery'))
 const Profile = lazy(() => import('./components/Profile'))
 const Pulse = lazy(() => import('./components/Pulse'))
+const GamesShell = lazy(() => import('./components/games/GamesShell'))
 
 /** Quiet placeholder while a screen's chunk loads (local, usually < 1 frame). */
 function PageSuspense({ children }: { children: ReactNode }) {
@@ -97,14 +98,14 @@ const seedPosts: CampusPost[] = [
 ]
 const navItems = [
   { label:'Home', icon:Home }, { label:'Discover', icon:Compass }, { label:'Campus Pulse', icon:Sparkles },
-  { label:'Communities', icon:Users }, { label:'Events', icon:CalendarDays }, { label:'Leaderboard', icon:Trophy },
+  { label:'Campus Games', icon:Gamepad2 }, { label:'Communities', icon:Users }, { label:'Events', icon:CalendarDays }, { label:'Leaderboard', icon:Trophy },
   { label:'Opportunities', icon:BriefcaseBusiness }, { label:'Marketplace', icon:CircleDollarSign },
   { label:'Clubs', icon:BookOpen }, { label:'Chats', icon:MessageCircle }, { label:'Notifications', icon:Bell },
   { label:'Bookmarks', icon:Bookmark }, { label:'Search', icon:Search }, { label:'My College', icon:Building2 },
   { label:'Safety Centre', icon:Shield },
 ]
 /** Pages that only make sense for a signed-in member (visitor gate applies). */
-const restrictedNav = ['Chats', 'Notifications', 'Bookmarks', 'Campus Pulse']
+const restrictedNav = ['Chats', 'Notifications', 'Bookmarks', 'Campus Pulse', 'Campus Games']
 const allNav = [...navItems.map(item => item.label), 'Profile']
 
 /* R3 motion: the nav's ONE gliding hover highlight — a single pill travels to the
@@ -1598,6 +1599,13 @@ function CAMPUSApp() {
         navHistory.preserveCurrentEntry()
         return
       }
+      if (window.location.hash === '#games' || window.location.hash.startsWith('#game/')) {
+        markWelcomeSeen()
+        setExplored(true)
+        setActiveNav('Campus Games')
+        navHistory.preserveCurrentEntry()
+        return
+      }
       if (window.location.hash === '#confessions') {
         markWelcomeSeen()
         setExplored(true)
@@ -2221,7 +2229,8 @@ function CAMPUSApp() {
         label === 'Chats' ? 'chat with classmates'
           : label === 'Notifications' ? 'see your notifications'
             : label === 'Campus Pulse' ? "answer today's Pulse"
-              : 'save posts for later',
+              : label === 'Campus Games' ? 'play CAMPUS Games with classmates'
+                : 'save posts for later',
         label,
       )
       return
@@ -2248,7 +2257,7 @@ function CAMPUSApp() {
     // "coming soon" only for genuinely scaffolded pages; Chats, Bookmarks,
     // Leaderboard, Notifications, Profile and My College are live (the last
     // three render real backends — verified in the M9–M16 probes)
-    if (scaffoldNav.includes(label) && !['Chats', 'Bookmarks', 'Leaderboard', 'Notifications', 'Profile', 'My College', 'Campus Pulse'].includes(label)) flash(`${label} is coming soon.`)
+    if (scaffoldNav.includes(label) && !['Chats', 'Bookmarks', 'Leaderboard', 'Notifications', 'Profile', 'My College', 'Campus Pulse', 'Campus Games'].includes(label)) flash(`${label} is coming soon.`)
   }
 
   /* Search submission: one query, one destination. The header dropdown hands
@@ -3725,6 +3734,16 @@ function CAMPUSApp() {
                       setDraft(body)
                       return openComposer('post')
                     }}
+                  />
+              : activeNav === 'Campus Games'
+                ? <GamesShell
+                    key="games"
+                    identity={identity && user ? { id: user.id, name: identity.name, username: identity.username, initials: identity.initials } : null}
+                    configured={configured}
+                    isMember={status === 'member'}
+                    requireAuth={requireAuth}
+                    notify={message => flash(message)}
+                    onOpenProfile={openMentionProfile}
                   />
                 : <SectionPage name={activeNav} onCreate={openComposer} onSignIn={() => setAuthMode('signup')} isMember={status === 'member'} displayName={identity.name} />}
         </PageSuspense>

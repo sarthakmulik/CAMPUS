@@ -2,7 +2,7 @@ import type { ReactNode } from 'react'
 import type { LucideIcon } from 'lucide-react'
 import {
   Bell, Bookmark, BookOpen, BriefcaseBusiness, Building2, CalendarDays, ChevronDown,
-  CircleDollarSign, Compass, Home, MessageCircle, Plus, Search, Shield, Sparkles,
+  CircleDollarSign, Compass, Gamepad2, Home, MessageCircle, Plus, Search, Shield, Sparkles,
   Trophy, UserRound, Users,
 } from 'lucide-react'
 
@@ -22,7 +22,7 @@ type NavIcon = LucideIcon
 
 export const DESK_NAV_GROUPS: { title: string; items: string[] }[] = [
   { title: 'Main', items: ['Home', 'Discover', 'Search'] },
-  { title: 'Campus', items: ['Campus Pulse', 'Communities', 'Events', 'Clubs', 'Leaderboard'] },
+  { title: 'Campus', items: ['Campus Pulse', 'Campus Games', 'Communities', 'Events', 'Clubs', 'Leaderboard'] },
   { title: 'Explore', items: ['Opportunities', 'Marketplace'] },
   { title: 'Personal', items: ['Chats', 'Notifications', 'Bookmarks'] },
   { title: 'Other', items: ['My College', 'Safety Centre'] },
@@ -33,6 +33,7 @@ const DESK_NAV_ICONS: Record<string, NavIcon> = {
   Discover: Compass,
   Search,
   'Campus Pulse': Sparkles,
+  'Campus Games': Gamepad2,
   Communities: Users,
   Events: CalendarDays,
   Clubs: BookOpen,

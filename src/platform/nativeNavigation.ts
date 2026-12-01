@@ -124,6 +124,7 @@ const ID_PATTERNS: Record<string, RegExp> = {
   event: /^[a-z0-9-]+$/i,
   community: /^[a-z0-9-]+$/i,
   listing: /^[a-z0-9-]+$/i,
+  game: /^[a-z0-9-]{4,36}$/i,
 }
 
 const HASH_PREFIX: Record<string, string> = {
@@ -133,6 +134,7 @@ const HASH_PREFIX: Record<string, string> = {
   event: '#e/',
   community: '#c/',
   listing: '#m/',
+  game: '#game/',
 }
 
 function deepLinkHash(raw: string): string | null {
@@ -140,8 +142,9 @@ function deepLinkHash(raw: string): string | null {
     const url = new URL(raw)
     if (url.protocol === 'campus:') {
       const kind = url.hostname.toLowerCase()
-      // the Pulse tab has no identifier — a bare campus://pulse is valid
+      // the Pulse / Games hubs are valid without a resource identifier
       if (kind === 'pulse') return '#pulse'
+      if (kind === 'games') return '#games'
       const id = url.pathname.replace(/^\//, '').replace(/\/+$/, '')
       const pattern = ID_PATTERNS[kind]
       if (!pattern || !pattern.test(id)) return null

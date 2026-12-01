@@ -5090,4 +5090,71 @@ export async function pulseGenerateQuiz(topic?: string): Promise<{ ok?: boolean;
   return (data ?? {}) as { ok?: boolean; itemId?: string; title?: string; error?: string }
 }
 
+/* -------------------------------------------------------------------------- */
+/* CAMPUS GAMES — Phase 1 Foundation RPCs (migration 0086)                    */
+/* -------------------------------------------------------------------------- */
+
+import type {
+  GameLeaderboardScope,
+  GamesHomeSummary,
+  GamesLeaderboardEntry,
+} from './games/types'
+
+export async function fetchGamesHome(): Promise<GamesHomeSummary> {
+  if (!supabase) throw new Error('CAMPUS is not connected.')
+  const { data, error } = await supabase.rpc('games_home_summary')
+  if (error) throw new Error(friendlyMessage(error))
+  return (data ?? {
+    stats: {
+      gamesPlayed: 0,
+      gamesWon: 0,
+      hunterWins: 0,
+      runnerWins: 0,
+      totalCaptures: 0,
+      totalEscapes: 0,
+      objectivesCompleted: 0,
+      totalSurvivalSec: 0,
+      xp: 0,
+      level: 1,
+      seasonXp: 0,
+    },
+    catalog: [],
+    arenas: [],
+    achievements: [],
+    friendsCount: 0,
+    activeRooms: [],
+    friendsPlaying: [],
+    recentMatches: [],
+  }) as GamesHomeSummary
+}
+
+export async function fetchGamesLeaderboard(
+  scope: GameLeaderboardScope = 'global',
+  limit = 25,
+): Promise<GamesLeaderboardEntry[]> {
+  if (!supabase) throw new Error('CAMPUS is not connected.')
+  const { data, error } = await supabase.rpc('games_leaderboard', {
+    p_scope: scope,
+    p_limit: limit,
+  })
+  if (error) throw new Error(friendlyMessage(error))
+  const rows = (data ?? []) as Record<string, unknown>[]
+  return rows.map(r => ({
+    userId: String(r.user_id ?? ''),
+    displayName: String(r.display_name ?? 'Campus Player'),
+    username: (r.username as string | null) ?? null,
+    avatarUrl: (r.avatar_url as string | null) ?? null,
+    collegeShortName: (r.college_short_name as string | null) ?? null,
+    xp: Number(r.xp ?? 0),
+    seasonXp: Number(r.season_xp ?? 0),
+    level: Number(r.level ?? 1),
+    gamesPlayed: Number(r.games_played ?? 0),
+    gamesWon: Number(r.games_won ?? 0),
+    totalCaptures: Number(r.total_captures ?? 0),
+    totalEscapes: Number(r.total_escapes ?? 0),
+    rankPosition: Number(r.rank_position ?? 0),
+  }))
+}
+
+
 
