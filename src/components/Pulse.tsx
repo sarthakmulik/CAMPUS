@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from 'react'
 import {
-  ArrowLeft, BarChart3, Check, CheckCircle2, ChevronDown, Clock, CloudOff, Copy, Flag, Flame,
-  HeartHandshake, RotateCcw, Settings, Share2, Sparkles, Trophy, X,
+  ArrowLeft, ArrowRight, BarChart3, Check, CheckCircle2, ChevronDown, Clock, CloudOff, Copy, Flag, Flame,
+  HeartHandshake, MessageSquareHeart, RotateCcw, Settings, Share2, Sparkles, Trophy, Users, X,
 } from 'lucide-react'
 import * as db from '../lib/db'
 import type {
@@ -153,17 +153,25 @@ function ThresholdRing({ progress, size = 34 }: { progress: number; size?: numbe
 /* Results — only once the server has unlocked them (threshold pass)   */
 /* ------------------------------------------------------------------ */
 
-function PulseResultRow({ index, label, emoji, n, max, total, mine }: {
+function PulseResultRow({ index, label, emoji, n, total, mine }: {
   index: number; label: string; emoji: string; n: number; max: number; total: number; mine: boolean
 }) {
   const shown = useCountUp(n)
+  const pct = total > 0 ? Math.round((shown * 100) / total) : 0
   return (
-    <div role="listitem" className={`pulse-result-row ${mine ? 'mine' : ''}`} style={{ '--i': index } as CSSProperties}>
-      <span className="pulse-result-who">{emoji} {label}{mine && <span className="sr-only"> — your choice</span>}</span>
-      <span className="pulse-result-bar-track" aria-hidden="true">
-        <span className="pulse-result-bar" style={{ width: `${(shown / max) * 100}%` }} />
+    <div
+      role="listitem"
+      className={`pulse-feed-poll-row ${mine ? 'mine' : ''}`}
+      style={{ '--i': index, '--pct': `${pct}%` } as CSSProperties}
+    >
+      <span className="pulse-feed-poll-fill" aria-hidden="true" />
+      <span className="pulse-feed-poll-label">
+        <span aria-hidden="true">{emoji}</span>
+        <span>{label}</span>
+        {mine && <Check size={14} className="pulse-feed-poll-check" aria-hidden="true" />}
+        {mine && <span className="sr-only"> — your choice</span>}
       </span>
-      <span className="pulse-result-n">{shown} ({total > 0 ? Math.round((shown * 100) / total) : 0}%)</span>
+      <span className="pulse-feed-poll-pct">{pct}%</span>
     </div>
   )
 }
@@ -336,7 +344,10 @@ type OutcomeState = {
   playKey: string
 }
 
+type PulseFeedTab = 'feed' | 'quizzes' | 'polls' | 'takes' | 'stats'
+
 export default function Pulse({ identity, configured, isMember, requireAuth, notify, onSharePost, onOpenLeaderboard }: Props) {
+  const [feedTab, setFeedTab] = useState<PulseFeedTab>('feed')
   const [daily, setDaily] = useState<PulseDailyView | null>(null)
   const [dailyEmpty, setDailyEmpty] = useState(false)
   const [statements, setStatements] = useState<PulseStatementCard[]>([])
@@ -1003,49 +1014,6 @@ export default function Pulse({ identity, configured, isMember, requireAuth, not
     )
   }
 
-  const hero = (
-    <div className="pulse-hero">
-      <div className="pulse-hero-badges" aria-label="Your milestones">
-        {loading
-          ? <span className="pulse-skel" style={{ width: 120, height: 20 }} />
-          : MILESTONE_KEYS.map(key => {
-              const earned = awarded.has(key)
-              const meta = MILESTONES[key]
-              return (
-                <span key={key} className={`pulse-chip ${earned ? 'earned' : ''}`} title={meta.hint}>
-                  <span aria-hidden="true">{meta.emoji}</span> {meta.label}
-                </span>
-              )
-            })}
-      </div>
-      {engagement && (
-        <div className="pulse-engage-bar" aria-label="Your Pulse activity and leaderboard points">
-          <span className="pulse-engage-pill" title="Consecutive active Pulse days">
-            <Flame size={13} aria-hidden="true" /> <b>{engagement.dailyStreak}d</b> streak
-          </span>
-          <span className="pulse-engage-pill" title="Unique Campus Personality quizzes completed">
-            <CheckCircle2 size={13} aria-hidden="true" /> <b>{engagement.quizzesCompleted}/{engagement.totalQuizzes}</b> quizzes
-          </span>
-          {onOpenLeaderboard ? (
-            <button
-              type="button"
-              className="pulse-engage-pill pulse-engage-link"
-              onClick={onOpenLeaderboard}
-              title="Open Leaderboard — every quiz and daily Pulse builds your rank"
-            >
-              <Trophy size={13} aria-hidden="true" /> <b>{engagement.pulsePointsWeek} pts</b> this week · Leaderboard →
-            </button>
-          ) : (
-            <span className="pulse-engage-pill">
-              <Trophy size={13} aria-hidden="true" /> <b>{engagement.pulsePointsWeek} pts</b> this week
-            </span>
-          )}
-        </div>
-      )}
-      <p className="pulse-hero-note">Milestones are optional keepsakes — skipping a day never costs you anything.</p>
-    </div>
-  )
-
   /* deck rendering pieces */
   const deckRemaining = deckPos === null ? statements.length : Math.max(0, statements.length - deckPos)
   const topCard = deckPos !== null ? statements[deckPos] : undefined
@@ -1059,204 +1027,406 @@ export default function Pulse({ identity, configured, isMember, requireAuth, not
     return undefined
   })()
 
-  return (
-    <div className="pulse-page">
-      <div className="pulse-head">
-        <h1 className="pulse-page-title">Campus Pulse</h1>
-        <button
-          className="pulse-gear"
-          onClick={() => setSettingsOpen(true)}
-          aria-label="Your interests and personalization settings"
-          title="Your interests"
-        >
-          <Settings size={18} />
-        </button>
+  const dailyFeedCard = loading ? (
+    <div className="pulse-card pulse-skel-card" aria-hidden="true">
+      <span className="pulse-skel" style={{ width: '48%', height: 18 }} />
+      <span className="pulse-skel" style={{ width: '82%', height: 22 }} />
+      <span className="pulse-skel" style={{ width: '100%', height: 46 }} />
+      <span className="pulse-skel" style={{ width: '100%', height: 46 }} />
+    </div>
+  ) : error && !daily ? (
+    <div className="pulse-card pulse-empty-card small">
+      <p>Campus Pulse could not load today's question.</p>
+      <p className="pulse-err">{error}</p>
+      <button className="secondary-button" onClick={() => void load()}>Try again</button>
+    </div>
+  ) : dailyEmpty && !daily ? (
+    <div className="pulse-card pulse-empty-card small">
+      <p>No poll is scheduled right now — check back tomorrow.</p>
+    </div>
+  ) : daily ? (
+    <article className={`pulse-card pulse-feed-card pulse-daily ${daily.status === 'closed' ? 'closed' : ''} ${justVoted ? 'confirmed' : ''}`}>
+      <div className="pulse-social-meta">
+        <span className="pulse-social-avatar" aria-hidden="true">⚡</span>
+        <div className="pulse-social-who">
+          <b>Campus Pulse</b>
+          <span>{endsLabel(daily.endsAt)} · {topicMeta(daily.category).label}</span>
+        </div>
+        {engagement && engagement.dailyPointsReward > 0 && daily.myVote === null && daily.status !== 'closed' && (
+          <span className="pulse-feed-xp">+{engagement.dailyPointsReward} pts</span>
+        )}
       </div>
-      {hero}
-
-      {/* ---------------- Today's Pulse ---------------- */}
-      <section className="pulse-section" aria-label="Today's Pulse">
-        <h2 className="pulse-kicker"><Clock size={15}/> Today's Pulse</h2>
-        {loading ? (
-          <div className="pulse-card pulse-skel-card" aria-hidden="true">
-            <span className="pulse-skel" style={{ width: '70%', height: 22 }} />
-            <span className="pulse-skel" style={{ width: '100%', height: 48 }} />
-            <span className="pulse-skel" style={{ width: '100%', height: 48 }} />
-            <span className="pulse-skel" style={{ width: '100%', height: 48 }} />
+      <h3 className="pulse-question pulse-feed-question">{daily.question}</h3>
+      {daily.myVote === null && daily.status !== 'closed' ? (
+        <>
+          <div className="pulse-options">
+            {daily.options.map((opt, i) => (
+              <button
+                key={i}
+                className="pulse-option pulse-feed-option"
+                style={{ '--i': i } as CSSProperties}
+                disabled={pending || busy}
+                onClick={() => void vote(i)}
+              >
+                <span className="pulse-option-emoji" aria-hidden="true">{opt.emoji}</span>
+                <span>{opt.label}</span>
+              </button>
+            ))}
           </div>
-        ) : error && !daily ? (
-          <div className="pulse-card pulse-empty-card small">
-            <p>Campus Pulse could not load today's question.</p>
-            <p className="pulse-err">{error}</p>
-            <button className="secondary-button" onClick={() => void load()}>Try again</button>
-          </div>
-        ) : dailyEmpty && !daily ? (
-          <div className="pulse-card pulse-empty-card small">
-            <p>No question is scheduled right now — new pulses are added as the approved library grows. Check back tomorrow.</p>
-          </div>
-        ) : daily ? (
-          <div className={`pulse-card pulse-daily ${daily.status === 'closed' ? 'closed' : ''} ${justVoted ? 'confirmed' : ''}`}>
-            <span className="pulse-tag">{endsLabel(daily.endsAt)}</span>
-            <h3 className="pulse-question">{daily.question}</h3>
-            {daily.myVote === null && daily.status !== 'closed' ? (
-              <>
-                <div className="pulse-options">
-                  {daily.options.map((opt, i) => (
-                    <button
-                      key={i}
-                      className="pulse-option"
-                      style={{ '--i': i } as CSSProperties}
-                      disabled={pending || busy}
-                      onClick={() => void vote(i)}
-                    >
-                      <span className="pulse-option-emoji" aria-hidden="true">{opt.emoji}</span>
-                      <span>{opt.label}</span>
-                    </button>
-                  ))}
-                </div>
-                <p className="pulse-quiet pulse-daily-meta">
-                  {daily.responsesTotal} response{daily.responsesTotal === 1 ? '' : 's'} so far
-                  {daily.responsesTotal < daily.minSample && ` · results unlock at ${daily.minSample}`}
-                </p>
-                <button className="pulse-skip" disabled={pending} onClick={() => void skipDaily()}>
-                  Skip today
-                </button>
-              </>
-            ) : (
-              <>
-                <PulseResults daily={daily} />
-                {daily.status === 'closed' && daily.myVote === null && (
-                  <p className="pulse-closed-note">Today's question has ended — a new one starts tomorrow.</p>
-                )}
-              </>
-            )}
-          </div>
-        ) : null}
-      </section>
-
-      {/* ---------------- Am I the Only One? ---------------- */}
-      <section className="pulse-section" aria-label="Am I the Only One?">
-        <h2 className="pulse-kicker">Am I the Only One…?</h2>
-        {loading
-          ? <div className="pulse-deck">{[0, 1, 2].map(i => <span key={i} className="pulse-skel" style={{ width: '100%', height: 96 }} />)}</div>
-          : sectionErrors.deck ? (
-            <div className="pulse-card pulse-empty-card small">
-              <p>The statement deck could not load right now.</p>
-              <p className="pulse-quiet">{sectionErrors.deck}</p>
-            </div>
-          ) : statements.length === 0
-            ? <div className="pulse-card pulse-empty-card small"><p>The statement deck is growing — come back tomorrow for a fresh set.</p></div>
-            : (
-              <>
-                {deckRemaining > 0 && topCard ? (
-                  <div className="pulse-deck2" aria-label={`Statement deck — ${deckRemaining} of ${statements.length} left today`}>
-                    {nextCard && (
-                      <article key={nextCard.id} className="pulse-card pulse-statement pulse-deck-under" aria-hidden="true">
-                        <p className="pulse-statement-text">“{nextCard.text}”</p>
-                      </article>
-                    )}
-                    <article
-                      key={topCard.id}
-                      className={[
-                        'pulse-card', 'pulse-statement', 'pulse-deck-top',
-                        flying?.id === topCard.id ? `fly-${flying.dir}` : '',
-                        drag?.id === topCard.id ? 'dragging' : '',
-                      ].filter(Boolean).join(' ')}
-                      style={topTransform}
-                      onPointerDown={e => onCardPointerDown(e, topCard)}
-                      onPointerMove={e => onCardPointerMove(e, topCard)}
-                      onPointerUp={e => onCardPointerUp(e, topCard)}
-                      onPointerCancel={e => onCardPointerUp(e, topCard)}
-                    >
-                      <span className="pulse-deck-count">{deckRemaining} of {statements.length}</span>
-                      <p className="pulse-statement-text">“{topCard.text}”</p>
-                      <p className="pulse-statement-hint" aria-hidden="true">swipe → same · ← not me</p>
-                      <div className="pulse-reactions">
-                        {PULSE_REACTIONS.map((r, i) => (
-                          <button
-                            key={i}
-                            className={`pulse-reaction big ${topCard.my === i ? 'mine' : ''}`}
-                            onClick={() => deckReact(topCard, i, i === 0 ? 'right' : i === 2 ? 'left' : 'tap')}
-                            aria-pressed={topCard.my === i}
-                          >
-                            <span aria-hidden="true">{r.emoji}</span>
-                            <span className="pulse-reaction-count">{topCard.counts[i] ?? 0}</span>
-                            <span className="sr-only">{r.label}</span>
-                          </button>
-                        ))}
-                        <button
-                          className="pulse-report"
-                          onClick={() => setReportTarget({ statementId: topCard.id, text: topCard.text })}
-                          aria-label="Report this statement"
-                        >
-                          <Flag size={15} />
-                        </button>
-                      </div>
-                    </article>
-                  </div>
-                ) : (
-                  <div className="pulse-card pulse-empty-card small pulse-deck-done">
-                    <p><b>That's today's deck.</b></p>
-                    <p className="pulse-quiet">A fresh set arrives tomorrow — same energy, new statements.</p>
-                  </div>
-                )}
-                {reactedCards.length > 0 && (
-                  <div className="pulse-recap">
-                    <p className="pulse-recap-title">Your takes today</p>
-                    {reactedCards.map(card => (
-                      <article key={card.id} className="pulse-card pulse-statement compact">
-                        <p className="pulse-statement-text">“{card.text}”</p>
-                        <div className="pulse-reactions">
-                          {PULSE_REACTIONS.map((r, i) => (
-                            <button
-                              key={i}
-                              className={`pulse-reaction ${card.my === i ? 'mine' : ''}`}
-                              onClick={() => void react(card, i)}
-                              aria-pressed={card.my === i}
-                              title={r.label}
-                            >
-                              <span aria-hidden="true">{r.emoji}</span>
-                              <span className="pulse-reaction-count">{card.counts[i] ?? 0}</span>
-                              <span className="sr-only">{r.label}</span>
-                            </button>
-                          ))}
-                          <button
-                            className="pulse-report"
-                            onClick={() => setReportTarget({ statementId: card.id, text: card.text })}
-                            aria-label="Report this statement"
-                          >
-                            <Flag size={15} />
-                          </button>
-                        </div>
-                      </article>
-                    ))}
-                  </div>
-                )}
-                <p className="pulse-deck-note">A fresh deck every day — said by no one, felt by everyone. Reaction counts are anonymous.</p>
-              </>
-            )}
-      </section>
-
-      {/* ---------------- Campus Personality ---------------- */}
-      <section className="pulse-section" aria-label="Campus Personality">
-        <div className="pulse-section-head">
-          <h2 className="pulse-kicker"><Trophy size={15}/> Campus Personality</h2>
-          {!activeQuiz && !outcome && !loading && quizzes.length > 0 && (
-            <span className="pulse-section-count">
-              {pendingQuizzes.length > 0 ? `${pendingQuizzes.length} to explore` : 'All caught up'}
+          <div className="pulse-feed-foot">
+            <span className="pulse-feed-foot-meta">
+              <Users size={13} aria-hidden="true" />
+              {daily.responsesTotal} vote{daily.responsesTotal === 1 ? '' : 's'}
+              {daily.responsesTotal < daily.minSample ? ` · unlocks at ${daily.minSample}` : ''}
             </span>
+            <button className="pulse-skip-inline" disabled={pending} onClick={() => void skipDaily()}>
+              Skip today
+            </button>
+          </div>
+        </>
+      ) : (
+        <>
+          <PulseResults daily={daily} />
+          <div className="pulse-feed-foot">
+            <span className="pulse-feed-foot-meta">
+              <Users size={13} aria-hidden="true" />
+              {daily.responsesTotal} vote{daily.responsesTotal === 1 ? '' : 's'} · {endsLabel(daily.endsAt)}
+            </span>
+            {daily.myVote !== null ? (
+              <span className="pulse-feed-voted-pill"><Check size={12} aria-hidden="true" /> Voted</span>
+            ) : (
+              <span className="pulse-quiet">Closed</span>
+            )}
+          </div>
+        </>
+      )}
+    </article>
+  ) : null
+
+  const swipeDeckCard = loading ? (
+    <span className="pulse-skel" style={{ width: '100%', height: 112 }} />
+  ) : sectionErrors.deck ? (
+    <div className="pulse-card pulse-empty-card small">
+      <p>Hot takes could not load right now.</p>
+      <p className="pulse-quiet">{sectionErrors.deck}</p>
+    </div>
+  ) : statements.length === 0 ? (
+    <div className="pulse-card pulse-empty-card small"><p>New relatable hot takes drop tomorrow.</p></div>
+  ) : deckRemaining > 0 && topCard ? (
+    <div className="pulse-deck2" aria-label={`Hot takes deck — ${deckRemaining} of ${statements.length} left today`}>
+      {nextCard && (
+        <article key={nextCard.id} className="pulse-card pulse-feed-card pulse-statement pulse-deck-under" aria-hidden="true">
+          <p className="pulse-statement-text">“{nextCard.text}”</p>
+        </article>
+      )}
+      <article
+        key={topCard.id}
+        className={[
+          'pulse-card', 'pulse-feed-card', 'pulse-statement', 'pulse-deck-top',
+          flying?.id === topCard.id ? `fly-${flying.dir}` : '',
+          drag?.id === topCard.id ? 'dragging' : '',
+        ].filter(Boolean).join(' ')}
+        style={topTransform}
+        onPointerDown={e => onCardPointerDown(e, topCard)}
+        onPointerMove={e => onCardPointerMove(e, topCard)}
+        onPointerUp={e => onCardPointerUp(e, topCard)}
+        onPointerCancel={e => onCardPointerUp(e, topCard)}
+      >
+        <div className="pulse-social-meta">
+          <span className="pulse-social-avatar subtle" aria-hidden="true">💬</span>
+          <div className="pulse-social-who">
+            <b>Am I the Only One?</b>
+            <span>Anonymous · {deckRemaining} of {statements.length} left</span>
+          </div>
+          <button
+            className="pulse-report"
+            onClick={() => setReportTarget({ statementId: topCard.id, text: topCard.text })}
+            aria-label="Report this statement"
+          >
+            <Flag size={15} />
+          </button>
+        </div>
+        <p className="pulse-statement-text">“{topCard.text}”</p>
+        <div className="pulse-reactions">
+          {PULSE_REACTIONS.map((r, i) => (
+            <button
+              key={i}
+              className={`pulse-reaction big ${topCard.my === i ? 'mine' : ''}`}
+              onClick={() => deckReact(topCard, i, i === 0 ? 'right' : i === 2 ? 'left' : 'tap')}
+              aria-pressed={topCard.my === i}
+            >
+              <span aria-hidden="true">{r.emoji}</span>
+              <span className="pulse-reaction-count">{topCard.counts[i] ?? 0}</span>
+              <span className="sr-only">{r.label}</span>
+            </button>
+          ))}
+        </div>
+        <div className="pulse-feed-foot">
+          <span className="pulse-feed-foot-meta">Swipe → same · ← not me</span>
+          {reactedCards.length > 0 && feedTab === 'feed' && (
+            <button type="button" className="pulse-skip-inline" onClick={() => setFeedTab('takes')}>
+              Your takes ({reactedCards.length}) →
+            </button>
           )}
         </div>
-        {activeQuiz ? (
-          (() => {
-            const theme = topicTheme(activeQuiz.quiz.category)
-            const meta = topicMeta(activeQuiz.quiz.category)
-            const curStep = activeQuiz.step
-            const totalSteps = activeQuiz.quiz.questions.length
-            const selectedPrior = activeQuiz.answers[curStep]
-            const alreadyTaken = myAttemptsByQuizId.has(activeQuiz.quiz.id)
-            const quizReward = engagement?.quizPointsReward ?? 0
-            return (
+      </article>
+    </div>
+  ) : (
+    <div className="pulse-card pulse-empty-card small pulse-deck-done">
+      <p><b>You’ve seen today’s hot takes!</b></p>
+      <p className="pulse-quiet">Fresh relatable statements drop tomorrow.</p>
+    </div>
+  )
+
+  const renderQuizSocialCard = (rq: (typeof pendingQuizzes)[number]) => {
+    const quiz = quizById.get(rq.id)
+    if (!quiz) return null
+    const theme = topicTheme(quiz.category)
+    const meta = topicMeta(quiz.category)
+    const reward = engagement?.quizPointsReward ?? 0
+    return (
+      <article
+        key={quiz.id}
+        className="pulse-card pulse-feed-card pulse-quiz-feedcard"
+        style={{ '--pt-ring': theme.ring } as CSSProperties}
+      >
+        <div className="pulse-social-meta">
+          <span className="pulse-social-avatar" style={{ background: theme.grad, color: '#fff' }} aria-hidden="true">
+            {meta.emoji}
+          </span>
+          <div className="pulse-social-who">
+            <b>Campus Quiz · {meta.label}</b>
+            <span>{quiz.questions.length} quick picks · {quizDurationLabel(quiz.questions.length)}</span>
+          </div>
+          {reward > 0 && <span className="pulse-feed-xp">+{reward} pts</span>}
+        </div>
+        <h3 className="pulse-question pulse-feed-question">{quiz.title}</h3>
+        <div className="pulse-feed-foot">
+          <span className="pulse-feed-foot-meta">
+            {rq.pickedForYou ? '✦ Picked for you' : 'Reveal your campus archetype'}
+          </span>
+          <button
+            type="button"
+            className="pulse-feed-cta"
+            style={{ background: theme.grad }}
+            onClick={() => void startQuiz(quiz)}
+          >
+            Play quiz <ArrowRight size={13} aria-hidden="true" />
+          </button>
+        </div>
+      </article>
+    )
+  }
+
+  const outcomeCard = outcome ? (() => {
+    const theme = topicTheme(outcome.quiz.category)
+    const meta = topicMeta(outcome.quiz.category)
+    const dist = outcome.distribution
+    const myDistRow = dist?.find(d => d.resultKey === outcome.resultKey)
+    return (
+      <div className={`pulse-card pulse-quiz-result ${prefersReducedMotion() ? 'reduced' : ''}`} ref={resultCardRef} style={{ '--pt-ring': theme.ring } as CSSProperties}>
+        <div className="pulse-result-hero" style={{ background: theme.grad }}>
+          {!prefersReducedMotion() && (
+            <QuizTopicCelebration category={outcome.quiz.category} playKey={outcome.playKey} />
+          )}
+          <span className="pulse-result-topic-badge">{meta.emoji} {meta.label}</span>
+          <span className="pulse-result-emoji" aria-hidden="true">{outcome.emoji}</span>
+          <p className="pulse-result-label">{outcome.label}</p>
+          {outcome.offlineQueued ? (
+            <span className="pulse-xp-toast subtle"><CloudOff size={12} aria-hidden="true" /> Saved offline · Syncs on reconnect</span>
+          ) : typeof outcome.pointsAwarded === 'number' && outcome.pointsAwarded > 0 ? (
+            <span className="pulse-xp-toast">+{outcome.pointsAwarded} Leaderboard pts earned · Auto-saved</span>
+          ) : outcome.isSavedReview ? (
+            <span className="pulse-xp-toast subtle"><CheckCircle2 size={12} aria-hidden="true" /> Saved result</span>
+          ) : outcome.firstAttempt === false ? (
+            <span className="pulse-xp-toast subtle"><CheckCircle2 size={12} aria-hidden="true" /> Auto-saved · Pts already claimed</span>
+          ) : (
+            <span className="pulse-xp-toast subtle"><CheckCircle2 size={12} aria-hidden="true" /> Auto-saved to Completed</span>
+          )}
+        </div>
+        <p className="pulse-result-blurb">{outcome.blurb}</p>
+        <p className="pulse-result-owner">
+          {identity ? `${identity.name} · ` : ''}{outcome.quiz.title}
+        </p>
+        {dist && dist.length > 0 ? (
+          <div className="pulse-result-dist" aria-label="How your campus compares">
+            <div className="pulse-dist-head">
+              <span>How your campus answered ({outcome.sampleSize ?? 0} students)</span>
+              {myDistRow && <b>{myDistRow.share}% got {outcome.label}</b>}
+            </div>
+            {dist.map(d => {
+              const mine = d.resultKey === outcome.resultKey
+              return (
+                <div key={d.resultKey} className={`pulse-dist-row ${mine ? 'mine' : ''}`}>
+                  <span className="pulse-dist-label">{d.emoji} {d.label}</span>
+                  <span className="pulse-dist-track" aria-hidden="true">
+                    <span className="pulse-dist-fill" style={{ width: `${Math.max(4, Math.min(100, d.share))}%` }} />
+                  </span>
+                  <span className="pulse-dist-pct">{d.share}%</span>
+                </div>
+              )
+            })}
+          </div>
+        ) : typeof outcome.sampleSize === 'number' && typeof outcome.minSample === 'number' && outcome.sampleSize < outcome.minSample ? (
+          <p className="pulse-quiet pulse-dist-pending">
+            Campus breakdown unlocks at {outcome.minSample} responses ({outcome.sampleSize}/{outcome.minSample} so far).
+          </p>
+        ) : null}
+        <div className="pulse-actions">
+          <button className="primary-button pulse-result-share" onClick={() => shareResult(`${outcome.emoji} ${outcome.label} — ${outcome.quiz.title}. Find your campus legend in CAMPUS Pulse.`)}>
+            {onSharePost ? <><Share2 size={15}/> Share archetype</> : <><Copy size={14}/> {copied ? 'Copied' : 'Copy result'}</>}
+          </button>
+          {onOpenLeaderboard && (
+            <button className="secondary-button" onClick={onOpenLeaderboard}>
+              <Trophy size={14} /> Leaderboard
+            </button>
+          )}
+          <button className="pulse-skip" onClick={() => void startQuiz(outcome.quiz, { fresh: true })}>
+            <RotateCcw size={13} /> Retake
+          </button>
+        </div>
+        {feedbackGiven !== outcome.quiz.id ? (
+          <div className="pulse-feedback" role="group" aria-label="Was this quiz interesting?">
+            <span className="pulse-quiet">More like this?</span>
+            <button className="pulse-feedback-btn" onClick={() => void sendResultFeedback('like')} aria-label="More like this">👍</button>
+            <button className="pulse-feedback-btn" onClick={() => void sendResultFeedback('dislike')} aria-label="Less like this">👎</button>
+          </div>
+        ) : (
+          <p className="pulse-quiet pulse-feedback-noted">Noted — thanks for steering your recommendations.</p>
+        )}
+        <p className="pulse-quiz-fineprint">Saved automatically — no Done tap needed.</p>
+      </div>
+    )
+  })() : null
+
+  const insightsListView = loading ? (
+    <span className="pulse-skel" style={{ width: '100%', height: 88 }} />
+  ) : sectionErrors.insights ? (
+    <div className="pulse-card pulse-empty-card small">
+      <p>Insights could not load right now.</p>
+      <p className="pulse-quiet">{sectionErrors.insights}</p>
+    </div>
+  ) : insights.length === 0 ? (
+    <div className="pulse-card pulse-empty-card small">
+      <p>No insights yet this week.</p>
+      <p className="pulse-quiet">Insights appear once enough of your campus takes part — nothing is estimated or invented.</p>
+    </div>
+  ) : (
+    <div className="pulse-insights">
+      {insights.map((ins, i) => {
+        const view = formatInsight(ins as unknown as Record<string, unknown>)
+        if (!view) return null
+        const sampleP = view.min > 0 ? Math.max(0, Math.min(1, view.sample / view.min)) : 1
+        return (
+          <article key={`${ins.key}:${i}`} className="pulse-card pulse-feed-card pulse-insight" style={{ '--i': i } as CSSProperties}>
+            <span className="pulse-insight-icon" aria-hidden="true">{view.icon}</span>
+            <div className="pulse-insight-main">
+              <p className="pulse-insight-title">{view.title}</p>
+              <p className="pulse-insight-body">{view.body}</p>
+              <div className="pulse-insight-sample" aria-hidden="true">
+                <span style={{ width: `${sampleP * 100}%` }} />
+              </div>
+              <p className="pulse-quiet pulse-insight-samplenote">
+                based on {view.sample} students{view.sample >= view.min ? '' : ` · ${view.min} needed`}
+              </p>
+              {view.explain && (
+                <details
+                  className="pulse-insight-explain"
+                  onToggle={e => { if ((e.target as HTMLDetailsElement).open) db.pulseEventLog('insight_opened', 'insight', null, { key: ins.key }) }}
+                >
+                  <summary>How this was calculated</summary>
+                  <p>{view.explain}</p>
+                  <p className="pulse-quiet">{view.sample} students took part{view.sample >= view.min ? ' — above the minimum sample of ' + view.min : '.'}</p>
+                </details>
+              )}
+            </div>
+          </article>
+        )
+      })}
+    </div>
+  )
+
+  return (
+    <div className="pulse-page">
+      {/* Crisp Editorial Social Header */}
+      <header className="pulse-feed-banner">
+        <div className="pulse-feed-banner-copy">
+          <h1 className="pulse-feed-h1">Campus Pulse</h1>
+          <p className="pulse-feed-sub">Share your opinion. See what campus thinks!</p>
+        </div>
+        <div className="pulse-feed-banner-actions">
+          <div className="pulse-banner-art" aria-hidden="true">
+            <span /><span /><span />
+          </div>
+          <button
+            className="pulse-gear"
+            onClick={() => setSettingsOpen(true)}
+            aria-label="Your interests and personalization settings"
+            title="Topics & Preferences"
+          >
+            <Settings size={18} />
+          </button>
+        </div>
+      </header>
+
+      {/* Clean single-row pill navigation (keeps feed uncluttered, everything 1 tap away) */}
+      {!activeQuiz && (
+        <nav className="pulse-filter-bar" data-no-page-swipe="true" aria-label="Campus Pulse sections">
+          <button
+            type="button"
+            className={`pulse-filter-pill ${feedTab === 'feed' ? 'on' : ''}`}
+            onClick={() => setFeedTab('feed')}
+          >
+            <Flame size={14} aria-hidden="true" /> For You
+          </button>
+          <button
+            type="button"
+            className={`pulse-filter-pill ${feedTab === 'quizzes' ? 'on' : ''}`}
+            onClick={() => setFeedTab('quizzes')}
+          >
+            <Sparkles size={14} aria-hidden="true" /> Quizzes
+            {pendingQuizzes.length > 0 && <span className="pulse-filter-badge">{pendingQuizzes.length}</span>}
+          </button>
+          <button
+            type="button"
+            className={`pulse-filter-pill ${feedTab === 'polls' ? 'on' : ''}`}
+            onClick={() => setFeedTab('polls')}
+          >
+            <Clock size={14} aria-hidden="true" /> Daily Poll
+          </button>
+          <button
+            type="button"
+            className={`pulse-filter-pill ${feedTab === 'takes' ? 'on' : ''}`}
+            onClick={() => setFeedTab('takes')}
+          >
+            <MessageSquareHeart size={14} aria-hidden="true" /> Hot Takes
+            {deckRemaining > 0 && <span className="pulse-filter-badge subtle">{deckRemaining}</span>}
+          </button>
+          <button
+            type="button"
+            className={`pulse-filter-pill ${feedTab === 'stats' ? 'on' : ''}`}
+            onClick={() => setFeedTab('stats')}
+          >
+            <Trophy size={14} aria-hidden="true" />
+            {engagement && (engagement.dailyStreak > 0 || engagement.pulsePointsWeek > 0)
+              ? `${engagement.dailyStreak}d · ${engagement.pulsePointsWeek} pts`
+              : 'Progress'}
+          </button>
+        </nav>
+      )}
+
+      {/* ---------------- Distraction-free Quiz Stage ---------------- */}
+      {activeQuiz ? (
+        (() => {
+          const theme = topicTheme(activeQuiz.quiz.category)
+          const meta = topicMeta(activeQuiz.quiz.category)
+          const curStep = activeQuiz.step
+          const totalSteps = activeQuiz.quiz.questions.length
+          const selectedPrior = activeQuiz.answers[curStep]
+          const alreadyTaken = myAttemptsByQuizId.has(activeQuiz.quiz.id)
+          const quizReward = engagement?.quizPointsReward ?? 0
+          return (
+            <section className="pulse-section" aria-label="Quiz in progress">
               <div className="pulse-card pulse-quiz" ref={quizCardRef} style={{ '--pt-ring': theme.ring, '--pt-grad': theme.grad } as CSSProperties}>
                 <div className="pulse-quiz-topbar">
                   {curStep > 0 ? (
@@ -1325,247 +1495,265 @@ export default function Pulse({ identity, configured, isMember, requireAuth, not
                   Pause for now — progress stays saved here
                 </button>
               </div>
-            )
-          })()
-        ) : null}
-
-        {!activeQuiz && outcome && (
-          (() => {
-            const theme = topicTheme(outcome.quiz.category)
-            const meta = topicMeta(outcome.quiz.category)
-            const dist = outcome.distribution
-            const myDistRow = dist?.find(d => d.resultKey === outcome.resultKey)
+            </section>
+          )
+        })()
+      ) : feedTab === 'feed' ? (
+        /* ---------------- Unified Social Feed ---------------- */
+        <div className="pulse-feed-stream">
+          {outcomeCard}
+          {dailyFeedCard}
+          {pendingQuizzes.slice(0, outcome ? 2 : 3).map(rq => renderQuizSocialCard(rq))}
+          {pendingQuizzes.length > (outcome ? 2 : 3) && (
+            <button type="button" className="pulse-feed-more" onClick={() => setFeedTab('quizzes')}>
+              See all {pendingQuizzes.length} open quizzes <ArrowRight size={14} aria-hidden="true" />
+            </button>
+          )}
+          {swipeDeckCard}
+          {insights.length > 0 && (() => {
+            const topInsight = formatInsight(insights[0] as unknown as Record<string, unknown>)
+            if (!topInsight) return null
             return (
-              <div className={`pulse-card pulse-quiz-result ${prefersReducedMotion() ? 'reduced' : ''}`} ref={resultCardRef} style={{ '--pt-ring': theme.ring } as CSSProperties}>
-                <div className="pulse-result-hero" style={{ background: theme.grad }}>
-                  {!prefersReducedMotion() && (
-                    <QuizTopicCelebration category={outcome.quiz.category} playKey={outcome.playKey} />
-                  )}
-                  <span className="pulse-result-topic-badge">{meta.emoji} {meta.label}</span>
-                  <span className="pulse-result-emoji" aria-hidden="true">{outcome.emoji}</span>
-                  <p className="pulse-result-label">{outcome.label}</p>
-                  {outcome.offlineQueued ? (
-                    <span className="pulse-xp-toast subtle"><CloudOff size={12} aria-hidden="true" /> Saved offline · Syncs on reconnect</span>
-                  ) : typeof outcome.pointsAwarded === 'number' && outcome.pointsAwarded > 0 ? (
-                    <span className="pulse-xp-toast">+{outcome.pointsAwarded} Leaderboard pts earned · Auto-saved</span>
-                  ) : outcome.isSavedReview ? (
-                    <span className="pulse-xp-toast subtle"><CheckCircle2 size={12} aria-hidden="true" /> Saved result</span>
-                  ) : outcome.firstAttempt === false ? (
-                    <span className="pulse-xp-toast subtle"><CheckCircle2 size={12} aria-hidden="true" /> Auto-saved · Pts already claimed</span>
-                  ) : (
-                    <span className="pulse-xp-toast subtle"><CheckCircle2 size={12} aria-hidden="true" /> Auto-saved to Completed</span>
-                  )}
-                </div>
-                <p className="pulse-result-blurb">{outcome.blurb}</p>
-                <p className="pulse-result-owner">
-                  {identity ? `${identity.name} · ` : ''}{outcome.quiz.title} · Campus Pulse
-                </p>
-                {dist && dist.length > 0 ? (
-                  <div className="pulse-result-dist" aria-label="How your campus compares">
-                    <div className="pulse-dist-head">
-                      <span>How your campus answered ({outcome.sampleSize ?? 0} students)</span>
-                      {myDistRow && <b>{myDistRow.share}% got {outcome.label}</b>}
-                    </div>
-                    {dist.map(d => {
-                      const mine = d.resultKey === outcome.resultKey
-                      return (
-                        <div key={d.resultKey} className={`pulse-dist-row ${mine ? 'mine' : ''}`}>
-                          <span className="pulse-dist-label">{d.emoji} {d.label}</span>
-                          <span className="pulse-dist-track" aria-hidden="true">
-                            <span className="pulse-dist-fill" style={{ width: `${Math.max(4, Math.min(100, d.share))}%` }} />
-                          </span>
-                          <span className="pulse-dist-pct">{d.share}%</span>
-                        </div>
-                      )
-                    })}
-                  </div>
-                ) : typeof outcome.sampleSize === 'number' && typeof outcome.minSample === 'number' && outcome.sampleSize < outcome.minSample ? (
-                  <p className="pulse-quiet pulse-dist-pending">
-                    Campus breakdown unlocks at {outcome.minSample} responses ({outcome.sampleSize}/{outcome.minSample} so far).
-                  </p>
-                ) : null}
-                <div className="pulse-actions">
-                  <button className="primary-button pulse-result-share" onClick={() => shareResult(`${outcome.emoji} ${outcome.label} — ${outcome.quiz.title}. Find your campus legend in CAMPUS Pulse.`)}>
-                    {onSharePost ? <><Share2 size={15}/> Share archetype</> : <><Copy size={14}/> {copied ? 'Copied' : 'Copy result'}</>}
+              <article className="pulse-card pulse-feed-card pulse-insight">
+                <span className="pulse-insight-icon" aria-hidden="true">{topInsight.icon}</span>
+                <div className="pulse-insight-main">
+                  <p className="pulse-insight-title">{topInsight.title}</p>
+                  <p className="pulse-insight-body">{topInsight.body}</p>
+                  <button type="button" className="pulse-skip-inline" onClick={() => setFeedTab('stats')}>
+                    See milestones & all campus insights →
                   </button>
+                </div>
+              </article>
+            )
+          })()}
+        </div>
+      ) : feedTab === 'quizzes' ? (
+        /* ---------------- Quizzes Tab ---------------- */
+        <section className="pulse-section" aria-label="Campus Personality">
+          {outcomeCard}
+          {loading ? (
+            <div className="pulse-deck">{[0, 1].map(i => <span key={i} className="pulse-skel" style={{ width: '100%', height: 84 }} />)}</div>
+          ) : sectionErrors.quizzes ? (
+            <div className="pulse-card pulse-empty-card small">
+              <p>Quizzes could not load right now.</p>
+              <p className="pulse-quiet">{sectionErrors.quizzes}</p>
+            </div>
+          ) : quizzes.length === 0 ? (
+            <div className="pulse-card pulse-empty-card small"><p>No quizzes yet — the first one is being authored.</p></div>
+          ) : (
+            <>
+              {outcome && pendingQuizzes.length > 0 && (
+                <p className="pulse-upnext-label">Up next · {pendingQuizzes.length} more to explore</p>
+              )}
+              {pendingQuizzes.length > 0 ? (
+                <div className="pulse-quiz-grid">
+                  {pendingQuizzes.map(rq => {
+                    const quiz = quizById.get(rq.id)
+                    if (!quiz) return null
+                    const theme = topicTheme(quiz.category)
+                    const meta = topicMeta(quiz.category)
+                    const reward = engagement?.quizPointsReward ?? 0
+                    return (
+                      <button
+                        key={quiz.id}
+                        className="pulse-quiz-tile2"
+                        style={{ '--pt-ring': theme.ring } as CSSProperties}
+                        onClick={() => void startQuiz(quiz)}
+                      >
+                        <span className="pulse-quiz-cover" style={{ background: theme.grad }}>
+                          <span className="pulse-quiz-cover-emoji" aria-hidden="true">{meta.emoji}</span>
+                          {rq.pickedForYou && <span className="pulse-quiz-picked">✦ Picked for you</span>}
+                          {reward > 0 && <span className="pulse-quiz-pts">+{reward} pts</span>}
+                        </span>
+                        <span className="pulse-quiz-title">{quiz.title}</span>
+                        <span className="pulse-quiz-meta">
+                          {meta.label} · {quiz.questions.length} Qs · {quizDurationLabel(quiz.questions.length)}
+                        </span>
+                      </button>
+                    )
+                  })}
+                </div>
+              ) : !outcome ? (
+                <div className="pulse-card pulse-quiz-caughtup">
+                  <span className="pulse-caughtup-icon" aria-hidden="true">🏆</span>
+                  <div>
+                    <b>You’ve completed all {completedQuizzes.length} campus {completedQuizzes.length === 1 ? 'quiz' : 'quizzes'}!</b>
+                    <p>New quizzes drop automatically — come back soon or check your campus rank.</p>
+                  </div>
                   {onOpenLeaderboard && (
-                    <button className="secondary-button" onClick={onOpenLeaderboard}>
-                      <Trophy size={14} /> Leaderboard
+                    <button type="button" className="secondary-button" onClick={onOpenLeaderboard}>
+                      See Leaderboard
                     </button>
                   )}
-                  <button className="pulse-skip" onClick={() => void startQuiz(outcome.quiz, { fresh: true })}>
-                    <RotateCcw size={13} /> Retake
-                  </button>
                 </div>
-                {feedbackGiven !== outcome.quiz.id ? (
-                  <div className="pulse-feedback" role="group" aria-label="Was this quiz interesting?">
-                    <span className="pulse-quiet">More like this?</span>
-                    <button className="pulse-feedback-btn" onClick={() => void sendResultFeedback('like')} aria-label="More like this">👍</button>
-                    <button className="pulse-feedback-btn" onClick={() => void sendResultFeedback('dislike')} aria-label="Less like this">👎</button>
-                  </div>
-                ) : (
-                  <p className="pulse-quiet pulse-feedback-noted">Noted — thanks for steering your recommendations.</p>
-                )}
-                <p className="pulse-quiz-fineprint">Saved automatically — no Done tap needed.</p>
-              </div>
-            )
-          })()
-        )}
+              ) : null}
 
-        {!activeQuiz && (loading ? (
-          <div className="pulse-deck">{[0, 1].map(i => <span key={i} className="pulse-skel" style={{ width: '100%', height: 84 }} />)}</div>
-        ) : sectionErrors.quizzes ? (
-          <div className="pulse-card pulse-empty-card small">
-            <p>Quizzes could not load right now.</p>
-            <p className="pulse-quiet">{sectionErrors.quizzes}</p>
-          </div>
-        ) : quizzes.length === 0 ? (
-          <div className="pulse-card pulse-empty-card small"><p>No quizzes yet — the first one is being authored.</p></div>
-        ) : (
-          <>
-            {outcome && pendingQuizzes.length > 0 && (
-              <p className="pulse-upnext-label">Up next · {pendingQuizzes.length} more to explore</p>
-            )}
-            {pendingQuizzes.length > 0 ? (
-              <div className="pulse-quiz-grid">
-                {pendingQuizzes.map(rq => {
+              {completedQuizzes.length > 0 && (
+                <div className="pulse-completed-shelf">
+                  <button
+                    type="button"
+                    className="pulse-completed-toggle"
+                    aria-expanded={completedOpen}
+                    onClick={() => setCompletedOpen(o => !o)}
+                  >
+                    <span><CheckCircle2 size={14} aria-hidden="true" /> Completed quizzes ({completedQuizzes.length})</span>
+                    <ChevronDown size={15} className={completedOpen ? 'open' : ''} aria-hidden="true" />
+                  </button>
+                  {completedOpen && (
+                    <div className="pulse-completed-list">
+                      {completedQuizzes.map(rq => {
+                        const quiz = quizById.get(rq.id)
+                        if (!quiz) return null
+                        const attempt = myAttemptsByQuizId.get(quiz.id)
+                        const earned = attempt ? quiz.results.find(r => r.resultKey === attempt.resultKey) : undefined
+                        const theme = topicTheme(quiz.category)
+                        const meta = topicMeta(quiz.category)
+                        return (
+                          <button
+                            key={quiz.id}
+                            type="button"
+                            className="pulse-completed-row"
+                            style={{ '--pt-ring': theme.ring } as CSSProperties}
+                            onClick={() => attempt ? void viewCompletedResult(quiz, attempt) : void startQuiz(quiz)}
+                          >
+                            <span className="pulse-completed-badge" style={{ background: theme.grad }} aria-hidden="true">
+                              {earned?.emoji ?? meta.emoji}
+                            </span>
+                            <span className="pulse-completed-info">
+                              <b>{quiz.title}</b>
+                              <small>{earned ? `${earned.label} · ${meta.label}` : meta.label}</small>
+                            </span>
+                            <span className="pulse-completed-cta">View result</span>
+                          </button>
+                        )
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+            </>
+          )}
+        </section>
+      ) : feedTab === 'polls' ? (
+        /* ---------------- Daily Poll Tab ---------------- */
+        <section className="pulse-section" aria-label="Daily Poll">
+          {dailyFeedCard}
+          <h2 className="pulse-kicker"><BarChart3 size={15}/> Campus Insights</h2>
+          {insightsListView}
+        </section>
+      ) : feedTab === 'takes' ? (
+        /* ---------------- Hot Takes Tab ---------------- */
+        <section className="pulse-section" aria-label="Am I the Only One?">
+          {swipeDeckCard}
+          {reactedCards.length > 0 && (
+            <div className="pulse-recap">
+              <p className="pulse-recap-title">Your takes today</p>
+              {reactedCards.map(card => (
+                <article key={card.id} className="pulse-card pulse-statement compact">
+                  <p className="pulse-statement-text">“{card.text}”</p>
+                  <div className="pulse-reactions">
+                    {PULSE_REACTIONS.map((r, i) => (
+                      <button
+                        key={i}
+                        className={`pulse-reaction ${card.my === i ? 'mine' : ''}`}
+                        onClick={() => void react(card, i)}
+                        aria-pressed={card.my === i}
+                        title={r.label}
+                      >
+                        <span aria-hidden="true">{r.emoji}</span>
+                        <span className="pulse-reaction-count">{card.counts[i] ?? 0}</span>
+                        <span className="sr-only">{r.label}</span>
+                      </button>
+                    ))}
+                    <button
+                      className="pulse-report"
+                      onClick={() => setReportTarget({ statementId: card.id, text: card.text })}
+                      aria-label="Report this statement"
+                    >
+                      <Flag size={15} />
+                    </button>
+                  </div>
+                </article>
+              ))}
+            </div>
+          )}
+        </section>
+      ) : (
+        /* ---------------- Progress, Milestones & Insights Tab ---------------- */
+        <section className="pulse-section" aria-label="Your Pulse Progress & Insights">
+          {engagement && (
+            <div className="pulse-card pulse-feed-card">
+              <div className="pulse-engage-bar" style={{ marginTop: 0 }}>
+                <span className="pulse-engage-pill">
+                  <Flame size={13} aria-hidden="true" /> <b>{engagement.dailyStreak}d</b> streak
+                </span>
+                <span className="pulse-engage-pill">
+                  <CheckCircle2 size={13} aria-hidden="true" /> <b>{engagement.quizzesCompleted}/{engagement.totalQuizzes}</b> quizzes
+                </span>
+                {onOpenLeaderboard ? (
+                  <button type="button" className="pulse-engage-pill pulse-engage-link" onClick={onOpenLeaderboard}>
+                    <Trophy size={13} aria-hidden="true" /> <b>{engagement.pulsePointsWeek} pts</b> this week · Leaderboard →
+                  </button>
+                ) : (
+                  <span className="pulse-engage-pill">
+                    <Trophy size={13} aria-hidden="true" /> <b>{engagement.pulsePointsWeek} pts</b> this week
+                  </span>
+                )}
+              </div>
+              <div className="pulse-hero-badges" aria-label="Your milestones" style={{ marginTop: 10 }}>
+                {MILESTONE_KEYS.map(key => {
+                  const earned = awarded.has(key)
+                  const meta = MILESTONES[key]
+                  return (
+                    <span key={key} className={`pulse-chip ${earned ? 'earned' : ''}`} title={meta.hint}>
+                      <span aria-hidden="true">{meta.emoji}</span> {meta.label}
+                    </span>
+                  )
+                })}
+              </div>
+              <p className="pulse-hero-note" style={{ marginTop: 6 }}>Milestones are optional keepsakes — skipping a day never costs you anything.</p>
+            </div>
+          )}
+          {completedQuizzes.length > 0 && (
+            <div className="pulse-completed-shelf" style={{ marginTop: 0 }}>
+              <div className="pulse-completed-list" style={{ borderTop: 'none' }}>
+                {completedQuizzes.map(rq => {
                   const quiz = quizById.get(rq.id)
                   if (!quiz) return null
+                  const attempt = myAttemptsByQuizId.get(quiz.id)
+                  const earned = attempt ? quiz.results.find(r => r.resultKey === attempt.resultKey) : undefined
                   const theme = topicTheme(quiz.category)
                   const meta = topicMeta(quiz.category)
-                  const reward = engagement?.quizPointsReward ?? 0
                   return (
                     <button
                       key={quiz.id}
-                      className="pulse-quiz-tile2"
+                      type="button"
+                      className="pulse-completed-row"
                       style={{ '--pt-ring': theme.ring } as CSSProperties}
-                      onClick={() => void startQuiz(quiz)}
+                      onClick={() => {
+                        setFeedTab('quizzes')
+                        if (attempt) void viewCompletedResult(quiz, attempt)
+                        else void startQuiz(quiz)
+                      }}
                     >
-                      <span className="pulse-quiz-cover" style={{ background: theme.grad }}>
-                        <span className="pulse-quiz-cover-emoji" aria-hidden="true">{meta.emoji}</span>
-                        {rq.pickedForYou && <span className="pulse-quiz-picked">✦ Picked for you</span>}
-                        {reward > 0 && <span className="pulse-quiz-pts">+{reward} pts</span>}
+                      <span className="pulse-completed-badge" style={{ background: theme.grad }} aria-hidden="true">
+                        {earned?.emoji ?? meta.emoji}
                       </span>
-                      <span className="pulse-quiz-title">{quiz.title}</span>
-                      <span className="pulse-quiz-meta">
-                        {meta.label} · {quiz.questions.length} Qs · {quizDurationLabel(quiz.questions.length)}
+                      <span className="pulse-completed-info">
+                        <b>{quiz.title}</b>
+                        <small>{earned ? `${earned.label} · ${meta.label}` : meta.label}</small>
                       </span>
+                      <span className="pulse-completed-cta">View result</span>
                     </button>
                   )
                 })}
               </div>
-            ) : !outcome ? (
-              <div className="pulse-card pulse-quiz-caughtup">
-                <span className="pulse-caughtup-icon" aria-hidden="true">🏆</span>
-                <div>
-                  <b>You’ve completed all {completedQuizzes.length} campus {completedQuizzes.length === 1 ? 'quiz' : 'quizzes'}!</b>
-                  <p>New quizzes drop automatically — come back soon or see how your points rank across campus.</p>
-                </div>
-                {onOpenLeaderboard && (
-                  <button type="button" className="secondary-button" onClick={onOpenLeaderboard}>
-                    See Leaderboard
-                  </button>
-                )}
-              </div>
-            ) : null}
-
-            {completedQuizzes.length > 0 && (
-              <div className="pulse-completed-shelf">
-                <button
-                  type="button"
-                  className="pulse-completed-toggle"
-                  aria-expanded={completedOpen}
-                  onClick={() => setCompletedOpen(o => !o)}
-                >
-                  <span><CheckCircle2 size={14} aria-hidden="true" /> Completed quizzes ({completedQuizzes.length})</span>
-                  <ChevronDown size={15} className={completedOpen ? 'open' : ''} aria-hidden="true" />
-                </button>
-                {completedOpen && (
-                  <div className="pulse-completed-list">
-                    {completedQuizzes.map(rq => {
-                      const quiz = quizById.get(rq.id)
-                      if (!quiz) return null
-                      const attempt = myAttemptsByQuizId.get(quiz.id)
-                      const earned = attempt ? quiz.results.find(r => r.resultKey === attempt.resultKey) : undefined
-                      const theme = topicTheme(quiz.category)
-                      const meta = topicMeta(quiz.category)
-                      return (
-                        <button
-                          key={quiz.id}
-                          type="button"
-                          className="pulse-completed-row"
-                          style={{ '--pt-ring': theme.ring } as CSSProperties}
-                          onClick={() => attempt ? void viewCompletedResult(quiz, attempt) : void startQuiz(quiz)}
-                        >
-                          <span className="pulse-completed-badge" style={{ background: theme.grad }} aria-hidden="true">
-                            {earned?.emoji ?? meta.emoji}
-                          </span>
-                          <span className="pulse-completed-info">
-                            <b>{quiz.title}</b>
-                            <small>{earned ? `${earned.label} · ${meta.label}` : meta.label}</small>
-                          </span>
-                          <span className="pulse-completed-cta">View result</span>
-                        </button>
-                      )
-                    })}
-                  </div>
-                )}
-              </div>
-            )}
-          </>
-        ))}
-      </section>
-
-      {/* ---------------- Campus Insights ---------------- */}
-      <section className="pulse-section" aria-label="Campus Insights">
-        <h2 className="pulse-kicker"><BarChart3 size={15}/> Campus Insights</h2>
-        {loading
-          ? <span className="pulse-skel" style={{ width: '100%', height: 88 }} />
-          : sectionErrors.insights ? (
-            <div className="pulse-card pulse-empty-card small">
-              <p>Insights could not load right now.</p>
-              <p className="pulse-quiet">{sectionErrors.insights}</p>
-            </div>
-          ) : insights.length === 0 ? (
-            <div className="pulse-card pulse-empty-card small">
-              <p>No insights yet this week.</p>
-              <p className="pulse-quiet">Insights appear once enough of your campus takes part — nothing is estimated or invented.</p>
-            </div>
-          ) : (
-            <div className="pulse-insights">
-              {insights.map((ins, i) => {
-                const view = formatInsight(ins as unknown as Record<string, unknown>)
-                if (!view) return null   // non-whitelisted server keys render nothing — never invented copy
-                const sampleP = view.min > 0 ? Math.max(0, Math.min(1, view.sample / view.min)) : 1
-                return (
-                  <article key={`${ins.key}:${i}`} className="pulse-card pulse-insight" style={{ '--i': i } as CSSProperties}>
-                    <span className="pulse-insight-icon" aria-hidden="true">{view.icon}</span>
-                    <div className="pulse-insight-main">
-                      <p className="pulse-insight-title">{view.title}</p>
-                      <p className="pulse-insight-body">{view.body}</p>
-                      <div className="pulse-insight-sample" aria-hidden="true">
-                        <span style={{ width: `${sampleP * 100}%` }} />
-                      </div>
-                      <p className="pulse-quiet pulse-insight-samplenote">
-                        based on {view.sample} students{view.sample >= view.min ? '' : ` · ${view.min} needed`}
-                      </p>
-                      {view.explain && (
-                        <details
-                          className="pulse-insight-explain"
-                          onToggle={e => { if ((e.target as HTMLDetailsElement).open) db.pulseEventLog('insight_opened', 'insight', null, { key: ins.key }) }}
-                        >
-                          <summary>How this was calculated</summary>
-                          <p>{view.explain}</p>
-                          <p className="pulse-quiet">{view.sample} students took part{view.sample >= view.min ? ' — above the minimum sample of ' + view.min : '.'}</p>
-                        </details>
-                      )}
-                    </div>
-                  </article>
-                )
-              })}
             </div>
           )}
-      </section>
+          <h2 className="pulse-kicker"><BarChart3 size={15}/> Campus Insights</h2>
+          {insightsListView}
+        </section>
+      )}
 
       {settingsOpen && (
         <SettingsSheet

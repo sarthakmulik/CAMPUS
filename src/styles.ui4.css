@@ -1760,6 +1760,149 @@ textarea:disabled {
 
 /* ---- page head + settings gear ---- */
 .pulse-head { display: flex; align-items: center; justify-content: space-between; gap: 8px }
+.pulse-feed-banner {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 4px 2px 2px;
+}
+.pulse-feed-banner-copy { min-width: 0 }
+.pulse-feed-h1 {
+  margin: 0; font-size: 26px; font-weight: 850; letter-spacing: -.6px; line-height: 1.12;
+  color: var(--ink-strong);
+}
+.pulse-feed-sub {
+  margin: 4px 0 0; font-size: 13.5px; color: var(--ink-secondary); line-height: 1.35;
+}
+.pulse-feed-banner-actions { display: flex; align-items: center; gap: 8px; flex: none }
+.pulse-banner-art {
+  width: 58px; height: 42px; border-radius: 16px;
+  background: var(--brand-soft);
+  display: inline-flex; align-items: flex-end; justify-content: center; gap: 5px;
+  padding: 8px 10px;
+}
+.pulse-banner-art span {
+  width: 7px; border-radius: 999px;
+  background: linear-gradient(180deg, var(--brand), #a78bfa);
+}
+.pulse-banner-art span:nth-child(1) { height: 12px; opacity: .55 }
+.pulse-banner-art span:nth-child(2) { height: 19px; opacity: .8 }
+.pulse-banner-art span:nth-child(3) { height: 26px }
+@media (max-width: 400px) { .pulse-banner-art { display: none } }
+
+/* ---- horizontal filter pill strip (matches social feed header) ---- */
+.pulse-filter-bar {
+  display: flex; align-items: center; gap: 8px;
+  overflow-x: auto; scrollbar-width: none;
+  margin: -6px -4px 0; padding: 4px;
+}
+.pulse-filter-bar::-webkit-scrollbar { display: none }
+.pulse-filter-pill {
+  flex: none;
+  display: inline-flex; align-items: center; gap: 6px;
+  min-height: 38px; padding: 7px 14px; border-radius: 999px;
+  border: 1px solid var(--line); background: var(--surface);
+  color: var(--ink); font-size: 13px; font-weight: 600;
+  cursor: pointer; touch-action: manipulation; -webkit-tap-highlight-color: transparent;
+  transition: transform .1s ease, background-color .15s ease, border-color .15s ease, color .15s ease;
+}
+.pulse-filter-pill:active { transform: scale(.96) }
+.pulse-filter-pill.on {
+  background: var(--brand-soft); border-color: color-mix(in srgb, var(--brand) 36%, transparent);
+  color: var(--brand-ink); font-weight: 700;
+}
+.pulse-filter-pill svg { flex: none }
+.pulse-filter-badge {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 18px; height: 18px; padding: 0 5px; border-radius: 999px;
+  font-size: 11px; font-weight: 800; line-height: 1;
+  background: var(--brand); color: #fff;
+}
+.pulse-filter-badge.subtle { background: var(--surface-raised); color: var(--ink-secondary) }
+
+/* ---- social feed card layout ---- */
+.pulse-feed-stream { display: flex; flex-direction: column; gap: 14px }
+.pulse-feed-card {
+  border-radius: 20px; padding: 16px; gap: 12px;
+  box-shadow: 0 2px 12px rgba(20, 30, 60, .04);
+}
+.pulse-social-meta { display: flex; align-items: center; gap: 10px }
+.pulse-social-avatar {
+  width: 34px; height: 34px; border-radius: 999px; flex: none;
+  display: inline-flex; align-items: center; justify-content: center;
+  font-size: 16px; background: var(--brand-soft); color: var(--brand-ink);
+}
+.pulse-social-avatar.subtle { background: var(--surface-raised) }
+.pulse-social-who { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px }
+.pulse-social-who b { font-size: 13.5px; font-weight: 700; color: var(--ink-strong) }
+.pulse-social-who span { font-size: 11.5px; color: var(--ink-secondary) }
+.pulse-feed-xp {
+  font-size: 11px; font-weight: 800; color: var(--brand-ink);
+  background: var(--brand-soft); padding: 4px 9px; border-radius: 999px; flex: none;
+}
+.pulse-feed-question { font-size: 16.5px; font-weight: 750; line-height: 1.32; margin: 0 }
+.pulse-feed-option { min-height: 46px; border-radius: 13px; background: var(--surface-raised); border-color: var(--line) }
+.pulse-feed-foot {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding-top: 2px;
+}
+.pulse-feed-foot-meta {
+  display: inline-flex; align-items: center; gap: 5px;
+  font-size: 12px; color: var(--ink-secondary);
+}
+.pulse-feed-voted-pill {
+  display: inline-flex; align-items: center; gap: 4px;
+  font-size: 12px; font-weight: 700; color: var(--brand-ink);
+  background: var(--brand-soft); padding: 5px 11px; border-radius: 999px;
+}
+.pulse-skip-inline {
+  background: transparent; border: none; padding: 6px 2px;
+  font-size: 12.5px; font-weight: 600; color: var(--brand-ink);
+  cursor: pointer; min-height: 36px;
+}
+.pulse-feed-cta {
+  display: inline-flex; align-items: center; gap: 5px;
+  min-height: 38px; padding: 0 14px; border-radius: 999px;
+  border: none; color: #fff; font-size: 12.5px; font-weight: 700;
+  cursor: pointer; box-shadow: 0 3px 10px rgba(95, 76, 240, .2);
+}
+.pulse-feed-cta:active { transform: scale(.96) }
+.pulse-feed-more {
+  align-self: center;
+  display: inline-flex; align-items: center; gap: 6px;
+  min-height: 40px; padding: 0 16px; border-radius: 999px;
+  background: var(--surface); border: 1px solid var(--line);
+  color: var(--brand-ink); font-size: 13px; font-weight: 700; cursor: pointer;
+}
+
+/* ---- reference-style poll result bar pills ---- */
+.pulse-feed-poll-row {
+  position: relative; display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 11px 13px; border-radius: 13px; overflow: hidden;
+  background: var(--surface-raised); border: 1px solid var(--line);
+}
+.pulse-feed-poll-row.mine {
+  border-color: color-mix(in srgb, var(--brand) 42%, transparent);
+}
+.pulse-feed-poll-fill {
+  position: absolute; left: 0; top: 0; bottom: 0; width: var(--pct, 0%);
+  background: color-mix(in srgb, var(--brand) 14%, transparent);
+  border-radius: 12px;
+  transition: width .55s var(--ease-out, ease-out);
+  pointer-events: none;
+}
+.pulse-feed-poll-row.mine .pulse-feed-poll-fill {
+  background: color-mix(in srgb, var(--brand) 22%, transparent);
+}
+.pulse-feed-poll-label, .pulse-feed-poll-pct { position: relative; z-index: 1 }
+.pulse-feed-poll-label {
+  display: inline-flex; align-items: center; gap: 7px; min-width: 0;
+  font-size: 14px; font-weight: 600; color: var(--ink-strong);
+}
+.pulse-feed-poll-row.mine .pulse-feed-poll-label { color: var(--brand-ink); font-weight: 700 }
+.pulse-feed-poll-check { color: var(--brand-ink); flex: none }
+.pulse-feed-poll-pct {
+  font-size: 13.5px; font-weight: 750; color: var(--ink-strong);
+  font-variant-numeric: tabular-nums; flex: none;
+}
 .pulse-gear {
   display: inline-flex; align-items: center; justify-content: center;
   width: 44px; height: 44px; flex: none;   /* 44: minimum comfortable touch target */
