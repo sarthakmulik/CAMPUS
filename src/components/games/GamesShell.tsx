@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type CSSProperties, type FormEvent } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useState, type CSSProperties, type FormEvent } from 'react'
 import {
   Award, Check, Compass, Crosshair, Flame, Gamepad2, Globe, KeyRound, Lock, MapPin, Plus, Radio,
   RefreshCw, Shield, Trophy, Users, X,
@@ -22,6 +22,8 @@ import type {
 import CreateRoomModal from './CreateRoomModal'
 import GameLobby from './GameLobby'
 import '../../styles.games.css'
+
+const TacticalMap3D = lazy(() => import('./TacticalMap3D'))
 
 type Identity = { id: string; name: string; username: string; initials: string }
 
@@ -583,10 +585,42 @@ export default function GamesShell({
             <div className="games-anywhere-copy">
               <b>Play Anywhere Mode Enabled</b>
               <p>
-                You are not restricted to preset campuses. Drop a play zone around your current GPS location or select any preset below — interactive 3D map boundary picking unlocks next in Phase 3.
+                Drop a play boundary anywhere using GPS or tap any ground below to inspect 3D buildings and safe boundaries before launching your room.
               </p>
             </div>
           </section>
+
+          {selectedArena && (
+            <section className="games-card" aria-label="Interactive 3D play area preview">
+              <div className="games-card-head">
+                <b><MapPin size={14} /> {selectedArena.name} · 3D Map</b>
+                <button
+                  type="button"
+                  className="primary-button games-xs-btn"
+                  onClick={() => setCreateOpen(true)}
+                >
+                  Create Room Here
+                </button>
+              </div>
+              <Suspense fallback={<div className="games-skel games-skel-map" />}>
+                <TacticalMap3D
+                  centerLat={selectedArena.centerLat}
+                  centerLng={selectedArena.centerLng}
+                  boundaryRadiusM={selectedArena.defaultRadiusM}
+                  height={250}
+                  editableCenter
+                  onCenterChange={(lat, lng) => {
+                    setSelectedArena(prev =>
+                      prev
+                        ? { ...prev, id: '', name: 'Custom Selected Pin', locality: 'Custom GPS', centerLat: lat, centerLng: lng, isPreset: false }
+                        : prev,
+                    )
+                  }}
+                  onMapError={msg => notify(msg)}
+                />
+              </Suspense>
+            </section>
+          )}
 
           <section className="games-section" aria-label="Curated preset arenas">
             <div className="games-section-head">

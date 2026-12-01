@@ -1,0 +1,570 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import * as maplibregl from 'maplibre-gl'
+import 'maplibre-gl/dist/maplibre-gl.css'
+import { Box, Compass, Crosshair, Layers, LocateFixed } from 'lucide-react'
+import { buildZoneOverlayGeoJson, circleRingCoords } from '../../lib/games/geo'
+import { getCurrentGpsFix } from '../../lib/games/geolocation'
+
+export type MapPlayerMarker = {
+  id: string
+  label: string
+  lat: number
+  lng: number
+  kind: 'self' | 'hunter' | 'runner' | 'teammate' | 'target'
+  headingDeg?: number | null
+  subtitle?: string
+}
+
+export type MapObjectiveMarker = {
+  id: string
+  label: string
+  lat: number
+  lng: number
+  completed?: boolean
+  points?: number
+}
+
+export type MapClueMarker = {
+  id: string
+  label: string
+  lat: number
+  lng: number
+  radiusM?: number
+}
+
+export type MapExclusionZone = {
+  lat: number
+  lng: number
+  radiusM: number
+  label?: string
+}
+
+type Props = {
+  centerLat: number
+  centerLng: number
+  boundaryRadiusM: number
+  safeRadiusM?: number
+  height?: number | string
+  interactive?: boolean
+  editableCenter?: boolean
+  followSelf?: boolean
+  selfFix?: { lat: number; lng: number; headingDeg?: number | null; accuracyM?: number } | null
+  markers?: MapPlayerMarker[]
+  objectives?: MapObjectiveMarker[]
+  clues?: MapClueMarker[]
+  exclusions?: MapExclusionZone[]
+  targetCoord?: { lat: number; lng: number } | null
+  onCenterChange?: (lat: number, lng: number) => void
+  onGpsLocated?: (lat: number, lng: number) => void
+  onMapError?: (msg: string) => void
+}
+
+const OPENFREEMAP_LIBERTY_STYLE = 'https://tiles.openfreemap.org/styles/liberty'
+
+const OSM_RASTER_FALLBACK_STYLE: maplibregl.StyleSpecification = {
+  version: 8,
+  sources: {
+    osm: {
+      type: 'raster',
+      tiles: ['https://tile.openstreetmap.org/{z}/{x}/{y}.png'],
+      tileSize: 256,
+      attribution: '&copy; OpenStreetMap contributors',
+    },
+  },
+  layers: [
+    {
+      id: 'osm-tiles',
+      type: 'raster',
+      source: 'osm',
+      minzoom: 0,
+      maxzoom: 19,
+    },
+  ],
+}
+
+const ZONE_SOURCE = 'campus-games-zones'
+const EXCLUSION_SOURCE = 'campus-games-exclusions'
+const CLUE_RING_SOURCE = 'campus-games-clue-rings'
+const GUIDE_LINE_SOURCE = 'campus-games-guide-line'
+
+function zoomForRadius(radiusM: number): number {
+  if (radiusM <= 250) return 16.4
+  if (radiusM <= 550) return 15.4
+  if (radiusM <= 1100) return 14.3
+  if (radiusM <= 2200) return 13.2
+  return 12.2
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+}
+
+export default function TacticalMap3D({
+  centerLat,
+  centerLng,
+  boundaryRadiusM,
+  safeRadiusM,
+  height = 290,
+  interactive = true,
+  editableCenter = false,
+  followSelf = false,
+  selfFix,
+  markers = [],
+  objectives = [],
+  clues = [],
+  exclusions = [],
+  targetCoord = null,
+  onCenterChange,
+  onGpsLocated,
+  onMapError,
+}: Props) {
+  const containerRef = useRef<HTMLDivElement | null>(null)
+  const mapRef = useRef<maplibregl.Map | null>(null)
+  const domMarkersRef = useRef<maplibregl.Marker[]>([])
+  const centerMarkerRef = useRef<maplibregl.Marker | null>(null)
+  const switchedFallbackRef = useRef(false)
+  const styleReadyRef = useRef(false)
+
+  const [is3d, setIs3d] = useState(true)
+  const [webglError, setWebglError] = useState<string | null>(null)
+  const [locating, setLocating] = useState(false)
+
+  const zoneGeoJson = useMemo(
+    () =>
+      buildZoneOverlayGeoJson({
+        centerLat,
+        centerLng,
+        boundaryRadiusM,
+        safeRadiusM,
+      }),
+    [centerLat, centerLng, boundaryRadiusM, safeRadiusM],
+  )
+
+  const exclusionGeoJson = useMemo(
+    () => ({
+      type: 'FeatureCollection' as const,
+      features: exclusions.map((z, idx) => ({
+        type: 'Feature' as const,
+        properties: { label: z.label ?? `Restricted ${idx + 1}` },
+        geometry: {
+          type: 'Polygon' as const,
+          coordinates: [circleRingCoords(z.lat, z.lng, z.radiusM, 40)],
+        },
+      })),
+    }),
+    [exclusions],
+  )
+
+  const clueRingGeoJson = useMemo(
+    () => ({
+      type: 'FeatureCollection' as const,
+      features: clues
+        .filter(c => (c.radiusM ?? 0) > 10)
+        .map(c => ({
+          type: 'Feature' as const,
+          properties: { label: c.label },
+          geometry: {
+            type: 'Polygon' as const,
+            coordinates: [circleRingCoords(c.lat, c.lng, c.radiusM ?? 45, 36)],
+          },
+        })),
+    }),
+    [clues],
+  )
+
+  const guideGeoJson = useMemo(() => {
+    const startLat = selfFix?.lat
+    const startLng = selfFix?.lng
+    if (
+      startLat === undefined ||
+      startLng === undefined ||
+      !targetCoord ||
+      !Number.isFinite(targetCoord.lat) ||
+      !Number.isFinite(targetCoord.lng)
+    ) {
+      return { type: 'FeatureCollection' as const, features: [] }
+    }
+    return {
+      type: 'FeatureCollection' as const,
+      features: [
+        {
+          type: 'Feature' as const,
+          properties: {},
+          geometry: {
+            type: 'LineString' as const,
+            coordinates: [
+              [startLng, startLat],
+              [targetCoord.lng, targetCoord.lat],
+            ],
+          },
+        },
+      ],
+    }
+  }, [selfFix?.lat, selfFix?.lng, targetCoord])
+
+  const syncVectorLayers = (map: maplibregl.Map) => {
+    const ensureGeoJsonSource = (id: string, data: GeoJSON.GeoJSON) => {
+      const existing = map.getSource(id) as maplibregl.GeoJSONSource | undefined
+      if (existing) {
+        existing.setData(data)
+      } else {
+        map.addSource(id, { type: 'geojson', data })
+      }
+    }
+
+    ensureGeoJsonSource(ZONE_SOURCE, zoneGeoJson)
+    if (!map.getLayer('cg-veil-fill')) {
+      map.addLayer({
+        id: 'cg-veil-fill',
+        type: 'fill',
+        source: ZONE_SOURCE,
+        filter: ['==', ['get', 'kind'], 'out_of_bounds_veil'],
+        paint: { 'fill-color': '#0f172a', 'fill-opacity': 0.34 },
+      })
+    }
+    if (!map.getLayer('cg-safe-fill')) {
+      map.addLayer({
+        id: 'cg-safe-fill',
+        type: 'fill',
+        source: ZONE_SOURCE,
+        filter: ['==', ['get', 'kind'], 'safe_zone'],
+        paint: { 'fill-color': '#10b981', 'fill-opacity': 0.08 },
+      })
+    }
+    if (!map.getLayer('cg-safe-line')) {
+      map.addLayer({
+        id: 'cg-safe-line',
+        type: 'line',
+        source: ZONE_SOURCE,
+        filter: ['==', ['get', 'kind'], 'safe_zone'],
+        paint: { 'line-color': '#10b981', 'line-width': 2.5 },
+      })
+    }
+    if (!map.getLayer('cg-boundary-line')) {
+      map.addLayer({
+        id: 'cg-boundary-line',
+        type: 'line',
+        source: ZONE_SOURCE,
+        filter: ['==', ['get', 'kind'], 'boundary'],
+        paint: {
+          'line-color': '#ef4444',
+          'line-width': 2,
+          'line-dasharray': [3, 2],
+        },
+      })
+    }
+
+    ensureGeoJsonSource(EXCLUSION_SOURCE, exclusionGeoJson)
+    if (!map.getLayer('cg-exclusion-fill')) {
+      map.addLayer({
+        id: 'cg-exclusion-fill',
+        type: 'fill',
+        source: EXCLUSION_SOURCE,
+        paint: { 'fill-color': '#ef4444', 'fill-opacity': 0.25 },
+      })
+    }
+    if (!map.getLayer('cg-exclusion-line')) {
+      map.addLayer({
+        id: 'cg-exclusion-line',
+        type: 'line',
+        source: EXCLUSION_SOURCE,
+        paint: { 'line-color': '#dc2626', 'line-width': 1.8 },
+      })
+    }
+
+    ensureGeoJsonSource(CLUE_RING_SOURCE, clueRingGeoJson)
+    if (!map.getLayer('cg-clue-fill')) {
+      map.addLayer({
+        id: 'cg-clue-fill',
+        type: 'fill',
+        source: CLUE_RING_SOURCE,
+        paint: { 'fill-color': '#f59e0b', 'fill-opacity': 0.16 },
+      })
+    }
+    if (!map.getLayer('cg-clue-line')) {
+      map.addLayer({
+        id: 'cg-clue-line',
+        type: 'line',
+        source: CLUE_RING_SOURCE,
+        paint: { 'line-color': '#f59e0b', 'line-width': 1.6, 'line-dasharray': [2, 2] },
+      })
+    }
+
+    ensureGeoJsonSource(GUIDE_LINE_SOURCE, guideGeoJson)
+    if (!map.getLayer('cg-guide-line')) {
+      map.addLayer({
+        id: 'cg-guide-line',
+        type: 'line',
+        source: GUIDE_LINE_SOURCE,
+        paint: {
+          'line-color': '#6654f5',
+          'line-width': 3.5,
+          'line-dasharray': [2, 1.5],
+        },
+      })
+    }
+  }
+
+  useEffect(() => {
+    const el = containerRef.current
+    if (!el) return
+    let map: maplibregl.Map | null = null
+    styleReadyRef.current = false
+    switchedFallbackRef.current = false
+
+    try {
+      map = new maplibregl.Map({
+        container: el,
+        style: OPENFREEMAP_LIBERTY_STYLE,
+        center: [centerLng, centerLat],
+        zoom: zoomForRadius(boundaryRadiusM),
+        pitch: is3d ? 50 : 0,
+        bearing: 0,
+        interactive,
+        attributionControl: false,
+      })
+      mapRef.current = map
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '3D WebGL map unavailable on this device.'
+      setWebglError(msg)
+      onMapError?.(msg)
+      return
+    }
+
+    map.on('style.load', () => {
+      styleReadyRef.current = true
+      if (map) syncVectorLayers(map)
+    })
+
+    map.on('error', (e: unknown) => {
+      const status = (e as { error?: { status?: number } })?.error?.status
+      if (!switchedFallbackRef.current && (!status || status >= 400 || !styleReadyRef.current)) {
+        switchedFallbackRef.current = true
+        map?.setStyle(OSM_RASTER_FALLBACK_STYLE)
+      }
+    })
+
+    map.on('click', (ev: maplibregl.MapMouseEvent) => {
+      if (!editableCenter || !onCenterChange) return
+      onCenterChange(
+        Number(ev.lngLat.lat.toFixed(6)),
+        Number(ev.lngLat.lng.toFixed(6)),
+      )
+    })
+
+    return () => {
+      domMarkersRef.current.forEach(m => m.remove())
+      domMarkersRef.current = []
+      centerMarkerRef.current?.remove()
+      centerMarkerRef.current = null
+      map?.remove()
+      mapRef.current = null
+    }
+    // Mount map instance once per container lifecycle
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // Update vector sources whenever boundary, safe zone, clues, or turn vector updates
+  useEffect(() => {
+    const map = mapRef.current
+    if (!map || !styleReadyRef.current) return
+    syncVectorLayers(map)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [zoneGeoJson, exclusionGeoJson, clueRingGeoJson, guideGeoJson])
+
+  // Sync pitch on 3D/2D toggle
+  useEffect(() => {
+    const map = mapRef.current
+    if (!map) return
+    map.easeTo({ pitch: is3d ? 50 : 0, duration: 350 })
+  }, [is3d])
+
+  // Keep camera framed cleanly when center moves in picker mode
+  useEffect(() => {
+    const map = mapRef.current
+    if (!map) return
+    if (followSelf && selfFix) {
+      map.easeTo({
+        center: [selfFix.lng, selfFix.lat],
+        bearing: selfFix.headingDeg ?? map.getBearing(),
+        duration: 450,
+      })
+      return
+    }
+    if (editableCenter) {
+      map.easeTo({
+        center: [centerLng, centerLat],
+        zoom: zoomForRadius(boundaryRadiusM),
+        duration: 380,
+      })
+    }
+  }, [centerLat, centerLng, boundaryRadiusM, editableCenter, followSelf, selfFix?.lat, selfFix?.lng, selfFix?.headingDeg])
+
+  // Draggable Center Pin when editableCenter is enabled
+  useEffect(() => {
+    const map = mapRef.current
+    if (!map) return
+    if (editableCenter) {
+      if (!centerMarkerRef.current) {
+        const pin = document.createElement('div')
+        pin.className = 'games-map-pin-center'
+        pin.innerHTML = '<span>ZONE</span>'
+        const mk = new maplibregl.Marker({ element: pin, draggable: true })
+          .setLngLat([centerLng, centerLat])
+          .addTo(map)
+        mk.on('dragend', () => {
+          const ll = mk.getLngLat()
+          onCenterChange?.(Number(ll.lat.toFixed(6)), Number(ll.lng.toFixed(6)))
+        })
+        centerMarkerRef.current = mk
+      } else {
+        centerMarkerRef.current.setLngLat([centerLng, centerLat])
+      }
+    } else if (centerMarkerRef.current) {
+      centerMarkerRef.current.remove()
+      centerMarkerRef.current = null
+    }
+  }, [editableCenter, centerLat, centerLng, onCenterChange])
+
+  // Sync live player, self, objective, and clue markers cleanly
+  useEffect(() => {
+    const map = mapRef.current
+    if (!map) return
+    domMarkersRef.current.forEach(m => m.remove())
+    const nextMarkers: maplibregl.Marker[] = []
+
+    if (selfFix) {
+      const el = document.createElement('div')
+      el.className = 'games-map-pin-self'
+      el.title = `You (±${Math.round(selfFix.accuracyM ?? 10)}m)`
+      el.innerHTML = '<i class="games-map-self-pulse"></i><i class="games-map-self-core"></i>'
+      nextMarkers.push(
+        new maplibregl.Marker({ element: el }).setLngLat([selfFix.lng, selfFix.lat]).addTo(map),
+      )
+    }
+
+    for (const pm of markers) {
+      const el = document.createElement('div')
+      el.className = `games-map-pin games-map-pin-${pm.kind}`
+      el.innerHTML = `<span class="games-map-pin-dot"></span><span class="games-map-pin-label">${escapeHtml(pm.label)}</span>`
+      nextMarkers.push(
+        new maplibregl.Marker({ element: el }).setLngLat([pm.lng, pm.lat]).addTo(map),
+      )
+    }
+
+    for (const obj of objectives) {
+      const el = document.createElement('div')
+      el.className = `games-map-pin games-map-pin-objective ${obj.completed ? 'done' : ''}`
+      el.innerHTML = `<span class="games-map-pin-dot"></span><span class="games-map-pin-label">${escapeHtml(obj.label)}</span>`
+      nextMarkers.push(
+        new maplibregl.Marker({ element: el }).setLngLat([obj.lng, obj.lat]).addTo(map),
+      )
+    }
+
+    for (const clue of clues) {
+      const el = document.createElement('div')
+      el.className = 'games-map-pin games-map-pin-clue'
+      el.innerHTML = `<span class="games-map-pin-dot"></span><span class="games-map-pin-label">${escapeHtml(clue.label)}</span>`
+      nextMarkers.push(
+        new maplibregl.Marker({ element: el }).setLngLat([clue.lng, clue.lat]).addTo(map),
+      )
+    }
+
+    domMarkersRef.current = nextMarkers
+  }, [markers, objectives, clues, selfFix])
+
+  const recenterOnArena = () => {
+    mapRef.current?.flyTo({
+      center: [centerLng, centerLat],
+      zoom: zoomForRadius(boundaryRadiusM),
+      pitch: is3d ? 50 : 0,
+      duration: 500,
+    })
+  }
+
+  const snapToDeviceGps = async () => {
+    setLocating(true)
+    try {
+      const fix = await getCurrentGpsFix(9000)
+      mapRef.current?.flyTo({
+        center: [fix.lng, fix.lat],
+        zoom: zoomForRadius(boundaryRadiusM),
+        duration: 550,
+      })
+      if (editableCenter) {
+        onCenterChange?.(Number(fix.lat.toFixed(6)), Number(fix.lng.toFixed(6)))
+      }
+      onGpsLocated?.(fix.lat, fix.lng)
+    } catch (err) {
+      onMapError?.(err instanceof Error ? err.message : 'Unable to lock GPS.')
+    } finally {
+      setLocating(false)
+    }
+  }
+
+  if (webglError) {
+    return (
+      <div className="games-map-fallback" style={{ minHeight: height }}>
+        <Compass size={22} />
+        <b>Tactical Radar Fallback</b>
+        <small>
+          Center: {centerLat.toFixed(4)}, {centerLng.toFixed(4)} · Radius: {boundaryRadiusM}m
+        </small>
+        {selfFix && (
+          <small>Your GPS: {selfFix.lat.toFixed(5)}, {selfFix.lng.toFixed(5)}</small>
+        )}
+      </div>
+    )
+  }
+
+  return (
+    <div
+      className="games-map-wrap"
+      data-no-page-swipe="true"
+      style={{ height: typeof height === 'number' ? `${height}px` : height }}
+    >
+      <div ref={containerRef} className="games-map-canvas" />
+
+      <div className="games-map-hud-controls">
+        <button
+          type="button"
+          className={`games-map-btn ${is3d ? 'on' : ''}`}
+          title={is3d ? 'Switch to 2D Top-Down' : 'Switch to 3D Buildings'}
+          onClick={() => setIs3d(v => !v)}
+        >
+          {is3d ? <Box size={14} /> : <Layers size={14} />}
+          <span>{is3d ? '3D' : '2D'}</span>
+        </button>
+
+        <button
+          type="button"
+          className="games-map-btn"
+          title="Recenter on Play Zone"
+          onClick={recenterOnArena}
+        >
+          <Crosshair size={14} />
+        </button>
+
+        <button
+          type="button"
+          className="games-map-btn"
+          title="Snap to My GPS"
+          disabled={locating}
+          onClick={() => void snapToDeviceGps()}
+        >
+          <LocateFixed size={14} />
+        </button>
+      </div>
+
+      {editableCenter && (
+        <div className="games-map-tip">
+          Tap map or drag <b>ZONE</b> pin to place your play boundary anywhere
+        </div>
+      )}
+    </div>
+  )
+}

@@ -13,6 +13,13 @@ import {
   validateRoomConfig,
   xpProgressInLevel,
 } from './registry'
+import {
+  buildZoneOverlayGeoJson,
+  circleRingCoords,
+  computeTargetVector,
+  formatDistanceMeters,
+  projectPointMeters,
+} from './geo'
 
 test('XP progression computes deterministic levels without overflow', () => {
   assert.equal(levelFromXp(-50), 1)
@@ -96,4 +103,27 @@ test('room code sanitizer, hunter recommendations, and config validation', () =>
       headStartSec: 45,
     })?.includes('Hunters'),
   )
+})
+
+test('geo helpers generate closed boundary rings and accurate vectors', () => {
+  const [lng, lat] = projectPointMeters(18.5529, 73.8245, 0, 500)
+  const dist = haversineMeters(18.5529, 73.8245, lat, lng)
+  assert.ok(Math.abs(dist - 500) < 2, `expected ~500m north projection, got ${dist}`)
+
+  const ring = circleRingCoords(18.5529, 73.8245, 450, 32)
+  assert.equal(ring.length, 33)
+  assert.deepEqual(ring[0], ring[ring.length - 1])
+
+  const geo = buildZoneOverlayGeoJson({
+    centerLat: 18.5529,
+    centerLng: 73.8245,
+    boundaryRadiusM: 500,
+    safeRadiusM: 320,
+  })
+  assert.equal(geo.features.length, 3)
+
+  const vec = computeTargetVector(18.5529, 73.8245, lat, lng)
+  assert.ok(Math.abs(vec.bearingDeg) < 1 || Math.abs(vec.bearingDeg - 360) < 1)
+  assert.equal(formatDistanceMeters(340.6), '341 m')
+  assert.equal(formatDistanceMeters(1450), '1.45 km')
 })

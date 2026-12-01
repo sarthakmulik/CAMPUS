@@ -81,6 +81,11 @@
     <!-- Android 13+ runtime notification permission — requested only when the
          user enables push in Notification settings. -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- CAMPUS Games (Real-World Manhunt): GPS coordinates requested only when
+         the player joins or hosts a location match and grants consent. -->
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
+    <uses-feature android:name="android.hardware.location.gps" android:required="false" />
 </manifest>

@@ -35,6 +35,8 @@
 	<string>CAMPUS uses the microphone only while you record a voice note.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>CAMPUS needs photo library access so you can pick images and videos to share.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>CAMPUS Games uses your live GPS location only while you actively play in a Manhunt match or set a Play Area.</string>
 	<key>CFBundleShortVersionString</key>
 	<string>$(MARKETING_VERSION)</string>
 	<key>CFBundleVersion</key>

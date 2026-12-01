@@ -867,3 +867,136 @@
   font-size: 12.5px;
   color: var(--ink-secondary);
 }
+
+/* Phase 3: 3D MapLibre Canvas & HUD Markers */
+.games-skel-map { height: 220px; border-radius: 14px }
+.games-map-wrap {
+  position: relative;
+  width: 100%;
+  border-radius: 14px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  background: #0f172a;
+}
+.games-map-canvas { width: 100%; height: 100% }
+.games-map-hud-controls {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.games-map-btn {
+  min-width: 34px;
+  height: 34px;
+  padding: 0 9px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, .2);
+  background: rgba(15, 23, 42, .82);
+  backdrop-filter: blur(8px);
+  color: #f8fafc;
+  font-size: 11px;
+  font-weight: 800;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  cursor: pointer;
+}
+.games-map-btn.on { background: #6654f5; border-color: #a78bfa }
+.games-map-tip {
+  position: absolute;
+  left: 10px;
+  right: 54px;
+  bottom: 10px;
+  z-index: 4;
+  padding: 5px 10px;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, .8);
+  color: #f8fafc;
+  font-size: 11px;
+  pointer-events: none;
+}
+.games-map-fallback {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 20px;
+  border-radius: 14px;
+  background: #0f172a;
+  color: #f8fafc;
+  text-align: center;
+}
+.games-map-fallback small { color: rgba(248, 250, 252, .75); font-size: 12px }
+
+.games-map-pin-center {
+  padding: 4px 8px;
+  border-radius: 999px;
+  background: #6654f5;
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: .06em;
+  border: 2px solid #ffffff;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, .38);
+  cursor: grab;
+}
+.games-map-pin-self { position: relative; width: 24px; height: 24px }
+.games-map-self-pulse {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: rgba(59, 130, 246, .35);
+  animation: games-gps-pulse 1.8s ease-out infinite;
+}
+.games-map-self-core {
+  position: absolute;
+  inset: 5px;
+  border-radius: 50%;
+  background: #2563eb;
+  border: 2px solid #ffffff;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, .4);
+}
+@keyframes games-gps-pulse {
+  0% { transform: scale(.8); opacity: .9 }
+  100% { transform: scale(1.9); opacity: 0 }
+}
+
+.games-map-pin {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 7px 3px 5px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, .9);
+  color: #ffffff;
+  font-size: 10.5px;
+  font-weight: 700;
+  border: 1px solid rgba(255, 255, 255, .25);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, .32);
+  white-space: nowrap;
+}
+.games-map-pin-dot { width: 8px; height: 8px; border-radius: 50%; background: #38bdf8 }
+.games-map-pin-hunter .games-map-pin-dot { background: #f43f5e }
+.games-map-pin-runner .games-map-pin-dot { background: #10b981 }
+.games-map-pin-objective .games-map-pin-dot { background: #facc15 }
+.games-map-pin-objective.done { opacity: .55 }
+.games-map-pin-clue .games-map-pin-dot { background: #f59e0b }
+
+.games-gps-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--soft);
+  border: 1px solid var(--line);
+  font-size: 12.5px;
+}
+.games-gps-banner.ok { background: #ecfdf5; border-color: #10b981; color: #065f46 }
+.games-gps-banner.bad { background: #fef2f2; border-color: #ef4444; color: #991b1b }

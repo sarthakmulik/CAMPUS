@@ -1,9 +1,12 @@
-import { useState, type FormEvent } from 'react'
+import { lazy, Suspense, useState, type FormEvent } from 'react'
 import {
   Compass, Crosshair, Globe, Lock, MapPin, Navigation, ShieldCheck, Users, X, Zap,
 } from 'lucide-react'
 import * as db from '../../lib/db'
+import { getCurrentGpsFix, requestGpsPermission } from '../../lib/games/geolocation'
 import { recommendHunterCount, validateRoomConfig } from '../../lib/games/registry'
+
+const TacticalMap3D = lazy(() => import('./TacticalMap3D'))
 import type {
   GameArena,
   GameLocationMode,
@@ -30,10 +33,14 @@ export default function CreateRoomModal({
   const [name, setName] = useState('')
   const [visibility, setVisibility] = useState<GameRoomVisibility>('friends')
   const [areaMode, setAreaMode] = useState<'preset' | 'anywhere'>(
-    defaultArena ? 'preset' : 'anywhere',
+    defaultArena && !defaultArena.isPreset ? 'anywhere' : 'preset',
   )
-  const [arenaId, setArenaId] = useState<string>(defaultArena?.id ?? arenas[0]?.id ?? '')
-  const [customAreaName, setCustomAreaName] = useState('My Current Zone')
+  const [arenaId, setArenaId] = useState<string>(
+    defaultArena?.isPreset ? defaultArena.id : (arenas[0]?.id ?? ''),
+  )
+  const [customAreaName, setCustomAreaName] = useState(
+    defaultArena && !defaultArena.isPreset ? defaultArena.name : 'My Current Zone',
+  )
   const [centerLat, setCenterLat] = useState<number>(defaultArena?.centerLat ?? 18.5529)
   const [centerLng, setCenterLng] = useState<number>(defaultArena?.centerLng ?? 73.8245)
   const [locating, setLocating] = useState(false)
@@ -65,29 +72,27 @@ export default function CreateRoomModal({
     }
   }
 
-  const useBrowserGps = () => {
-    if (typeof navigator === 'undefined' || !navigator.geolocation) {
-      notify('Device GPS unavailable here — enter coordinates or adjust on map in Phase 3.')
-      return
-    }
+  const useBrowserGps = async () => {
     setLocating(true)
-    navigator.geolocation.getCurrentPosition(
-      pos => {
-        setLocating(false)
-        setAreaMode('anywhere')
-        setCenterLat(Number(pos.coords.latitude.toFixed(6)))
-        setCenterLng(Number(pos.coords.longitude.toFixed(6)))
-        if (!customAreaName.trim() || customAreaName === 'My Current Zone') {
-          setCustomAreaName('Live GPS Zone')
-        }
-        notify('Locked onto your current GPS coordinates.')
-      },
-      err => {
-        setLocating(false)
-        notify(err.message || 'Location permission denied.')
-      },
-      { enableHighAccuracy: true, timeout: 9000 },
-    )
+    try {
+      const perm = await requestGpsPermission()
+      if (perm === 'denied') {
+        notify('Location permission denied — allow location in settings or drag the ZONE pin manually.')
+        return
+      }
+      const fix = await getCurrentGpsFix(9000)
+      setAreaMode('anywhere')
+      setCenterLat(Number(fix.lat.toFixed(6)))
+      setCenterLng(Number(fix.lng.toFixed(6)))
+      if (!customAreaName.trim() || customAreaName === 'My Current Zone') {
+        setCustomAreaName('Live GPS Zone')
+      }
+      notify('Locked onto your current GPS coordinates.')
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Unable to lock GPS location.')
+    } finally {
+      setLocating(false)
+    }
   }
 
   const submit = async (e: FormEvent) => {
@@ -267,6 +272,22 @@ export default function CreateRoomModal({
                 </div>
               </div>
             )}
+
+            <Suspense fallback={<div className="games-skel games-skel-map" />}>
+              <TacticalMap3D
+                centerLat={centerLat}
+                centerLng={centerLng}
+                boundaryRadiusM={radiusM}
+                height={200}
+                editableCenter
+                onCenterChange={(lat, lng) => {
+                  setAreaMode('anywhere')
+                  setCenterLat(lat)
+                  setCenterLng(lng)
+                }}
+                onMapError={msg => notify(msg)}
+              />
+            </Suspense>
           </div>
 
           <div className="games-grid-two">

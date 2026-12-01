@@ -1,9 +1,15 @@
-import { useCallback, useEffect, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react'
 import {
-  ArrowLeft, Check, CheckCircle2, Copy, Crown, Globe, Lock, LogOut, MapPin,
+  ArrowLeft, Check, CheckCircle2, Copy, Crown, Globe, LocateFixed, Lock, LogOut, MapPin,
   Play, Radio, Settings2, Share2, ShieldAlert, ShieldCheck, UserPlus, Users, X,
 } from 'lucide-react'
 import * as db from '../../lib/db'
+import {
+  checkGpsPermission,
+  getCurrentGpsFix,
+  requestGpsPermission,
+  type GpsPermissionState,
+} from '../../lib/games/geolocation'
 import type {
   GameInvitableFriend,
   GameLocationMode,
@@ -11,6 +17,8 @@ import type {
   GameRoomVisibility,
   GameZoneShrinkSpeed,
 } from '../../lib/games/types'
+
+const TacticalMap3D = lazy(() => import('./TacticalMap3D'))
 
 type Props = {
   room: GameRoomDetail
@@ -49,10 +57,28 @@ export default function GameLobby({
   const me = room.members.find(m => m.userId === currentUserId) ?? null
   const isHost = room.hostId === currentUserId
   const [safetyChecked, setSafetyChecked] = useState<boolean>(me?.safetyAccepted ?? false)
+  const [gpsStatus, setGpsStatus] = useState<GpsPermissionState>('prompt')
+  const [selfPreviewFix, setSelfPreviewFix] = useState<{ lat: number; lng: number; accuracyM: number } | null>(null)
 
   useEffect(() => {
     setSafetyChecked(me?.safetyAccepted ?? false)
   }, [me?.safetyAccepted])
+
+  useEffect(() => {
+    let active = true
+    void checkGpsPermission().then(st => {
+      if (!active) return
+      setGpsStatus(st)
+      if (st === 'granted') {
+        void getCurrentGpsFix(8000)
+          .then(fix => {
+            if (active) setSelfPreviewFix({ lat: fix.lat, lng: fix.lng, accuracyM: fix.accuracyM })
+          })
+          .catch(() => undefined)
+      }
+    })
+    return () => { active = false }
+  }, [])
 
   useEffect(() => {
     setEditDuration(room.durationMin)
@@ -128,9 +154,29 @@ export default function GameLobby({
     }
   }
 
+  const enableGpsAccess = async (): Promise<boolean> => {
+    const next = await requestGpsPermission()
+    setGpsStatus(next)
+    if (next !== 'granted') {
+      notify('Location permission is required to participate in Real-World Manhunt.')
+      return false
+    }
+    try {
+      const fix = await getCurrentGpsFix(9000)
+      setSelfPreviewFix({ lat: fix.lat, lng: fix.lng, accuracyM: fix.accuracyM })
+    } catch {
+      // Granted even if indoor fix takes longer
+    }
+    return true
+  }
+
   const toggleReady = async () => {
     if (!me) return
     const nextReady = !me.isReady
+    if (nextReady && gpsStatus !== 'granted') {
+      const granted = await enableGpsAccess()
+      if (!granted) return
+    }
     if (nextReady && !safetyChecked) {
       notify('Please confirm pedestrian safety guidelines before readying up.')
       return
@@ -480,8 +526,58 @@ export default function GameLobby({
         </ul>
       </section>
 
+      {/* Live 3D Play Boundary Preview */}
+      <section className="games-card" aria-label="Play area 3D map preview">
+        <div className="games-card-head">
+          <b><MapPin size={14} /> 3D Play Zone Preview</b>
+          <span className="games-muted-pill">{room.radiusM}m</span>
+        </div>
+        <Suspense fallback={<div className="games-skel games-skel-map" />}>
+          <TacticalMap3D
+            centerLat={room.centerLat}
+            centerLng={room.centerLng}
+            boundaryRadiusM={room.radiusM}
+            height={210}
+            editableCenter={isHost && room.status === 'lobby'}
+            selfFix={selfPreviewFix}
+            onCenterChange={
+              isHost
+                ? (lat, lng) => {
+                    void db.updateGameRoomSettings(room.id, {
+                      arenaId: null,
+                      centerLat: lat,
+                      centerLng: lng,
+                    }).then(onRoomUpdated).catch(err => notify(db.friendlyMessage(err)))
+                  }
+                : undefined
+            }
+            onMapError={msg => notify(msg)}
+          />
+        </Suspense>
+      </section>
+
       {/* Safety Acceptance & Primary Controls */}
       <section className="games-card games-lobby-controls">
+        <div className={`games-gps-banner ${gpsStatus === 'granted' ? 'ok' : gpsStatus === 'denied' ? 'bad' : ''}`}>
+          <span>
+            <LocateFixed size={14} style={{ verticalAlign: '-2px', marginRight: 5 }} />
+            {gpsStatus === 'granted'
+              ? `GPS Ready${selfPreviewFix ? ` (±${Math.round(selfPreviewFix.accuracyM)}m)` : ''}`
+              : gpsStatus === 'denied'
+                ? 'Location blocked — enable GPS in system settings'
+                : 'GPS permission needed before match start'}
+          </span>
+          {gpsStatus !== 'granted' && (
+            <button
+              type="button"
+              className="secondary-button games-xs-btn"
+              onClick={() => void enableGpsAccess()}
+            >
+              Grant GPS
+            </button>
+          )}
+        </div>
+
         <label className="games-safety-check">
           <input
             type="checkbox"
