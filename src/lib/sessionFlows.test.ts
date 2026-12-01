@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import * as navHistory from './navHistory'
 import * as clientCache from './cache'
 import { enqueueOutboxAction, flushOutbox, initOutboxSync, readOutbox } from './offlineOutbox'
+import { mergeAttemptsWithOutbox, readQuizDraft, saveQuizDraft, clearQuizDraft } from './pulse/localState'
 import { isSaved, savedStoreBindUser, toggleSaved } from './bookmarks'
 
 function createMockWindow() {
@@ -149,4 +150,65 @@ test('bookmarks savedStoreBindUser resets optimistic map across account switch',
 
   savedStoreBindUser('user-b')
   assert.equal(isSaved('post', 'post-1'), false)
+})
+
+test('pulse_quiz offline queue replays cleanly once network recovers and merges with server attempts', async () => {
+  createMockWindow()
+  let networkOnline = false
+  const syncedQuizzes: string[] = []
+  const stop = initOutboxSync('user-q', async action => {
+    if (!networkOnline) throw new Error('Failed to fetch')
+    if (action.kind === 'pulse_quiz') syncedQuizzes.push(`${action.quizId}:${action.answers.join(',')}`)
+  })
+
+  await enqueueOutboxAction({
+    key: 'pulse_quiz:user-q:quiz-1',
+    kind: 'pulse_quiz',
+    userId: 'user-q',
+    quizId: 'quiz-1',
+    version: 1,
+    answers: [0, 2, 1, 0],
+    resultKey: 0,
+    queuedAt: 500,
+  })
+
+  // Offline flush keeps quiz safely queued
+  const firstAttempt = await flushOutbox('user-q')
+  assert.equal(firstAttempt, 0)
+  const queued = await readOutbox('user-q')
+  assert.equal(queued.length, 1)
+
+  // Before online sync completes, mergeAttemptsWithOutbox ensures quiz-1 stays marked completed
+  const merged = mergeAttemptsWithOutbox(
+    [{ quizId: 'quiz-older', version: 1, resultKey: 2, at: '2026-11-30T10:00:00.000Z' }],
+    queued,
+  )
+  assert.equal(merged.length, 2)
+  assert.ok(merged.some(a => a.quizId === 'quiz-1' && a.resultKey === 0))
+
+  // Online recovery submits quiz and clears outbox
+  networkOnline = true
+  const replayed = await flushOutbox('user-q')
+  stop()
+  assert.equal(replayed, 1)
+  assert.deepEqual(syncedQuizzes, ['quiz-1:0,2,1,0'])
+  assert.equal((await readOutbox('user-q')).length, 0)
+})
+
+test('quiz mid-progress draft saves per user and clears cleanly on finish', async () => {
+  createMockWindow()
+  saveQuizDraft('user-draft', {
+    quizId: 'quiz-7',
+    version: 2,
+    answers: [1, 0, null, null],
+    step: 2,
+    updatedAt: Date.now(),
+  })
+  const hit = await readQuizDraft('user-draft', 'quiz-7', 2)
+  assert.ok(hit)
+  assert.equal(hit.step, 2)
+  assert.deepEqual(hit.answers, [1, 0, null, null])
+  assert.equal(await readQuizDraft('other-user', 'quiz-7', 2), null)
+  clearQuizDraft('user-draft')
+  assert.equal(await readQuizDraft('user-draft', 'quiz-7', 2), null)
 })

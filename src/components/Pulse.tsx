@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from 'react'
 import {
-  ArrowLeft, BarChart3, Check, CheckCircle2, ChevronDown, Clock, Copy, Flag, Flame,
-  HeartHandshake, RotateCcw, Settings, Sparkles, Trophy, X,
+  ArrowLeft, BarChart3, Check, CheckCircle2, ChevronDown, Clock, CloudOff, Copy, Flag, Flame,
+  HeartHandshake, RotateCcw, Settings, Share2, Sparkles, Trophy, X,
 } from 'lucide-react'
 import * as db from '../lib/db'
 import type {
@@ -13,9 +13,14 @@ import {
   type MilestoneKey, type TopicKey,
 } from '../lib/pulse/config'
 import {
-  formatInsight, rankQuizzes, partitionQuizzes, quizDurationLabel, nextInterestScore,
+  formatInsight, rankQuizzes, partitionQuizzes, quizDurationLabel, quizScore, nextInterestScore,
   NEUTRAL_PROFILE, type InterestProfile,
 } from '../lib/pulse/engine'
+import { enqueueOutboxAction, isLikelyNetworkError, readOutbox } from '../lib/offlineOutbox'
+import {
+  clearQuizDraft, mergeAttemptsWithOutbox, readPulseSnapshot, readQuizDraft,
+  savePulseSnapshot, saveQuizDraft,
+} from '../lib/pulse/localState'
 import { syncExplicitTopicsToScope } from '../lib/algorithm/userModel'
 import ReportDialog from './ReportDialog'
 
@@ -324,6 +329,7 @@ type OutcomeState = {
   pointsAwarded?: number
   firstAttempt?: boolean
   isSavedReview?: boolean
+  offlineQueued?: boolean
   sampleSize?: number
   minSample?: number
   distribution?: PulseQuizDistItem[] | null
@@ -364,6 +370,9 @@ export default function Pulse({ identity, configured, isMember, requireAuth, not
   const viewed = useRef<Set<string>>(new Set())
   const pickTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const shareTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const answeringLockRef = useRef(false)
+  const submittingQuizRef = useRef<string | null>(null)
+  const sessionAttemptsRef = useRef<PulseAttemptRow[]>([])
 
   useEffect(() => () => {
     if (pickTimerRef.current) clearTimeout(pickTimerRef.current)
@@ -383,43 +392,98 @@ export default function Pulse({ identity, configured, isMember, requireAuth, not
     }
   }, [activeQuizId, outcome])
 
+  // Paint instantly from per-user offline snapshot while network refreshes, and reset on account switch
+  useEffect(() => {
+    sessionAttemptsRef.current = []
+    answeringLockRef.current = false
+    submittingQuizRef.current = null
+    setActiveQuiz(null)
+    setOutcome(null)
+    if (!identity?.id) return
+    let cancelled = false
+    void Promise.all([readPulseSnapshot(identity.id), readOutbox(identity.id)]).then(([snap, outbox]) => {
+      if (cancelled || !snap) return
+      setDaily(prev => prev ?? snap.daily)
+      setDailyEmpty(prev => prev || snap.dailyEmpty)
+      setStatements(prev => (prev.length ? prev : snap.statements))
+      setQuizzes(prev => (prev.length ? prev : snap.quizzes))
+      setAttempts(prev => mergeAttemptsWithOutbox(prev.length ? prev : snap.attempts, outbox, sessionAttemptsRef.current))
+      setInsights(prev => (prev.length ? prev : snap.insights))
+      setMilestones(prev => (prev.length ? prev : snap.milestones))
+      setEngagement(prev => prev ?? snap.engagement)
+      setLoading(false)
+    })
+    return () => { cancelled = true }
+  }, [identity?.id])
+
+  // Persist active quiz answers locally on every step so mobile backgrounding / network drops never lose work
+  useEffect(() => {
+    if (!identity?.id || !activeQuiz) return
+    saveQuizDraft(identity.id, {
+      quizId: activeQuiz.quiz.id,
+      version: activeQuiz.quiz.version,
+      answers: activeQuiz.answers,
+      step: activeQuiz.step,
+      updatedAt: Date.now(),
+    })
+  }, [identity?.id, activeQuiz])
+
   /* ---------------------------------------------------------------- */
   /* Loading — the interest profile rides the same allSettled flight   */
   /* ---------------------------------------------------------------- */
   const load = useCallback(async () => {
     if (!configured || !isMember || !identity) { setLoading(false); return }
     const ticket = ++flight.current
-    setLoading(true)
     setError(null)
-    const [dailyRes, deckRes, quizRes, insightRes, milestoneRes, attemptRes, profileRes, engagementRes] = await Promise.allSettled([
-      db.pulseEnsureDaily(),
-      db.pulseStatements(),
-      db.pulseQuizList(),
-      db.pulseInsights(),
-      db.pulseMilestonesMine(),
-      db.pulseMyAttempts(),
-      db.pulseProfileGet(),
-      db.pulseMyEngagement(),
-    ])
+    const [dailyRes, deckRes, quizRes, insightRes, milestoneRes, attemptRes, profileRes, engagementRes, outboxItems] = await Promise.all([
+      Promise.allSettled([
+        db.pulseEnsureDaily(),
+        db.pulseStatements(),
+        db.pulseQuizList(),
+        db.pulseInsights(),
+        db.pulseMilestonesMine(),
+        db.pulseMyAttempts(),
+        db.pulseProfileGet(),
+        db.pulseMyEngagement(),
+      ]),
+      readOutbox(identity.id),
+    ]).then(([settled, outbox]) => [...settled, outbox] as const)
     if (ticket !== flight.current) return   // a reload raced this response — discard
     const reasonOf = (r: PromiseSettledResult<unknown>): string =>
       r.status === 'rejected' ? (
         r.reason instanceof Error ? r.reason.message : String(r.reason)
       ) : ''
-    const fail = dailyRes.status === 'rejected' ? reasonOf(dailyRes) : null
+
+    const cached = await readPulseSnapshot(identity.id)
+    if (ticket !== flight.current) return
+
+    const nextDaily = dailyRes.status === 'fulfilled' ? (dailyRes.value.daily ?? null) : (cached?.daily ?? null)
+    const nextDailyEmpty = dailyRes.status === 'fulfilled' ? dailyRes.value.state === 'empty' : (cached?.dailyEmpty ?? false)
+    const nextStatements = deckRes.status === 'fulfilled' ? (deckRes.value.statements ?? []) : (cached?.statements ?? [])
+    const nextQuizzes = quizRes.status === 'fulfilled' ? (quizRes.value.quizzes ?? []) : (cached?.quizzes ?? [])
+    const serverAttempts = attemptRes.status === 'fulfilled' ? attemptRes.value : (cached?.attempts ?? [])
+    const mergedAttempts = mergeAttemptsWithOutbox(serverAttempts, outboxItems, sessionAttemptsRef.current)
+    const nextInsights = insightRes.status === 'fulfilled' ? (insightRes.value.insights ?? []) : (cached?.insights ?? [])
+    const nextMilestones = milestoneRes.status === 'fulfilled' ? milestoneRes.value : (cached?.milestones ?? [])
+    const nextEngagement = (engagementRes.status === 'fulfilled' && !('error' in engagementRes.value))
+      ? engagementRes.value
+      : (cached?.engagement ?? null)
+
+    const fail = dailyRes.status === 'rejected' && !cached ? reasonOf(dailyRes) : null
     if (fail) setError(fail)
-    if (dailyRes.status === 'fulfilled') {
-      setDaily(dailyRes.value.daily ?? null)
-      setDailyEmpty(dailyRes.value.state === 'empty')
-    }
-    setStatements(deckRes.status === 'fulfilled' ? (deckRes.value.statements ?? []) : [])
-    setQuizzes(quizRes.status === 'fulfilled' ? (quizRes.value.quizzes ?? []) : [])
-    setInsights(insightRes.status === 'fulfilled' ? (insightRes.value.insights ?? []) : [])
-    setMilestones(milestoneRes.status === 'fulfilled' ? milestoneRes.value : [])
-    setAttempts(attemptRes.status === 'fulfilled' ? attemptRes.value : [])
-    if (engagementRes.status === 'fulfilled' && !('error' in engagementRes.value)) {
-      setEngagement(engagementRes.value)
-    }
+    setDaily(nextDaily)
+    setDailyEmpty(nextDailyEmpty)
+    setStatements(nextStatements)
+    setQuizzes(nextQuizzes)
+    setAttempts(mergedAttempts)
+    setInsights(nextInsights)
+    setMilestones(nextMilestones)
+    setEngagement(nextEngagement)
+
+    // Clear session-pending flags once the server confirms them
+    const confirmedServerIds = new Set(serverAttempts.map(a => a.quizId))
+    sessionAttemptsRef.current = sessionAttemptsRef.current.filter(a => !confirmedServerIds.has(a.quizId))
+
     if (profileRes.status === 'fulfilled') {
       const p = profileRes.value
       const interests: Record<string, number> = {}
@@ -431,14 +495,35 @@ export default function Pulse({ identity, configured, isMember, requireAuth, not
       }
     }
     setSectionErrors({
-      deck: deckRes.status === 'rejected' ? reasonOf(deckRes) : undefined,
-      quizzes: quizRes.status === 'rejected' ? reasonOf(quizRes) : undefined,
-      insights: insightRes.status === 'rejected' ? reasonOf(insightRes) : undefined,
+      deck: deckRes.status === 'rejected' && nextStatements.length === 0 ? reasonOf(deckRes) : undefined,
+      quizzes: quizRes.status === 'rejected' && nextQuizzes.length === 0 ? reasonOf(quizRes) : undefined,
+      insights: insightRes.status === 'rejected' && nextInsights.length === 0 ? reasonOf(insightRes) : undefined,
+    })
+    savePulseSnapshot(identity.id, {
+      daily: nextDaily,
+      dailyEmpty: nextDailyEmpty,
+      statements: nextStatements,
+      quizzes: nextQuizzes,
+      attempts: mergedAttempts,
+      insights: nextInsights,
+      milestones: nextMilestones,
+      engagement: nextEngagement,
     })
     setLoading(false)
   }, [configured, isMember, identity])
 
   useEffect(() => { void load() }, [load])
+
+  // Reconcile immediately when offline queued quiz/vote/reactions replay on reconnect
+  useEffect(() => {
+    if (!identity?.id) return
+    const onSynced = () => {
+      setOutcome(cur => (cur?.offlineQueued ? { ...cur, offlineQueued: false } : cur))
+      void load()
+    }
+    window.addEventListener('campus:outbox-synced', onSynced)
+    return () => window.removeEventListener('campus:outbox-synced', onSynced)
+  }, [identity?.id, load])
 
   /* one honest 'pulse_question_viewed' per instance per visit */
   useEffect(() => {
@@ -505,8 +590,20 @@ export default function Pulse({ identity, configured, isMember, requireAuth, not
       db.pulseEventLog('pulse_question_answered', 'pulse_question', daily.instanceId, { category: daily.category })
       void load()   // milestones may have newly landed
     } catch (voteError) {
-      setDaily(v => (v && v.instanceId === daily.instanceId ? { ...v, myVote: null } : v))   // roll back
-      notify(db.friendlyMessage(voteError))
+      if (identity?.id && isLikelyNetworkError(voteError)) {
+        await enqueueOutboxAction({
+          key: `pulse_vote:${identity.id}:${daily.instanceId}`,
+          kind: 'pulse_vote',
+          userId: identity.id,
+          instanceId: daily.instanceId,
+          optionIndex,
+          queuedAt: Date.now(),
+        })
+        notify('Saved offline — your vote syncs automatically when back online.')
+      } else {
+        setDaily(v => (v && v.instanceId === daily.instanceId ? { ...v, myVote: null } : v))   // roll back
+        notify(db.friendlyMessage(voteError))
+      }
     } finally {
       setPending(false)
     }
@@ -540,8 +637,20 @@ export default function Pulse({ identity, configured, isMember, requireAuth, not
         : c))
       if (next !== null) void load()   // Campus Voice milestone may have landed
     } catch (reactError) {
-      setStatements(list => list.map(c => c.id === card.id ? { ...c, my: card.my, counts: card.counts } : c))
-      notify(db.friendlyMessage(reactError))
+      if (identity?.id && isLikelyNetworkError(reactError)) {
+        await enqueueOutboxAction({
+          key: `pulse_react:${identity.id}:${card.id}`,
+          kind: 'pulse_react',
+          userId: identity.id,
+          statementId: card.id,
+          reaction: next,
+          queuedAt: Date.now(),
+        })
+        notify('Reaction saved offline — syncs automatically on reconnect.')
+      } else {
+        setStatements(list => list.map(c => c.id === card.id ? { ...c, my: card.my, counts: card.counts } : c))
+        notify(db.friendlyMessage(reactError))
+      }
     }
   }
 
@@ -593,20 +702,35 @@ export default function Pulse({ identity, configured, isMember, requireAuth, not
     }
   }, [statements, deckPos])
 
-  /* ---- quiz flow (server re-scores everything) ---- */
-  const startQuiz = (quiz: PulseQuizSummary) => {
+  /* ---- quiz flow (offline-safe, race-guarded, zero manual "Done" click) ---- */
+  const startQuiz = async (quiz: PulseQuizSummary, opts?: { fresh?: boolean }) => {
     if (!requireAuth('complete a Campus Personality quiz')) return
     if (pickTimerRef.current) clearTimeout(pickTimerRef.current)
+    answeringLockRef.current = false
     db.pulseEventLog('quiz_opened', 'quiz', quiz.id, { category: quiz.category })
     setPickingOption(null)
     setQuizSubmitError(null)
     setOutcome(null)
+
+    if (!opts?.fresh && identity?.id) {
+      const draft = await readQuizDraft(identity.id, quiz.id, quiz.version)
+      if (draft && draft.answers.length === quiz.questions.length) {
+        const clampedStep = Math.max(0, Math.min(draft.step, quiz.questions.length - 1))
+        setActiveQuiz({ quiz, answers: draft.answers, step: clampedStep })
+        if (clampedStep > 0) notify(`Resumed from question ${clampedStep + 1}`)
+        return
+      }
+    } else if (opts?.fresh && identity?.id) {
+      clearQuizDraft(identity.id)
+    }
     setActiveQuiz({ quiz, answers: quiz.questions.map(() => null), step: 0 })
   }
 
   const viewCompletedResult = async (quiz: PulseQuizSummary, attempt: PulseAttemptRow) => {
     const matched = quiz.results.find(r => r.resultKey === attempt.resultKey) ?? quiz.results[0]
-    if (!matched) { startQuiz(quiz); return }
+    if (!matched) { void startQuiz(quiz); return }
+    const outbox = identity?.id ? await readOutbox(identity.id) : []
+    const isPendingSync = outbox.some(a => a.kind === 'pulse_quiz' && a.quizId === quiz.id)
     setActiveQuiz(null)
     setQuizSubmitError(null)
     setFeedbackGiven(null)
@@ -616,7 +740,8 @@ export default function Pulse({ identity, configured, isMember, requireAuth, not
       label: matched.label,
       emoji: matched.emoji,
       blurb: matched.blurb,
-      isSavedReview: true,
+      isSavedReview: !isPendingSync,
+      offlineQueued: isPendingSync,
       playKey: `review-${quiz.id}-${Date.now()}`,
     })
     try {
@@ -630,7 +755,7 @@ export default function Pulse({ identity, configured, isMember, requireAuth, not
   }
 
   const stepBackQuiz = () => {
-    if (!activeQuiz || busy || activeQuiz.step === 0) return
+    if (!activeQuiz || busy || answeringLockRef.current || activeQuiz.step === 0) return
     if (pickTimerRef.current) clearTimeout(pickTimerRef.current)
     setPickingOption(null)
     setQuizSubmitError(null)
@@ -638,44 +763,108 @@ export default function Pulse({ identity, configured, isMember, requireAuth, not
   }
 
   const answerQuestion = (optionIndex: number) => {
-    if (!activeQuiz || busy || pickingOption !== null) return
-    try { navigator.vibrate?.(6) } catch { /* best effort */ }
+    if (!activeQuiz || busy || pickingOption !== null || answeringLockRef.current) return
+    answeringLockRef.current = true
+    try { navigator.vibrate?.(8) } catch { /* best effort */ }
     setQuizSubmitError(null)
+    const quizSnap = activeQuiz.quiz
+    const stepSnap = activeQuiz.step
     const answers = activeQuiz.answers.slice()
-    answers[activeQuiz.step] = optionIndex
-    const isLast = activeQuiz.step >= activeQuiz.quiz.questions.length - 1
+    answers[stepSnap] = optionIndex
+    const isLast = stepSnap >= quizSnap.questions.length - 1
     const advance = () => {
+      answeringLockRef.current = false
       setPickingOption(null)
       if (!isLast) {
-        setActiveQuiz(cur => (cur ? { ...cur, answers, step: cur.step + 1 } : null))
+        setActiveQuiz(cur => (cur && cur.quiz.id === quizSnap.id ? { ...cur, answers, step: stepSnap + 1 } : cur))
         return
       }
-      setActiveQuiz(cur => (cur ? { ...cur, answers } : null))
-      void finishQuiz(activeQuiz.quiz, answers)
+      setActiveQuiz(cur => (cur && cur.quiz.id === quizSnap.id ? { ...cur, answers } : cur))
+      void finishQuiz(quizSnap, answers)
     }
     if (prefersReducedMotion()) {
       advance()
       return
     }
     setPickingOption(optionIndex)
-    pickTimerRef.current = setTimeout(advance, 170)
+    pickTimerRef.current = setTimeout(advance, 150)
+  }
+
+  const recordCompletedAttempt = (quiz: PulseQuizSummary, resultKey: number) => {
+    const row: PulseAttemptRow = {
+      quizId: quiz.id,
+      version: quiz.version,
+      resultKey,
+      at: new Date().toISOString(),
+    }
+    sessionAttemptsRef.current = mergeAttemptsWithOutbox(sessionAttemptsRef.current, [], [row])
+    setAttempts(prev => mergeAttemptsWithOutbox(prev, [], [row]))
   }
 
   const finishQuiz = async (quiz: PulseQuizSummary, answers: (number | null)[]) => {
     if (answers.some(a => a === null) || !identity) return
+    const submitKey = `${quiz.id}:${quiz.version}`
+    if (submittingQuizRef.current === submitKey) return
+    submittingQuizRef.current = submitKey
     setBusy(true)
     setQuizSubmitError(null)
-    try {
-      const res = await db.pulseQuizSubmit(quiz.id, quiz.version, answers as number[])
-      if (res.error || res.label === undefined) throw new Error(res.error ?? 'The quiz could not be scored.')
+    clearQuizDraft(identity.id)
+
+    const numericAnswers = answers as number[]
+    const localKey = quizScore(quiz.questions, numericAnswers, quiz.results.length)
+    const fallbackMatched = localKey !== null ? quiz.results.find(r => r.resultKey === localKey) : undefined
+
+    const completeOffline = async () => {
+      if (localKey === null || !fallbackMatched) return false
+      await enqueueOutboxAction({
+        key: `pulse_quiz:${identity.id}:${quiz.id}`,
+        kind: 'pulse_quiz',
+        userId: identity.id,
+        quizId: quiz.id,
+        version: quiz.version,
+        answers: numericAnswers,
+        resultKey: localKey,
+        queuedAt: Date.now(),
+      })
+      recordCompletedAttempt(quiz, localKey)
       setOutcome({
         quiz,
-        resultKey: res.resultKey ?? 0,
+        resultKey: localKey,
+        label: fallbackMatched.label,
+        emoji: fallbackMatched.emoji,
+        blurb: fallbackMatched.blurb,
+        offlineQueued: true,
+        playKey: `offline-${quiz.id}-${Date.now()}`,
+      })
+      setFeedbackGiven(null)
+      setActiveQuiz(null)
+      notify('Quiz finished & saved locally — will sync as soon as internet connects.')
+      return true
+    }
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      try {
+        if (await completeOffline()) return
+      } finally {
+        submittingQuizRef.current = null
+        setBusy(false)
+      }
+    }
+
+    try {
+      const res = await db.pulseQuizSubmit(quiz.id, quiz.version, numericAnswers)
+      if (res.error || res.label === undefined) throw new Error(res.error ?? 'The quiz could not be scored.')
+      const finalKey = res.resultKey ?? 0
+      recordCompletedAttempt(quiz, finalKey)
+      setOutcome({
+        quiz,
+        resultKey: finalKey,
         label: res.label,
         emoji: res.emoji ?? '🙂',
         blurb: res.blurb ?? '',
         pointsAwarded: res.pointsAwarded ?? 0,
         firstAttempt: res.firstAttempt,
+        offlineQueued: false,
         sampleSize: res.sampleSize,
         minSample: res.minSample,
         distribution: res.distribution,
@@ -683,14 +872,16 @@ export default function Pulse({ identity, configured, isMember, requireAuth, not
       })
       setFeedbackGiven(null)
       setActiveQuiz(null)
-      db.pulseEventLog('quiz_completed', 'quiz', quiz.id, { resultKey: res.resultKey ?? 0, category: quiz.category })
+      db.pulseEventLog('quiz_completed', 'quiz', quiz.id, { resultKey: finalKey, category: quiz.category })
       void load()
     } catch (quizError) {
-      // Preserve answered steps so the student can retry without re-doing the whole quiz
+      if (isLikelyNetworkError(quizError) && await completeOffline()) return
+      // Non-network rejection (e.g. account lock / quiz expired): keep answers & show Retry
       const msg = db.friendlyMessage(quizError)
       setQuizSubmitError(msg)
       notify(msg)
     } finally {
+      submittingQuizRef.current = null
       setBusy(false)
     }
   }
@@ -1066,7 +1257,7 @@ export default function Pulse({ identity, configured, isMember, requireAuth, not
             const alreadyTaken = myAttemptsByQuizId.has(activeQuiz.quiz.id)
             const quizReward = engagement?.quizPointsReward ?? 0
             return (
-              <div className="pulse-card pulse-quiz" ref={quizCardRef} style={{ '--pt-ring': theme.ring } as CSSProperties}>
+              <div className="pulse-card pulse-quiz" ref={quizCardRef} style={{ '--pt-ring': theme.ring, '--pt-grad': theme.grad } as CSSProperties}>
                 <div className="pulse-quiz-topbar">
                   {curStep > 0 ? (
                     <button type="button" className="pulse-quiz-back" onClick={stepBackQuiz} disabled={busy}>
@@ -1075,19 +1266,32 @@ export default function Pulse({ identity, configured, isMember, requireAuth, not
                   ) : (
                     <span className="pulse-quiz-catpill">{meta.emoji} {meta.label}</span>
                   )}
-                  <span className="pulse-quiz-step">{curStep + 1} / {totalSteps}</span>
+                  <span className="pulse-quiz-step">Question {curStep + 1} of {totalSteps}</span>
                   {!alreadyTaken && quizReward > 0 && (
                     <span className="pulse-quiz-xp-tag">+{quizReward} pts</span>
                   )}
                 </div>
-                <div className="pulse-quiz-progress" role="progressbar" aria-valuemin={1} aria-valuemax={totalSteps} aria-valuenow={curStep + 1}>
-                  <span style={{ width: `${((curStep + 1) / totalSteps) * 100}%` }} />
+                <div
+                  className="pulse-quiz-segments"
+                  role="progressbar"
+                  aria-valuemin={1}
+                  aria-valuemax={totalSteps}
+                  aria-valuenow={curStep + 1}
+                  aria-label={`Question ${curStep + 1} of ${totalSteps}`}
+                >
+                  {activeQuiz.quiz.questions.map((q, idx) => (
+                    <span
+                      key={q.id}
+                      className={`pulse-quiz-seg ${idx < curStep ? 'done' : idx === curStep ? 'cur' : ''}`}
+                    />
+                  ))}
                 </div>
                 <div className="pulse-quiz-stepwrap" key={curStep}>
                   <h3 className="pulse-question">{activeQuiz.quiz.questions[curStep].prompt}</h3>
                   <div className="pulse-options">
                     {activeQuiz.quiz.questions[curStep].options.map((opt, i) => {
                       const isPicked = pickingOption === i || selectedPrior === i
+                      const letter = String.fromCharCode(65 + i)
                       return (
                         <button
                           key={i}
@@ -1096,8 +1300,9 @@ export default function Pulse({ identity, configured, isMember, requireAuth, not
                           disabled={busy || pickingOption !== null}
                           onClick={() => answerQuestion(i)}
                         >
-                          <span>{opt.text}</span>
-                          {isPicked && <Check size={15} className="pulse-option-check" aria-hidden="true" />}
+                          <span className="pulse-option-key" aria-hidden="true">{letter}</span>
+                          <span className="pulse-option-text">{opt.text}</span>
+                          {isPicked && <Check size={16} className="pulse-option-check" aria-hidden="true" />}
                         </button>
                       )
                     })}
@@ -1117,12 +1322,14 @@ export default function Pulse({ identity, configured, isMember, requireAuth, not
                   </div>
                 )}
                 <button className="pulse-skip" onClick={() => { setQuizSubmitError(null); setActiveQuiz(null) }}>
-                  Quit for now — no result is saved midway
+                  Pause for now — progress stays saved here
                 </button>
               </div>
             )
           })()
-        ) : outcome ? (
+        ) : null}
+
+        {!activeQuiz && outcome && (
           (() => {
             const theme = topicTheme(outcome.quiz.category)
             const meta = topicMeta(outcome.quiz.category)
@@ -1137,17 +1344,21 @@ export default function Pulse({ identity, configured, isMember, requireAuth, not
                   <span className="pulse-result-topic-badge">{meta.emoji} {meta.label}</span>
                   <span className="pulse-result-emoji" aria-hidden="true">{outcome.emoji}</span>
                   <p className="pulse-result-label">{outcome.label}</p>
-                  {typeof outcome.pointsAwarded === 'number' && outcome.pointsAwarded > 0 ? (
-                    <span className="pulse-xp-toast">+{outcome.pointsAwarded} Leaderboard pts earned!</span>
+                  {outcome.offlineQueued ? (
+                    <span className="pulse-xp-toast subtle"><CloudOff size={12} aria-hidden="true" /> Saved offline · Syncs on reconnect</span>
+                  ) : typeof outcome.pointsAwarded === 'number' && outcome.pointsAwarded > 0 ? (
+                    <span className="pulse-xp-toast">+{outcome.pointsAwarded} Leaderboard pts earned · Auto-saved</span>
                   ) : outcome.isSavedReview ? (
-                    <span className="pulse-xp-toast subtle"><CheckCircle2 size={12} aria-hidden="true" /> Saved quiz result</span>
+                    <span className="pulse-xp-toast subtle"><CheckCircle2 size={12} aria-hidden="true" /> Saved result</span>
                   ) : outcome.firstAttempt === false ? (
-                    <span className="pulse-xp-toast subtle">Replayed · Leaderboard pts already claimed</span>
-                  ) : null}
+                    <span className="pulse-xp-toast subtle"><CheckCircle2 size={12} aria-hidden="true" /> Auto-saved · Pts already claimed</span>
+                  ) : (
+                    <span className="pulse-xp-toast subtle"><CheckCircle2 size={12} aria-hidden="true" /> Auto-saved to Completed</span>
+                  )}
                 </div>
                 <p className="pulse-result-blurb">{outcome.blurb}</p>
                 <p className="pulse-result-owner">
-                  {identity ? `${identity.name} · ` : ''}{outcome.quiz.title} · CAMPUS Campus Pulse
+                  {identity ? `${identity.name} · ` : ''}{outcome.quiz.title} · Campus Pulse
                 </p>
                 {dist && dist.length > 0 ? (
                   <div className="pulse-result-dist" aria-label="How your campus compares">
@@ -1174,18 +1385,17 @@ export default function Pulse({ identity, configured, isMember, requireAuth, not
                   </p>
                 ) : null}
                 <div className="pulse-actions">
-                  <button className="secondary-button" onClick={() => shareResult(`${outcome.emoji} ${outcome.label} — ${outcome.quiz.title}. Find your campus legend in CAMPUS Pulse.`)}>
-                    {onSharePost ? 'Share' : <><Copy size={14}/> {copied ? 'Copied' : 'Copy result'}</>}
+                  <button className="primary-button pulse-result-share" onClick={() => shareResult(`${outcome.emoji} ${outcome.label} — ${outcome.quiz.title}. Find your campus legend in CAMPUS Pulse.`)}>
+                    {onSharePost ? <><Share2 size={15}/> Share archetype</> : <><Copy size={14}/> {copied ? 'Copied' : 'Copy result'}</>}
                   </button>
                   {onOpenLeaderboard && (
                     <button className="secondary-button" onClick={onOpenLeaderboard}>
                       <Trophy size={14} /> Leaderboard
                     </button>
                   )}
-                  <button className="pulse-skip" onClick={() => startQuiz(outcome.quiz)}>
+                  <button className="pulse-skip" onClick={() => void startQuiz(outcome.quiz, { fresh: true })}>
                     <RotateCcw size={13} /> Retake
                   </button>
-                  <button className="pulse-skip" onClick={() => setOutcome(null)}>Done</button>
                 </div>
                 {feedbackGiven !== outcome.quiz.id ? (
                   <div className="pulse-feedback" role="group" aria-label="Was this quiz interesting?">
@@ -1196,11 +1406,13 @@ export default function Pulse({ identity, configured, isMember, requireAuth, not
                 ) : (
                   <p className="pulse-quiet pulse-feedback-noted">Noted — thanks for steering your recommendations.</p>
                 )}
-                <p className="pulse-quiz-fineprint">Entertainment only, ever — results are deterministic, never a psychology read.</p>
+                <p className="pulse-quiz-fineprint">Saved automatically — no Done tap needed.</p>
               </div>
             )
           })()
-        ) : loading ? (
+        )}
+
+        {!activeQuiz && (loading ? (
           <div className="pulse-deck">{[0, 1].map(i => <span key={i} className="pulse-skel" style={{ width: '100%', height: 84 }} />)}</div>
         ) : sectionErrors.quizzes ? (
           <div className="pulse-card pulse-empty-card small">
@@ -1211,6 +1423,9 @@ export default function Pulse({ identity, configured, isMember, requireAuth, not
           <div className="pulse-card pulse-empty-card small"><p>No quizzes yet — the first one is being authored.</p></div>
         ) : (
           <>
+            {outcome && pendingQuizzes.length > 0 && (
+              <p className="pulse-upnext-label">Up next · {pendingQuizzes.length} more to explore</p>
+            )}
             {pendingQuizzes.length > 0 ? (
               <div className="pulse-quiz-grid">
                 {pendingQuizzes.map(rq => {
@@ -1224,7 +1439,7 @@ export default function Pulse({ identity, configured, isMember, requireAuth, not
                       key={quiz.id}
                       className="pulse-quiz-tile2"
                       style={{ '--pt-ring': theme.ring } as CSSProperties}
-                      onClick={() => startQuiz(quiz)}
+                      onClick={() => void startQuiz(quiz)}
                     >
                       <span className="pulse-quiz-cover" style={{ background: theme.grad }}>
                         <span className="pulse-quiz-cover-emoji" aria-hidden="true">{meta.emoji}</span>
@@ -1239,7 +1454,7 @@ export default function Pulse({ identity, configured, isMember, requireAuth, not
                   )
                 })}
               </div>
-            ) : (
+            ) : !outcome ? (
               <div className="pulse-card pulse-quiz-caughtup">
                 <span className="pulse-caughtup-icon" aria-hidden="true">🏆</span>
                 <div>
@@ -1252,7 +1467,7 @@ export default function Pulse({ identity, configured, isMember, requireAuth, not
                   </button>
                 )}
               </div>
-            )}
+            ) : null}
 
             {completedQuizzes.length > 0 && (
               <div className="pulse-completed-shelf">
@@ -1280,7 +1495,7 @@ export default function Pulse({ identity, configured, isMember, requireAuth, not
                           type="button"
                           className="pulse-completed-row"
                           style={{ '--pt-ring': theme.ring } as CSSProperties}
-                          onClick={() => attempt ? void viewCompletedResult(quiz, attempt) : startQuiz(quiz)}
+                          onClick={() => attempt ? void viewCompletedResult(quiz, attempt) : void startQuiz(quiz)}
                         >
                           <span className="pulse-completed-badge" style={{ background: theme.grad }} aria-hidden="true">
                             {earned?.emoji ?? meta.emoji}
@@ -1298,7 +1513,7 @@ export default function Pulse({ identity, configured, isMember, requireAuth, not
               </div>
             )}
           </>
-        )}
+        ))}
       </section>
 
       {/* ---------------- Campus Insights ---------------- */}

@@ -1515,7 +1515,7 @@ textarea:disabled {
   gap: 22px;
   max-width: 720px;
   margin: 0 auto;
-  padding-bottom: 96px;
+  padding-bottom: calc(118px + var(--safe-inset-bottom, 0px));
 }
 .pulse-hero { display: flex; flex-direction: column; gap: 6px }
 .pulse-hero-badges { display: flex; flex-wrap: wrap; gap: 6px }
@@ -1975,9 +1975,62 @@ textarea:disabled {
   backdrop-filter: blur(6px);
 }
 
-/* ---- active quiz HUD, back & retry ---- */
+/* ---- active quiz HUD, segmented stepper, Android thumb-first options & retry ---- */
+.pulse-quiz {
+  position: relative;
+  overflow: hidden;
+  padding-top: 19px;
+}
+.pulse-quiz::before {
+  content: '';
+  position: absolute; top: 0; left: 0; right: 0; height: 4px;
+  background: var(--pt-grad, linear-gradient(90deg, var(--brand), var(--pink)));
+}
 .pulse-quiz-topbar {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
+}
+.pulse-quiz-segments {
+  display: flex; gap: 5px; width: 100%; align-items: center;
+}
+.pulse-quiz-seg {
+  flex: 1; height: 5px; border-radius: 999px;
+  background: var(--line); overflow: hidden;
+  transition: background-color .22s ease, transform .22s ease;
+}
+.pulse-quiz-seg.done { background: linear-gradient(90deg, var(--brand), var(--pink)) }
+.pulse-quiz-seg.cur {
+  background: var(--pt-ring, var(--brand));
+  transform: scaleY(1.25);
+}
+.pulse-quiz .pulse-option {
+  min-height: 54px; padding: 11px 14px;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  transition: transform .09s ease-out, border-color .14s ease, background-color .14s ease;
+}
+.pulse-quiz .pulse-option:active:not(:disabled) { transform: scale(.975) }
+.pulse-option-key {
+  flex: none; width: 28px; height: 28px; border-radius: 999px;
+  display: inline-flex; align-items: center; justify-content: center;
+  font-size: 12px; font-weight: 800;
+  background: var(--surface-raised); border: 1px solid var(--line-strong);
+  color: var(--ink-secondary);
+  transition: background-color .14s ease, color .14s ease, border-color .14s ease;
+}
+.pulse-option.picked .pulse-option-key {
+  background: var(--pt-ring, var(--brand));
+  border-color: var(--pt-ring, var(--brand));
+  color: #fff;
+}
+.pulse-option-text { flex: 1; text-align: left; line-height: 1.35 }
+.pulse-upnext-label {
+  margin: 8px 2px 2px;
+  font-size: var(--fs-micro); font-weight: 700; letter-spacing: .04em;
+  text-transform: uppercase; color: var(--ink-secondary);
+}
+.pulse-result-share {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  min-height: 44px; padding: 0 18px;
 }
 .pulse-quiz-back {
   display: inline-flex; align-items: center; gap: 4px;

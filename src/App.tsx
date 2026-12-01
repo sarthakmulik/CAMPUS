@@ -1226,12 +1226,21 @@ function CAMPUSApp() {
     }
   }, [configured, status, user?.id])
 
-  // Replay buffered offline likes/saves automatically on reconnect / Android resume
+  // Replay buffered offline likes & Campus Pulse submissions on reconnect / Android resume
   useEffect(() => {
     if (!configured || status !== 'member' || !user?.id) return
     return offlineOutbox.initOutboxSync(user.id, async action => {
       if (action.kind === 'like') {
         await db.toggleLike(action.postId, action.userId, action.liked)
+      } else if (action.kind === 'pulse_quiz') {
+        const res = await db.pulseQuizSubmit(action.quizId, action.version, action.answers)
+        if (res.error) throw new Error(res.error)
+      } else if (action.kind === 'pulse_vote') {
+        const res = await db.pulseVote(action.instanceId, action.optionIndex)
+        if (res.error) throw new Error(res.error)
+      } else if (action.kind === 'pulse_react') {
+        const res = await db.pulseReact(action.statementId, action.reaction)
+        if (res.error) throw new Error(res.error)
       }
     })
   }, [configured, status, user?.id])

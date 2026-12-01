@@ -28,6 +28,32 @@ export type OutboxAction =
       saved: boolean
       queuedAt: number
     }
+  | {
+      key: string
+      kind: 'pulse_quiz'
+      userId: string
+      quizId: string
+      version: number
+      answers: number[]
+      resultKey: number
+      queuedAt: number
+    }
+  | {
+      key: string
+      kind: 'pulse_vote'
+      userId: string
+      instanceId: string
+      optionIndex: number
+      queuedAt: number
+    }
+  | {
+      key: string
+      kind: 'pulse_react'
+      userId: string
+      statementId: string
+      reaction: number | null
+      queuedAt: number
+    }
 
 const OUTBOX_KEY = 'offline:outbox:v1'
 const MAX_ITEMS = 60
@@ -47,7 +73,9 @@ export function isLikelyNetworkError(err: unknown): boolean {
     msg.includes('network request failed') ||
     msg.includes('load failed') ||
     msg.includes('timeout') ||
-    msg.includes('offline')
+    msg.includes('timed out') ||
+    msg.includes('offline') ||
+    msg.includes('not connected')
   )
 }
 
@@ -146,6 +174,11 @@ export async function flushOutbox(scope = activeScope): Promise<number> {
       ...concurrent.filter(c => remainingKeys.has(c.key) || !processedMap.has(c.key) || (processedMap.get(c.key) ?? 0) < c.queuedAt),
     ]
     await writeOutbox(merged, scope)
+    if (succeeded > 0 && typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+      try {
+        window.dispatchEvent(new CustomEvent('campus:outbox-synced', { detail: { scope, succeeded } }))
+      } catch { /* non-browser test stub */ }
+    }
     return succeeded
   } finally {
     flushing = false

@@ -158,28 +158,28 @@ function rowText(
       }
     case 'pulse_quiz':
       return {
-        title: (item.metadata.title as string) || 'A fresh quiz just landed on Campus Pulse',
-        detail: 'See how you score — built around what you like.',
+        title: (item.metadata.title as string) || '⚡ New quiz just dropped on Campus Pulse',
+        detail: (item.metadata.detail as string) || 'Tap to reveal your campus archetype & earn Leaderboard pts.',
       }
     case 'pulse_nudge':
       return {
-        title: (item.metadata.title as string) || 'A quiz is waiting on Campus Pulse',
-        detail: 'No streak, no pressure — just for fun.',
+        title: (item.metadata.title as string) || '🔥 A quick quiz is waiting on Campus Pulse',
+        detail: (item.metadata.detail as string) || '1 min to finish — grab Leaderboard pts before the day wraps.',
       }
     case 'pulse_trending':
       return {
-        title: (item.metadata.title as string) || 'Trending on campus',
-        detail: 'See what students are reacting to right now.',
+        title: (item.metadata.title as string) || '🔥 Campus is buzzing right now',
+        detail: (item.metadata.detail as string) || 'See what classmates are reacting to right now.',
       }
     case 'pulse_trending_post':
       return {
-        title: (item.metadata.title as string) || 'Hot on campus',
+        title: (item.metadata.title as string) || '🔥 Hot on campus',
         detail: (item.metadata.preview as string) || 'Join the conversation students are having right now.',
       }
     case 'pulse_recap':
       return {
-        title: (item.metadata.title as string) || 'Your week on Pulse',
-        detail: 'A quick look at what you took part in.',
+        title: (item.metadata.title as string) || '🏆 Your week on Campus Pulse',
+        detail: (item.metadata.detail as string) || 'See how many quizzes, reactions & points you stacked this week.',
       }
     default:
       return { title: 'Important update about your account', detail: entityTitle ?? null }
