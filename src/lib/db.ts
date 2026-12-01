@@ -5435,6 +5435,7 @@ export async function updateMatchGps(
     accuracyM: number
     headingDeg: number | null
     speedMps: number | null
+    timestamp?: number
   },
 ) {
   if (!supabase) throw new Error('CAMPUS is not connected.')
@@ -5445,6 +5446,7 @@ export async function updateMatchGps(
     p_accuracy_m: fix.accuracyM,
     p_heading_deg: fix.headingDeg,
     p_speed_mps: fix.speedMps,
+    p_client_ts: fix.timestamp ? new Date(fix.timestamp).toISOString() : new Date().toISOString(),
   })
   if (error) throw new Error(friendlyMessage(error))
   return unwrapMatchResponse(data, 'GPS sync failed.')

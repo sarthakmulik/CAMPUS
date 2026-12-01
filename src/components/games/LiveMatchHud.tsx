@@ -1,11 +1,19 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Capacitor } from '@capacitor/core'
+import { App } from '@capacitor/app'
 import {
   AlertTriangle, Compass, Crosshair, EyeOff, Flag, Footprints, LogOut,
-  Navigation, Radio, Shield, ShieldAlert, Skull, Sparkles, Timer, Trophy, Users, XCircle, Zap,
+  Navigation, Radio, Shield, ShieldAlert, Skull, Sparkles, Timer, Trophy, Users, WifiOff, XCircle, Zap,
 } from 'lucide-react'
 import * as db from '../../lib/db'
 import { computeTargetVector, formatDistanceMeters } from '../../lib/games/geo'
-import { watchGpsPosition, type GpsFix } from '../../lib/games/geolocation'
+import {
+  checkGpsPermission,
+  verifyCompulsoryGps,
+  watchGpsPosition,
+  type GpsFix,
+  type GpsPermissionState,
+} from '../../lib/games/geolocation'
 import {
   cooldownSecondsRemaining,
   formatCountdownClock,
@@ -13,7 +21,9 @@ import {
   RUNNER_ABILITIES,
   turnDirectionLabel,
 } from '../../lib/games/registry'
+import { predictPlayerPosition, shouldPublishGpsFix } from '../../lib/games/telemetryEngine'
 import type { GameAbilityKey, GameMatchState } from '../../lib/games/types'
+import GpsRequiredGate from './GpsRequiredGate'
 import type { MapClueMarker, MapObjectiveMarker, MapPlayerMarker } from './TacticalMap3D'
 
 const TacticalMap3D = lazy(() => import('./TacticalMap3D'))
@@ -53,53 +63,184 @@ export default function LiveMatchHud({
 
   const [selfFix, setSelfFix] = useState<GpsFix | null>(null)
   const [gpsError, setGpsError] = useState<string | null>(null)
+  const [gpsGateState, setGpsGateState] = useState<GpsPermissionState>('granted')
+  const [gpsLockedOut, setGpsLockedOut] = useState<boolean>(false)
   const [insideZone, setInsideZone] = useState<boolean>(true)
+
+  const [isOnline, setIsOnline] = useState<boolean>(
+    typeof navigator === 'undefined' ? true : navigator.onLine,
+  )
+  const [realtimeStatus, setRealtimeStatus] = useState<string>('CONNECTING')
+  const [queuedFixesCount, setQueuedFixesCount] = useState<number>(0)
   const [busyKey, setBusyKey] = useState<string | null>(null)
   const [confirmExitOpen, setConfirmExitOpen] = useState(false)
 
-  const lastGpsPushMsRef = useRef<number>(0)
+  // Concurrency / Race Condition Guards (single-flight & monotonic sequence stamps)
   const mountedRef = useRef(true)
+  const pullSeqRef = useRef(0)
+  const appliedPullSeqRef = useRef(0)
+  const pullDebounceRef = useRef<number | null>(null)
+  const gpsInFlightRef = useRef(false)
+  const pendingQueuedFixRef = useRef<GpsFix | null>(null)
+  const lastUploadedFixRef = useRef<GpsFix | null>(null)
+  const actionMutexRef = useRef<boolean>(false)
 
-  const applySnapshot = useCallback((next: GameMatchState, nextCooldowns?: Record<string, string>) => {
-    if (!mountedRef.current) return
-    setMatch(next)
-    if (nextCooldowns) setCooldowns(nextCooldowns)
-    const srvMs = Date.parse(next.serverNow)
-    if (Number.isFinite(srvMs)) {
-      setClockOffsetMs(srvMs - Date.now())
-    }
-  }, [])
+  const applySnapshot = useCallback(
+    (next: GameMatchState, nextCooldowns?: Record<string, string>, seq = 0) => {
+      if (!mountedRef.current) return
+      if (seq > 0 && seq < appliedPullSeqRef.current) return
+      if (seq > 0) appliedPullSeqRef.current = seq
+
+      setMatch(next)
+      if (nextCooldowns) setCooldowns(nextCooldowns)
+      const srvMs = Date.parse(next.serverNow)
+      if (Number.isFinite(srvMs)) {
+        setClockOffsetMs(srvMs - Date.now())
+      }
+    },
+    [],
+  )
 
   const pullMatchState = useCallback(async () => {
+    const seq = ++pullSeqRef.current
     try {
       const res = await db.fetchGameMatchState(matchId)
-      applySnapshot(res.match, res.cooldowns)
+      applySnapshot(res.match, res.cooldowns, seq)
     } catch {
-      // Keep UI steady if transient offline
+      // Offline / transient network blip — keep cached match HUD running smoothly
     }
   }, [matchId, applySnapshot])
+
+  const scheduleDebouncedPull = useCallback(() => {
+    if (pullDebounceRef.current !== null) {
+      window.clearTimeout(pullDebounceRef.current)
+    }
+    pullDebounceRef.current = window.setTimeout(() => {
+      pullDebounceRef.current = null
+      void pullMatchState()
+    }, 450)
+  }, [pullMatchState])
+
+  // Single-flight GPS transmitter with offline coalescing queue (Uber driver telemetry rule)
+  const dispatchGpsFix = useCallback(
+    async (fix: GpsFix) => {
+      if (!mountedRef.current) return
+      if (gpsInFlightRef.current) {
+        pendingQueuedFixRef.current = fix
+        setQueuedFixesCount(1)
+        return
+      }
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        pendingQueuedFixRef.current = fix
+        setQueuedFixesCount(1)
+        return
+      }
+
+      gpsInFlightRef.current = true
+      try {
+        const res = await db.updateMatchGps(matchId, fix)
+        if (!mountedRef.current) return
+        lastUploadedFixRef.current = fix
+        if (typeof res.insideSafeZone === 'boolean') setInsideZone(res.insideSafeZone)
+        if (res.warning) notify(res.warning)
+        applySnapshot(res.match, undefined, ++pullSeqRef.current)
+      } catch {
+        // Unstable network: keep latest position armed to flush immediately on reconnect
+        pendingQueuedFixRef.current = fix
+        setQueuedFixesCount(1)
+      } finally {
+        gpsInFlightRef.current = false
+        const queued = pendingQueuedFixRef.current
+        if (queued && mountedRef.current && (typeof navigator === 'undefined' || navigator.onLine)) {
+          pendingQueuedFixRef.current = null
+          setQueuedFixesCount(0)
+          void dispatchGpsFix(queued)
+        }
+      }
+    },
+    [matchId, applySnapshot, notify],
+  )
+
+  // Verify compulsory GPS on mount & whenever Android app returns to foreground
+  const runCompulsoryGpsAudit = useCallback(async () => {
+    const check = await verifyCompulsoryGps()
+    if (!mountedRef.current) return
+    setGpsGateState(check.state)
+    if (check.ok && check.fix) {
+      setGpsLockedOut(false)
+      setGpsError(null)
+      setSelfFix(check.fix)
+      void dispatchGpsFix(check.fix)
+    } else {
+      setGpsLockedOut(true)
+      setGpsError(check.reason ?? 'Precise GPS must stay enabled during Manhunt.')
+    }
+  }, [dispatchGpsFix])
 
   useEffect(() => {
     mountedRef.current = true
     void pullMatchState()
-    const unsub = db.subscribeGameMatch(matchId, () => {
-      void pullMatchState()
+    void checkGpsPermission().then(st => {
+      if (!mountedRef.current) return
+      setGpsGateState(st)
+      if (st !== 'granted') {
+        void runCompulsoryGpsAudit()
+      }
     })
+
+    const unsub = db.subscribeGameMatch(
+      matchId,
+      () => scheduleDebouncedPull(),
+      status => setRealtimeStatus(status),
+    )
+
     const heartbeat = window.setInterval(() => {
       setNowMs(Date.now())
     }, 1000)
-    const serverSync = window.setInterval(() => {
+
+    // Traffic optimization: only run background poll when WebSocket Realtime is not SUBSCRIBED
+    const fallbackSync = window.setInterval(() => {
+      if (realtimeStatus !== 'SUBSCRIBED') {
+        void pullMatchState()
+      }
+    }, 12000)
+
+    const handleOnline = () => {
+      setIsOnline(true)
       void pullMatchState()
-    }, 6000)
+      const queued = pendingQueuedFixRef.current
+      if (queued) {
+        pendingQueuedFixRef.current = null
+        setQueuedFixesCount(0)
+        void dispatchGpsFix(queued)
+      }
+    }
+    const handleOffline = () => setIsOnline(false)
+
+    window.addEventListener('online', handleOnline)
+    window.addEventListener('offline', handleOffline)
+
+    const appSub = Capacitor.isNativePlatform()
+      ? App.addListener('appStateChange', ({ isActive }) => {
+          if (!isActive) return
+          void runCompulsoryGpsAudit()
+          void pullMatchState()
+        })
+      : null
+
     return () => {
       mountedRef.current = false
       unsub()
+      if (pullDebounceRef.current !== null) window.clearTimeout(pullDebounceRef.current)
       window.clearInterval(heartbeat)
-      window.clearInterval(serverSync)
+      window.clearInterval(fallbackSync)
+      window.removeEventListener('online', handleOnline)
+      window.removeEventListener('offline', handleOffline)
+      if (appSub) void appSub.then(h => h.remove())
     }
-  }, [matchId, pullMatchState])
+  }, [matchId, pullMatchState, scheduleDebouncedPull, dispatchGpsFix, runCompulsoryGpsAudit, realtimeStatus])
 
-  // Real-time GPS watch loop during active match
+  // Real-time GPS watch stream gated through Uber-style adaptive delta uploader
   useEffect(() => {
     if (!match || match.phase === 'ended' || match.phase === 'cancelled' || match.myStatus !== 'active') {
       return
@@ -108,24 +249,46 @@ export default function LiveMatchHud({
       fix => {
         setSelfFix(fix)
         setGpsError(null)
-        const now = Date.now()
-        if (now - lastGpsPushMsRef.current < 2400) return
-        lastGpsPushMsRef.current = now
-        void db.updateMatchGps(matchId, fix)
-          .then(res => {
-            if (!mountedRef.current) return
-            if (typeof res.insideSafeZone === 'boolean') setInsideZone(res.insideSafeZone)
-            if (res.warning) notify(res.warning)
-            applySnapshot(res.match)
-          })
-          .catch(() => {
-            // Silent retry on next fix cycle
-          })
+        setGpsLockedOut(false)
+
+        const distCenter = computeTargetVector(
+          fix.lat,
+          fix.lng,
+          match.centerLat,
+          match.centerLng,
+        ).distanceM
+        const nearZoneBoundary = Math.abs(match.currentSafeRadiusM - distCenter) <= 18
+        if (match.myRole === 'runner') {
+          setInsideZone(distCenter <= Math.max(match.currentSafeRadiusM, 40))
+        }
+
+        const gate = shouldPublishGpsFix(lastUploadedFixRef.current, fix, {
+          nearZoneBoundary,
+          nowMs: Date.now(),
+        })
+        if (gate.shouldSend) {
+          void dispatchGpsFix(fix)
+        }
       },
-      errMsg => setGpsError(errMsg),
+      errMsg => {
+        setGpsError(errMsg)
+        void checkGpsPermission().then(st => {
+          if (!mountedRef.current) return
+          setGpsGateState(st)
+          if (st !== 'granted') setGpsLockedOut(true)
+        })
+      },
     )
     return () => stopWatch()
-  }, [match?.phase, match?.myStatus, matchId, applySnapshot, notify])
+  }, [
+    match?.phase,
+    match?.myStatus,
+    match?.myRole,
+    match?.centerLat,
+    match?.centerLng,
+    match?.currentSafeRadiusM,
+    dispatchGpsFix,
+  ])
 
   const alignedNowMs = nowMs + clockOffsetMs
 
@@ -137,7 +300,28 @@ export default function LiveMatchHud({
     return Math.max(0, Math.ceil((Date.parse(match.endsAt) - alignedNowMs) / 1000))
   }, [match, alignedNowMs])
 
-  // Priority target vector for crisp 3D line + turn-by-turn direction banner
+  // Smooth dead-reckoning positions computed once per 1s UI heartbeat for fluid movement between server pings
+  const predictedPlayers = useMemo(() => {
+    if (!match) return []
+    return match.players.map(p => {
+      if (p.userId === currentUserId || p.status !== 'active' || p.lat === null || p.lng === null) {
+        return p
+      }
+      const pred = predictPlayerPosition(
+        {
+          lat: p.lat,
+          lng: p.lng,
+          speedMps: p.speedMps ?? null,
+          headingDeg: p.headingDeg,
+          positionUpdatedAt: p.positionUpdatedAt,
+        },
+        alignedNowMs,
+      )
+      return { ...p, lat: pred.lat, lng: pred.lng }
+    })
+  }, [match, currentUserId, alignedNowMs])
+
+  // Priority target vector for 3D map line + live turn-by-turn guidance card
   const targetNav = useMemo(() => {
     if (!match || !selfFix || match.phase === 'ended' || match.phase === 'cancelled') return null
     if (!insideZone) {
@@ -151,7 +335,7 @@ export default function LiveMatchHud({
       }
     }
     if (match.myRole === 'hunter') {
-      const visibleRunners = match.players.filter(
+      const visibleRunners = predictedPlayers.filter(
         p => p.role === 'runner' && p.status === 'active' && p.lat !== null && p.lng !== null,
       )
       if (visibleRunners.length > 0) {
@@ -198,21 +382,22 @@ export default function LiveMatchHud({
       }
     }
     return null
-  }, [match, selfFix, insideZone])
+  }, [match, predictedPlayers, selfFix, insideZone])
 
-  const mapMarkers: MapPlayerMarker[] = useMemo(() => {
-    if (!match) return []
-    return match.players
-      .filter(p => p.userId !== currentUserId && p.status === 'active' && p.lat !== null && p.lng !== null)
-      .map(p => ({
-        id: p.userId,
-        label: p.displayName.split(' ')[0] + (p.isBounty ? ' ★' : ''),
-        lat: p.lat!,
-        lng: p.lng!,
-        kind: p.role === match.myRole ? 'teammate' : p.role,
-        headingDeg: p.headingDeg,
-      }))
-  }, [match, currentUserId])
+  const mapMarkers: MapPlayerMarker[] = useMemo(
+    () =>
+      predictedPlayers
+        .filter(p => p.userId !== currentUserId && p.status === 'active' && p.lat !== null && p.lng !== null)
+        .map(p => ({
+          id: p.userId,
+          label: p.displayName.split(' ')[0] + (p.isBounty ? ' ★' : ''),
+          lat: p.lat!,
+          lng: p.lng!,
+          kind: p.role === match?.myRole ? 'teammate' : p.role,
+          headingDeg: p.headingDeg,
+        })),
+    [predictedPlayers, currentUserId, match?.myRole],
+  )
 
   const mapObjectives: MapObjectiveMarker[] = useMemo(
     () =>
@@ -238,75 +423,88 @@ export default function LiveMatchHud({
     [match?.clues],
   )
 
-  const triggerAbility = async (key: GameAbilityKey) => {
-    if (!match) return
+  const runExclusiveAction = async (key: string, fn: () => Promise<void>) => {
+    if (actionMutexRef.current) return
+    actionMutexRef.current = true
     setBusyKey(key)
     try {
-      const res = await db.useMatchAbility(match.id, key)
-      applySnapshot(res.match, res.cooldownUntil ? { ...cooldowns, [key]: res.cooldownUntil } : undefined)
-      if (res.message) notify(res.message)
-    } catch (err) {
-      notify(db.friendlyMessage(err))
+      await fn()
     } finally {
+      actionMutexRef.current = false
       setBusyKey(null)
     }
   }
 
-  const triggerCapture = async (targetUserId: string) => {
-    if (!match) return
-    setBusyKey(`cap:${targetUserId}`)
-    try {
-      const next = await db.attemptMatchCapture(match.id, targetUserId)
-      applySnapshot(next)
-      notify('Runner captured!')
-    } catch (err) {
-      notify(db.friendlyMessage(err))
-    } finally {
-      setBusyKey(null)
-    }
-  }
+  const triggerAbility = (key: GameAbilityKey) =>
+    void runExclusiveAction(key, async () => {
+      if (!match) return
+      try {
+        const res = await db.useMatchAbility(match.id, key)
+        applySnapshot(
+          res.match,
+          res.cooldownUntil ? { ...cooldowns, [key]: res.cooldownUntil } : undefined,
+          ++pullSeqRef.current,
+        )
+        if (res.message) notify(res.message)
+      } catch (err) {
+        notify(db.friendlyMessage(err))
+      }
+    })
 
-  const triggerObjective = async (objectiveId: string) => {
-    if (!match) return
-    setBusyKey(`obj:${objectiveId}`)
-    try {
-      const res = await db.completeMatchObjective(match.id, objectiveId)
-      applySnapshot(res.match)
-      if (res.message) notify(res.message)
-    } catch (err) {
-      notify(db.friendlyMessage(err))
-    } finally {
-      setBusyKey(null)
-    }
-  }
+  const triggerCapture = (targetUserId: string) =>
+    void runExclusiveAction(`cap:${targetUserId}`, async () => {
+      if (!match) return
+      try {
+        // Push freshest local fix immediately if available so server distance check matches UI
+        if (selfFix) {
+          await db.updateMatchGps(match.id, selfFix).catch(() => undefined)
+        }
+        const next = await db.attemptMatchCapture(match.id, targetUserId)
+        applySnapshot(next, undefined, ++pullSeqRef.current)
+        notify('Runner captured!')
+      } catch (err) {
+        notify(db.friendlyMessage(err))
+      }
+    })
 
-  const handleEmergencyExit = async () => {
-    if (!match) return
-    setBusyKey('exit')
-    try {
-      await db.emergencyExitMatch(match.id)
-      notify('Exited match safely — GPS sharing stopped.')
-      onFinishedExit()
-    } catch (err) {
-      notify(db.friendlyMessage(err))
-    } finally {
-      setBusyKey(null)
-    }
-  }
+  const triggerObjective = (objectiveId: string) =>
+    void runExclusiveAction(`obj:${objectiveId}`, async () => {
+      if (!match) return
+      try {
+        if (selfFix) {
+          await db.updateMatchGps(match.id, selfFix).catch(() => undefined)
+        }
+        const res = await db.completeMatchObjective(match.id, objectiveId)
+        applySnapshot(res.match, undefined, ++pullSeqRef.current)
+        if (res.message) notify(res.message)
+      } catch (err) {
+        notify(db.friendlyMessage(err))
+      }
+    })
 
-  const handleHostCancel = async () => {
-    if (!match) return
-    setBusyKey('cancel')
-    try {
-      const next = await db.cancelMatchAsHost(match.id)
-      applySnapshot(next)
-      notify('Match cancelled for all players.')
-    } catch (err) {
-      notify(db.friendlyMessage(err))
-    } finally {
-      setBusyKey(null)
-    }
-  }
+  const handleEmergencyExit = () =>
+    void runExclusiveAction('exit', async () => {
+      if (!match) return
+      try {
+        await db.emergencyExitMatch(match.id)
+        notify('Exited match safely — GPS sharing stopped.')
+        onFinishedExit()
+      } catch (err) {
+        notify(db.friendlyMessage(err))
+      }
+    })
+
+  const handleHostCancel = () =>
+    void runExclusiveAction('cancel', async () => {
+      if (!match) return
+      try {
+        const next = await db.cancelMatchAsHost(match.id)
+        applySnapshot(next, undefined, ++pullSeqRef.current)
+        notify('Match cancelled for all players.')
+      } catch (err) {
+        notify(db.friendlyMessage(err))
+      }
+    })
 
   if (!match) {
     return (
@@ -317,7 +515,7 @@ export default function LiveMatchHud({
     )
   }
 
-  // Phase 6: Dedicated Post-Match Results & Rewards View
+  // Post-Match Results & Rewards View
   if (match.phase === 'ended' || match.phase === 'cancelled') {
     const me = match.players.find(p => p.userId === currentUserId)
     const didWin =
@@ -415,15 +613,45 @@ export default function LiveMatchHud({
           </ul>
         </section>
 
-        <button type="button" className="primary-button" onClick={onFinishedExit}>
+        <button type="button" className="games-cta-primary" onClick={onFinishedExit}>
           Return to CAMPUS Games
         </button>
       </div>
     )
   }
 
+  // Mandatory In-Match GPS Lockout if player disabled Location Services or Permission mid-match
+  if (gpsLockedOut && match.myStatus === 'active') {
+    return (
+      <div className="games-stack">
+        <GpsRequiredGate
+          state={gpsGateState}
+          reason={gpsError ?? undefined}
+          title="GPS Signal Required to Continue Match"
+          onGranted={res => {
+            setGpsGateState(res.state)
+            setGpsLockedOut(false)
+            setGpsError(null)
+            if (res.fix) {
+              setSelfFix(res.fix)
+              void dispatchGpsFix(res.fix)
+            }
+          }}
+        />
+        <button
+          type="button"
+          className="games-cta-secondary"
+          disabled={busyKey === 'exit'}
+          onClick={handleEmergencyExit}
+        >
+          <LogOut size={14} /> Leave Match Safely
+        </button>
+      </div>
+    )
+  }
+
   const abilities = match.myRole === 'hunter' ? HUNTER_ABILITIES : RUNNER_ABILITIES
-  const activeRunners = match.players.filter(p => p.role === 'runner' && p.status === 'active')
+  const activeRunners = predictedPlayers.filter(p => p.role === 'runner' && p.status === 'active')
   const ghostRemSec = cooldownSecondsRemaining(match.myGhostUntil, alignedNowMs)
 
   return (
@@ -451,7 +679,19 @@ export default function LiveMatchHud({
         </div>
       </section>
 
-      {/* Alerts: Out of Safe Zone / GPS Error / Smoke / Ghost */}
+      {/* Network & Telemetry Resilience Pill */}
+      {(!isOnline || queuedFixesCount > 0) && (
+        <div className="games-zone-alert warn" role="status">
+          <WifiOff size={15} />
+          <span>
+            {!isOnline
+              ? 'Unstable / offline connection — caching GPS telemetry until signal returns.'
+              : 'Reconnecting — syncing queued GPS update…'}
+          </span>
+        </div>
+      )}
+
+      {/* Alerts: Out of Safe Zone / GPS Error / Ghost */}
       {!insideZone && match.myStatus === 'active' && (
         <div className="games-zone-alert" role="alert">
           <AlertTriangle size={16} />
@@ -568,9 +808,9 @@ export default function LiveMatchHud({
                     </div>
                     <button
                       type="button"
-                      className="primary-button games-xs-btn"
+                      className="games-cta-primary games-xs-btn"
                       disabled={busyKey === `cap:${r.userId}` || (!inRange && r.lat !== null)}
-                      onClick={() => void triggerCapture(r.userId)}
+                      onClick={() => triggerCapture(r.userId)}
                     >
                       {busyKey === `cap:${r.userId}` ? 'Verifying…' : 'Tag / Capture'}
                     </button>
@@ -600,7 +840,7 @@ export default function LiveMatchHud({
                   type="button"
                   className={`games-ability-btn ${cdSec > 0 ? 'cooling' : ''}`}
                   disabled={cdSec > 0 || lockedByHeadStart || busyKey === ab.key}
-                  onClick={() => void triggerAbility(ab.key)}
+                  onClick={() => triggerAbility(ab.key)}
                 >
                   <Icon size={15} />
                   <b>{ab.label}</b>
@@ -638,9 +878,9 @@ export default function LiveMatchHud({
                 {obj.status === 'active' && match.myStatus === 'active' && (
                   <button
                     type="button"
-                    className="secondary-button games-xs-btn"
+                    className="games-cta-secondary games-xs-btn"
                     disabled={busyKey === `obj:${obj.id}`}
-                    onClick={() => void triggerObjective(obj.id)}
+                    onClick={() => triggerObjective(obj.id)}
                   >
                     Claim
                   </button>
@@ -669,7 +909,7 @@ export default function LiveMatchHud({
           {!confirmExitOpen ? (
             <button
               type="button"
-              className="secondary-button games-small-btn"
+              className="games-cta-secondary games-small-btn"
               onClick={() => setConfirmExitOpen(true)}
             >
               <ShieldAlert size={14} /> Safety / Exit Match
@@ -678,18 +918,18 @@ export default function LiveMatchHud({
             <div className="games-confirm-strip">
               <button
                 type="button"
-                className="secondary-button games-small-btn"
+                className="games-cta-secondary games-small-btn"
                 disabled={busyKey === 'exit'}
-                onClick={() => void handleEmergencyExit()}
+                onClick={handleEmergencyExit}
               >
                 <LogOut size={14} /> Leave Match Safely
               </button>
               {isHost && (
                 <button
                   type="button"
-                  className="secondary-button games-small-btn games-danger-btn"
+                  className="games-cta-secondary games-small-btn games-danger-btn"
                   disabled={busyKey === 'cancel'}
-                  onClick={() => void handleHostCancel()}
+                  onClick={handleHostCancel}
                 >
                   <XCircle size={14} /> Cancel Match for All
                 </button>

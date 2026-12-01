@@ -1,4 +1,6 @@
-import { lazy, Suspense, useCallback, useEffect, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
+import { Capacitor } from '@capacitor/core'
+import { App } from '@capacitor/app'
 import {
   ArrowLeft, Check, CheckCircle2, Copy, Crown, Globe, LocateFixed, Lock, LogOut, MapPin,
   Play, Radio, Settings2, Share2, ShieldAlert, ShieldCheck, UserPlus, Users, X,
@@ -7,7 +9,7 @@ import * as db from '../../lib/db'
 import {
   checkGpsPermission,
   getCurrentGpsFix,
-  requestGpsPermission,
+  verifyCompulsoryGps,
   type GpsPermissionState,
 } from '../../lib/games/geolocation'
 import type {
@@ -62,26 +64,27 @@ export default function GameLobby({
   const [safetyChecked, setSafetyChecked] = useState<boolean>(me?.safetyAccepted ?? false)
   const [gpsStatus, setGpsStatus] = useState<GpsPermissionState>('prompt')
   const [selfPreviewFix, setSelfPreviewFix] = useState<{ lat: number; lng: number; accuracyM: number } | null>(null)
+  const actionLockRef = useRef(false)
+  const pullDebounceRef = useRef<number | null>(null)
 
   useEffect(() => {
     setSafetyChecked(me?.safetyAccepted ?? false)
   }, [me?.safetyAccepted])
 
-  useEffect(() => {
-    let active = true
+  const auditGps = useCallback(() => {
     void checkGpsPermission().then(st => {
-      if (!active) return
       setGpsStatus(st)
       if (st === 'granted') {
         void getCurrentGpsFix(8000)
-          .then(fix => {
-            if (active) setSelfPreviewFix({ lat: fix.lat, lng: fix.lng, accuracyM: fix.accuracyM })
-          })
+          .then(fix => setSelfPreviewFix({ lat: fix.lat, lng: fix.lng, accuracyM: fix.accuracyM }))
           .catch(() => undefined)
       }
     })
-    return () => { active = false }
   }, [])
+
+  useEffect(() => {
+    auditGps()
+  }, [auditGps])
 
   useEffect(() => {
     setEditDuration(room.durationMin)
@@ -111,19 +114,41 @@ export default function GameLobby({
   }, [room.id, onRoomUpdated])
 
   useEffect(() => {
+    const triggerDebounced = () => {
+      if (pullDebounceRef.current !== null) window.clearTimeout(pullDebounceRef.current)
+      pullDebounceRef.current = window.setTimeout(() => {
+        pullDebounceRef.current = null
+        void refreshRoom()
+      }, 400)
+    }
     const unsub = db.subscribeGameRoom(
       room.id,
-      () => { void refreshRoom() },
+      triggerDebounced,
       status => setLiveStatus(status),
     )
     const fallback = window.setInterval(() => {
+      if (liveStatus !== 'SUBSCRIBED') void refreshRoom()
+    }, 12000)
+    const onOnline = () => {
+      auditGps()
       void refreshRoom()
-    }, 10000)
+    }
+    window.addEventListener('online', onOnline)
+    const appSub = Capacitor.isNativePlatform()
+      ? App.addListener('appStateChange', ({ isActive }) => {
+          if (!isActive) return
+          auditGps()
+          void refreshRoom()
+        })
+      : null
     return () => {
       unsub()
+      if (pullDebounceRef.current !== null) window.clearTimeout(pullDebounceRef.current)
       window.clearInterval(fallback)
+      window.removeEventListener('online', onOnline)
+      if (appSub) void appSub.then(h => h.remove())
     }
-  }, [room.id, refreshRoom])
+  }, [room.id, refreshRoom, liveStatus, auditGps])
 
   useEffect(() => {
     if (room.status === 'in_progress' && room.activeMatchId) {
@@ -132,21 +157,29 @@ export default function GameLobby({
   }, [room.status, room.activeMatchId, onMatchStarted])
 
   const handleStartMatch = async () => {
+    if (actionLockRef.current) return
     if (!allReady) {
       notify('Need at least 2 ready players with safety guidelines confirmed.')
       return
     }
-    if (gpsStatus !== 'granted') {
-      const granted = await enableGpsAccess()
-      if (!granted) return
-    }
+    actionLockRef.current = true
     setBusyAction('start')
     try {
+      const gpsCheck = await verifyCompulsoryGps()
+      setGpsStatus(gpsCheck.state)
+      if (!gpsCheck.ok) {
+        notify(gpsCheck.reason ?? 'Precise GPS must stay enabled to start Manhunt.')
+        return
+      }
+      if (gpsCheck.fix) {
+        setSelfPreviewFix({ lat: gpsCheck.fix.lat, lng: gpsCheck.fix.lng, accuracyM: gpsCheck.fix.accuracyM })
+      }
       const match = await db.startGameMatch(room.id)
       onMatchStarted(match.id, match)
     } catch (err) {
       notify(db.friendlyMessage(err))
     } finally {
+      actionLockRef.current = false
       setBusyAction(null)
     }
   }
@@ -184,44 +217,45 @@ export default function GameLobby({
   }
 
   const enableGpsAccess = async (): Promise<boolean> => {
-    const next = await requestGpsPermission()
-    setGpsStatus(next)
-    if (next !== 'granted') {
-      notify('Location permission is required to participate in Real-World Manhunt.')
+    const check = await verifyCompulsoryGps()
+    setGpsStatus(check.state)
+    if (!check.ok) {
+      notify(check.reason ?? 'Precise GPS permission is mandatory to play Real-World Manhunt.')
       return false
     }
-    try {
-      const fix = await getCurrentGpsFix(9000)
-      setSelfPreviewFix({ lat: fix.lat, lng: fix.lng, accuracyM: fix.accuracyM })
-    } catch {
-      // Granted even if indoor fix takes longer
+    if (check.fix) {
+      setSelfPreviewFix({ lat: check.fix.lat, lng: check.fix.lng, accuracyM: check.fix.accuracyM })
     }
     return true
   }
 
   const toggleReady = async () => {
-    if (!me) return
+    if (!me || actionLockRef.current) return
     const nextReady = !me.isReady
-    if (nextReady && gpsStatus !== 'granted') {
-      const granted = await enableGpsAccess()
-      if (!granted) return
-    }
     if (nextReady && !safetyChecked) {
       notify('Please confirm pedestrian safety guidelines before readying up.')
       return
     }
+    actionLockRef.current = true
     setBusyAction('ready')
     try {
+      if (nextReady) {
+        const granted = await enableGpsAccess()
+        if (!granted) return
+      }
       const updated = await db.setGameRoomReady(room.id, nextReady, safetyChecked)
       onRoomUpdated(updated)
     } catch (err) {
       notify(db.friendlyMessage(err))
     } finally {
+      actionLockRef.current = false
       setBusyAction(null)
     }
   }
 
   const handleLeaveOrKick = async (targetUserId?: string) => {
+    if (actionLockRef.current) return
+    actionLockRef.current = true
     const isSelf = !targetUserId || targetUserId === currentUserId
     setBusyAction(targetUserId ?? 'leave')
     try {
@@ -236,6 +270,7 @@ export default function GameLobby({
     } catch (err) {
       notify(db.friendlyMessage(err))
     } finally {
+      actionLockRef.current = false
       setBusyAction(null)
     }
   }
@@ -587,14 +622,16 @@ export default function GameLobby({
 
       {/* Safety Acceptance & Primary Controls */}
       <section className="games-card games-lobby-controls">
-        <div className={`games-gps-banner ${gpsStatus === 'granted' ? 'ok' : gpsStatus === 'denied' ? 'bad' : ''}`}>
+        <div className={`games-gps-banner ${gpsStatus === 'granted' ? 'ok' : gpsStatus === 'denied' || gpsStatus === 'coarse_only' ? 'bad' : ''}`}>
           <span>
             <LocateFixed size={14} style={{ verticalAlign: '-2px', marginRight: 5 }} />
             {gpsStatus === 'granted'
-              ? `GPS Ready${selfPreviewFix ? ` (±${Math.round(selfPreviewFix.accuracyM)}m)` : ''}`
-              : gpsStatus === 'denied'
-                ? 'Location blocked — enable GPS in system settings'
-                : 'GPS permission needed before match start'}
+              ? `Precise GPS Ready${selfPreviewFix ? ` (±${Math.round(selfPreviewFix.accuracyM)}m)` : ''}`
+              : gpsStatus === 'coarse_only'
+                ? 'Approximate location only — switch to Precise GPS to play'
+                : gpsStatus === 'denied'
+                  ? 'Location blocked — enable Precise GPS in system settings'
+                  : 'Compulsory GPS permission needed before match start'}
           </span>
           {gpsStatus !== 'granted' && (
             <button
@@ -602,7 +639,7 @@ export default function GameLobby({
               className="secondary-button games-xs-btn"
               onClick={() => void enableGpsAccess()}
             >
-              Grant GPS
+              Enable GPS
             </button>
           )}
         </div>

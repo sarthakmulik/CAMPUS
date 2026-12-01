@@ -1,10 +1,14 @@
-import { lazy, Suspense, useCallback, useEffect, useState, type CSSProperties, type FormEvent } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type CSSProperties, type FormEvent } from 'react'
 import {
   ArrowLeft, Award, BookmarkPlus, Check, ChevronRight, Compass, Crosshair, Flame, Gamepad2,
   Globe, KeyRound, Lock, MapPin, Play, Plus, Radio, RefreshCw, Shield, Swords, Trophy, Users, X,
 } from 'lucide-react'
 import * as db from '../../lib/db'
-import { getCurrentGpsFix } from '../../lib/games/geolocation'
+import {
+  getCurrentGpsFix,
+  verifyCompulsoryGps,
+  type GpsPermissionState,
+} from '../../lib/games/geolocation'
 import {
   formatSurvivalDuration,
   GAME_MANIFEST,
@@ -23,6 +27,7 @@ import type {
 } from '../../lib/games/types'
 import CreateRoomModal from './CreateRoomModal'
 import GameLobby from './GameLobby'
+import GpsRequiredGate from './GpsRequiredGate'
 import LiveMatchHud from './LiveMatchHud'
 import '../../styles.games.css'
 
@@ -98,6 +103,34 @@ export default function GamesShell({
   const [joinCode, setJoinCode] = useState('')
   const [joiningBusy, setJoiningBusy] = useState(false)
   const [respondingInviteId, setRespondingInviteId] = useState<string | null>(null)
+  const [gpsGate, setGpsGate] = useState<{
+    state: GpsPermissionState
+    reason?: string
+    onPass?: () => void
+  } | null>(null)
+  const actionMutexRef = useRef(false)
+  const gpsCheckMutexRef = useRef(false)
+  const pendingDeepLinkRef = useRef<string | null>(null)
+
+  const ensureCompulsoryGps = useCallback(async (onPass: () => void) => {
+    if (gpsCheckMutexRef.current) return
+    gpsCheckMutexRef.current = true
+    try {
+      const check = await verifyCompulsoryGps()
+      if (check.ok) {
+        setGpsGate(null)
+        onPass()
+      } else {
+        setGpsGate({
+          state: check.state,
+          reason: check.reason,
+          onPass,
+        })
+      }
+    } finally {
+      gpsCheckMutexRef.current = false
+    }
+  }, [])
 
   const loadHome = useCallback(async () => {
     if (!configured || !isMember || !identity) {
@@ -111,11 +144,14 @@ export default function GamesShell({
       if (res.error) throw new Error(res.error)
       setSummary(res)
       if (res.currentRoom) {
-        setActiveRoom(res.currentRoom)
-        setSelectedGameKey(res.currentRoom.gameKey || 'manhunt')
-        if (res.currentRoom.status === 'in_progress' && res.currentRoom.activeMatchId) {
-          setActiveMatchId(res.currentRoom.activeMatchId)
-        }
+        const roomToResume = res.currentRoom
+        void ensureCompulsoryGps(() => {
+          setActiveRoom(roomToResume)
+          setSelectedGameKey(roomToResume.gameKey || 'manhunt')
+          if (roomToResume.status === 'in_progress' && roomToResume.activeMatchId) {
+            setActiveMatchId(roomToResume.activeMatchId)
+          }
+        })
       }
       if (res.arenas.length > 0) {
         setSelectedArena(prev => prev ?? res.arenas[0])
@@ -125,7 +161,7 @@ export default function GamesShell({
     } finally {
       setLoading(false)
     }
-  }, [configured, isMember, identity])
+  }, [configured, isMember, identity, ensureCompulsoryGps])
 
   useEffect(() => {
     void loadHome()
@@ -145,17 +181,23 @@ export default function GamesShell({
     const isUuid = /^[0-9a-f-]{36}$/i.test(raw)
     const code = normalizeRoomCode(raw)
     if (!isUuid && !isValidRoomCode(code)) return
-    setJoiningBusy(true)
-    void db.joinGameRoom(isUuid ? { roomId: raw } : { code })
-      .then(room => {
-        setActiveRoom(room)
-        setSelectedGameKey(room.gameKey || 'manhunt')
-        setTab('home')
-        notify(`Joined "${room.name}"!`)
-      })
-      .catch(err => notify(db.friendlyMessage(err)))
-      .finally(() => setJoiningBusy(false))
-  }, [initialRoomCode, configured, isMember, identity, onRoomCodeConsumed, notify])
+    pendingDeepLinkRef.current = raw
+    void ensureCompulsoryGps(() => {
+      const target = pendingDeepLinkRef.current
+      pendingDeepLinkRef.current = null
+      if (!target) return
+      setJoiningBusy(true)
+      void db.joinGameRoom(isUuid ? { roomId: target } : { code: normalizeRoomCode(target) })
+        .then(room => {
+          setActiveRoom(room)
+          setSelectedGameKey(room.gameKey || 'manhunt')
+          setTab('home')
+          notify(`Joined "${room.name}"!`)
+        })
+        .catch(err => notify(db.friendlyMessage(err)))
+        .finally(() => setJoiningBusy(false))
+    })
+  }, [initialRoomCode, configured, isMember, identity, onRoomCodeConsumed, notify, ensureCompulsoryGps])
 
   const loadLeaderboard = useCallback(async (scope: GameLeaderboardScope) => {
     if (!configured || !isMember || !identity) return
@@ -169,7 +211,7 @@ export default function GamesShell({
     } finally {
       setLbLoading(false)
     }
-  }, [configured, isMember, identity])
+  }, [configured, isMember, identity, ensureCompulsoryGps])
 
   useEffect(() => {
     if (tab === 'leaderboards') void loadLeaderboard(lbScope)
@@ -228,8 +270,10 @@ export default function GamesShell({
   const pendingInvites = summary?.myInvites ?? []
 
   const openGameCreateModal = (mode: GameRoomModeKey = 'classic') => {
-    setCreateInitialMode(mode)
-    setCreateOpen(true)
+    void ensureCompulsoryGps(() => {
+      setCreateInitialMode(mode)
+      setCreateOpen(true)
+    })
   }
 
   const handleOpenGameCard = (gameKey: string, gameStatus: string) => {
@@ -237,8 +281,10 @@ export default function GamesShell({
       notify('This game mode is coming soon — Real-World Manhunt is live now!')
       return
     }
-    setSelectedGameKey(gameKey)
-    setTab('home')
+    void ensureCompulsoryGps(() => {
+      setSelectedGameKey(gameKey)
+      setTab('home')
+    })
   }
 
   const handleJoinByCode = async (e?: FormEvent) => {
@@ -248,52 +294,81 @@ export default function GamesShell({
       notify('Enter a valid 6-character room code.')
       return
     }
-    setJoiningBusy(true)
-    try {
-      const room = await db.joinGameRoom({ code: clean })
-      setActiveRoom(room)
-      setSelectedGameKey(room.gameKey || 'manhunt')
-      setJoinOpen(false)
-      setJoinCode('')
-      notify(`Joined "${room.name}"!`)
-    } catch (err) {
-      notify(db.friendlyMessage(err))
-    } finally {
-      setJoiningBusy(false)
-    }
+    void ensureCompulsoryGps(async () => {
+      if (actionMutexRef.current) return
+      actionMutexRef.current = true
+      setJoiningBusy(true)
+      try {
+        const room = await db.joinGameRoom({ code: clean })
+        setActiveRoom(room)
+        setSelectedGameKey(room.gameKey || 'manhunt')
+        setJoinOpen(false)
+        setJoinCode('')
+        notify(`Joined "${room.name}"!`)
+      } catch (err) {
+        notify(db.friendlyMessage(err))
+      } finally {
+        actionMutexRef.current = false
+        setJoiningBusy(false)
+      }
+    })
   }
 
-  const handleJoinRoomId = async (roomId: string) => {
-    setJoiningBusy(true)
-    try {
-      const room = await db.joinGameRoom({ roomId })
-      setActiveRoom(room)
-      setSelectedGameKey(room.gameKey || 'manhunt')
-      notify(`Entered "${room.name}".`)
-    } catch (err) {
-      notify(db.friendlyMessage(err))
-    } finally {
-      setJoiningBusy(false)
-    }
+  const handleJoinRoomId = (roomId: string) => {
+    void ensureCompulsoryGps(async () => {
+      if (actionMutexRef.current) return
+      actionMutexRef.current = true
+      setJoiningBusy(true)
+      try {
+        const room = await db.joinGameRoom({ roomId })
+        setActiveRoom(room)
+        setSelectedGameKey(room.gameKey || 'manhunt')
+        notify(`Entered "${room.name}".`)
+      } catch (err) {
+        notify(db.friendlyMessage(err))
+      } finally {
+        actionMutexRef.current = false
+        setJoiningBusy(false)
+      }
+    })
   }
 
   const handleRespondInvite = async (inviteId: string, accept: boolean) => {
-    setRespondingInviteId(inviteId)
-    try {
-      const res = await db.respondGameInvite(inviteId, accept)
-      if (accept && res.room) {
-        setActiveRoom(res.room)
-        setSelectedGameKey(res.room.gameKey || 'manhunt')
-        notify(`Joined "${res.room.name}"!`)
-      } else {
+    if (!accept) {
+      if (actionMutexRef.current) return
+      actionMutexRef.current = true
+      setRespondingInviteId(inviteId)
+      try {
+        await db.respondGameInvite(inviteId, false)
         notify('Invite declined.')
+        void loadHome()
+      } catch (err) {
+        notify(db.friendlyMessage(err))
+      } finally {
+        actionMutexRef.current = false
+        setRespondingInviteId(null)
       }
-      void loadHome()
-    } catch (err) {
-      notify(db.friendlyMessage(err))
-    } finally {
-      setRespondingInviteId(null)
+      return
     }
+    void ensureCompulsoryGps(async () => {
+      if (actionMutexRef.current) return
+      actionMutexRef.current = true
+      setRespondingInviteId(inviteId)
+      try {
+        const res = await db.respondGameInvite(inviteId, true)
+        if (res.room) {
+          setActiveRoom(res.room)
+          setSelectedGameKey(res.room.gameKey || 'manhunt')
+          notify(`Joined "${res.room.name}"!`)
+        }
+        void loadHome()
+      } catch (err) {
+        notify(db.friendlyMessage(err))
+      } finally {
+        actionMutexRef.current = false
+        setRespondingInviteId(null)
+      }
+    })
   }
 
   const handleSaveCustomArena = async (e: FormEvent) => {
@@ -401,6 +476,17 @@ export default function GamesShell({
             <RefreshCw size={14} /> Try again
           </button>
         </div>
+      ) : gpsGate ? (
+        <GpsRequiredGate
+          state={gpsGate.state}
+          reason={gpsGate.reason}
+          onGranted={() => {
+            const cb = gpsGate.onPass
+            setGpsGate(null)
+            cb?.()
+          }}
+          onCancel={() => setGpsGate(null)}
+        />
       ) : activeMatchId && tab === 'home' ? (
         <LiveMatchHud
           matchId={activeMatchId}
@@ -691,7 +777,17 @@ export default function GamesShell({
               <button
                 type="button"
                 className="games-cta-primary games-small-btn"
-                onClick={() => setActiveRoom(summary.currentRoom ?? null)}
+                onClick={() => {
+                  const room = summary.currentRoom
+                  if (!room) return
+                  void ensureCompulsoryGps(() => {
+                    setActiveRoom(room)
+                    setSelectedGameKey(room.gameKey || 'manhunt')
+                    if (room.status === 'in_progress' && room.activeMatchId) {
+                      setActiveMatchId(room.activeMatchId)
+                    }
+                  })
+                }}
               >
                 Resume
               </button>

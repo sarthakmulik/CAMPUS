@@ -263,6 +263,7 @@ export type GameMatchPlayer = {
   lat: number | null
   lng: number | null
   headingDeg: number | null
+  speedMps?: number | null
   accuracyM: number | null
   positionUpdatedAt: string | null
 }

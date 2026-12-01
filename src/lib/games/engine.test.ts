@@ -24,6 +24,12 @@ import {
   formatDistanceMeters,
   projectPointMeters,
 } from './geo'
+import {
+  deriveMotionFromFixes,
+  filterGpsSample,
+  predictPlayerPosition,
+  shouldPublishGpsFix,
+} from './telemetryEngine'
 
 test('XP progression computes deterministic levels without overflow', () => {
   assert.equal(levelFromXp(-50), 1)
@@ -142,4 +148,67 @@ test('abilities manifest & cooldown timer helpers behave accurately', () => {
   assert.equal(cooldownSecondsRemaining(null, now), 0)
   assert.equal(formatCountdownClock(125), '02:05')
   assert.equal(formatCountdownClock(-4), '00:00')
+})
+
+test('Uber-style GPS noise filter, adaptive upload gate, and dead-reckoning predictor', () => {
+  const baseTs = 1_700_000_000_000
+  const fix0 = {
+    lat: 18.5529,
+    lng: 73.8245,
+    accuracyM: 8,
+    headingDeg: null,
+    speedMps: null,
+    timestamp: baseTs,
+  }
+
+  // Rejects bad indoor cell spike when accurate fix was recent
+  const noisy = { ...fix0, accuracyM: 140, timestamp: baseTs + 4000 }
+  assert.equal(filterGpsSample(fix0, noisy).accepted, false)
+
+  // Rejects impossible >45m/s teleport jump
+  const teleport = { ...fix0, lat: 18.6, timestamp: baseTs + 3000 }
+  assert.equal(filterGpsSample(fix0, teleport).accepted, false)
+
+  // Derives speed + heading cleanly from genuine walk fix (~22m in 5s = ~4.4 m/s)
+  const walkFix = { ...fix0, lat: 18.5531, accuracyM: 7, timestamp: baseTs + 5000 }
+  const filteredWalk = filterGpsSample(fix0, walkFix)
+  assert.equal(filteredWalk.accepted, true)
+  if (filteredWalk.accepted) {
+    assert.ok((filteredWalk.fix.speedMps ?? 0) > 3.5)
+    assert.ok(filteredWalk.fix.headingDeg !== null)
+  }
+
+  // Adaptive upload gate: enforces 2.5s cooldown floor
+  assert.equal(
+    shouldPublishGpsFix(fix0, { ...walkFix, timestamp: baseTs + 1500 }, { nowMs: baseTs + 1500 }).shouldSend,
+    false,
+  )
+
+  // Stationary stretches upload heartbeat to 14s
+  const still5s = { ...fix0, lat: 18.552905, timestamp: baseTs + 5000 }
+  assert.equal(shouldPublishGpsFix(fix0, still5s, { nowMs: baseTs + 5000 }).shouldSend, false)
+  assert.equal(
+    shouldPublishGpsFix(fix0, { ...still5s, timestamp: baseTs + 14_200 }, { nowMs: baseTs + 14_200 }).shouldSend,
+    true,
+  )
+
+  // Sharp >= 28 deg cornering triggers immediate upload past 2.5s floor
+  const prevMoving = deriveMotionFromFixes(fix0, walkFix)
+  const sharpTurn = { ...prevMoving, lng: prevMoving.lng + 0.0001, headingDeg: 90, speedMps: 2.0, timestamp: prevMoving.timestamp + 3000 }
+  const turnGate = shouldPublishGpsFix(prevMoving, sharpTurn, { nowMs: sharpTurn.timestamp })
+  assert.equal(turnGate.shouldSend, true)
+  assert.equal(turnGate.reason, 'sharp_turn')
+
+  // Dead-reckoning moves north for heading=0, speed=4m/s, dt=2s and caps cleanly
+  const pred = predictPlayerPosition(
+    {
+      lat: 18.5529,
+      lng: 73.8245,
+      speedMps: 4.0,
+      headingDeg: 0,
+      positionUpdatedAt: new Date(baseTs).toISOString(),
+    },
+    baseTs + 2000,
+  )
+  assert.ok(pred.lat > 18.5529)
 })

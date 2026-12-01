@@ -1154,3 +1154,31 @@
 }
 .games-skel-hero { height: 210px }
 .games-skel-row { height: 82px }
+
+/* Compulsory GPS Permission Blocker Card */
+.games-gps-gate {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 11px;
+  padding: 24px 18px;
+  border-color: rgba(244, 63, 94, .45);
+  background: radial-gradient(circle at top, rgba(244, 63, 94, .16), var(--gm-surface) 75%);
+}
+.games-gps-gate.compact { padding: 18px 16px }
+.games-gps-gate-icon {
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  background: rgba(244, 63, 94, .2);
+  border: 1px solid rgba(251, 113, 133, .45);
+  color: #fda4af;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.games-gps-gate-copy b { display: block; font-size: 16px; color: #ffffff }
+.games-gps-gate-copy p { margin: 4px 0 0; font-size: 13px; color: #cbd5e1; max-width: 420px; line-height: 1.45 }
+.games-gps-gate-copy small { display: block; margin-top: 6px; font-size: 11.5px; color: #fda4af }
+.games-gps-gate-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center }

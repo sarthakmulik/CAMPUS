@@ -1,11 +1,12 @@
 /**
- * Cross-platform GPS helper for CAMPUS Games.
- * Uses @capacitor/geolocation on native Android/iOS for reliable high-accuracy
- * permission prompts & background-resilient watch updates, and falls back to
- * navigator.geolocation in Web browsers.
+ * Cross-platform Compulsory GPS helper for CAMPUS Games.
+ * - Requires Precise location (`ACCESS_FINE_LOCATION` on Android/iOS, high accuracy on Web).
+ * - Verifies BOTH OS permission AND active hardware location services before allowing play.
+ * - Applies Uber-style outlier noise filtering & speed/heading derivation inside watch streams.
  */
 import { Capacitor } from '@capacitor/core'
 import { Geolocation } from '@capacitor/geolocation'
+import { filterGpsSample } from './telemetryEngine'
 
 export type GpsFix = {
   lat: number
@@ -16,15 +17,21 @@ export type GpsFix = {
   timestamp: number
 }
 
-export type GpsPermissionState = 'granted' | 'prompt' | 'denied'
+export type GpsPermissionState = 'granted' | 'prompt' | 'denied' | 'coarse_only'
+
+export type CompulsoryGpsCheck = {
+  ok: boolean
+  state: GpsPermissionState
+  reason?: string
+  fix?: GpsFix
+}
 
 export async function checkGpsPermission(): Promise<GpsPermissionState> {
   try {
     if (Capacitor.isNativePlatform()) {
       const status = await Geolocation.checkPermissions()
-      if (status.location === 'granted' || status.coarseLocation === 'granted') {
-        return 'granted'
-      }
+      if (status.location === 'granted') return 'granted'
+      if (status.coarseLocation === 'granted') return 'coarse_only'
       if (status.location === 'denied') return 'denied'
       return 'prompt'
     }
@@ -41,12 +48,10 @@ export async function checkGpsPermission(): Promise<GpsPermissionState> {
 export async function requestGpsPermission(): Promise<GpsPermissionState> {
   if (Capacitor.isNativePlatform()) {
     const status = await Geolocation.requestPermissions({ permissions: ['location'] })
-    if (status.location === 'granted' || status.coarseLocation === 'granted') {
-      return 'granted'
-    }
+    if (status.location === 'granted') return 'granted'
+    if (status.coarseLocation === 'granted') return 'coarse_only'
     return 'denied'
   }
-  // Browsers trigger the native permission prompt on first read.
   try {
     await getCurrentGpsFix(9000)
     return 'granted'
@@ -55,12 +60,50 @@ export async function requestGpsPermission(): Promise<GpsPermissionState> {
   }
 }
 
+/**
+ * Mandatory pre-play verification for Android APK and Web:
+ * Never permits entry unless Precise location permission is granted AND hardware GPS locks.
+ */
+export async function verifyCompulsoryGps(): Promise<CompulsoryGpsCheck> {
+  let state = await checkGpsPermission()
+  if (state === 'prompt') {
+    state = await requestGpsPermission()
+  }
+  if (state === 'coarse_only') {
+    return {
+      ok: false,
+      state: 'coarse_only',
+      reason: 'Precise GPS location (not Approximate) is mandatory to play Manhunt.',
+    }
+  }
+  if (state === 'denied') {
+    return {
+      ok: false,
+      state: 'denied',
+      reason: 'Location permission is blocked. Enable Precise Location for CAMPUS in device settings.',
+    }
+  }
+  try {
+    const fix = await getCurrentGpsFix(9500)
+    return { ok: true, state: 'granted', fix }
+  } catch (err) {
+    return {
+      ok: false,
+      state: 'prompt',
+      reason:
+        err instanceof Error && err.message
+          ? `Turn on device GPS / Location Services (${err.message})`
+          : 'Turn on device GPS / Location Services to acquire your position.',
+    }
+  }
+}
+
 export async function getCurrentGpsFix(timeoutMs = 10000): Promise<GpsFix> {
   if (Capacitor.isNativePlatform()) {
     const pos = await Geolocation.getCurrentPosition({
       enableHighAccuracy: true,
       timeout: timeoutMs,
-      maximumAge: 2000,
+      maximumAge: 2500,
     })
     return {
       lat: pos.coords.latitude,
@@ -72,7 +115,7 @@ export async function getCurrentGpsFix(timeoutMs = 10000): Promise<GpsFix> {
     }
   }
   if (typeof navigator === 'undefined' || !navigator.geolocation) {
-    throw new Error('GPS location is not supported on this device.')
+    throw new Error('GPS location is not supported on this browser.')
   }
   return await new Promise<GpsFix>((resolve, reject) => {
     navigator.geolocation.getCurrentPosition(
@@ -86,7 +129,7 @@ export async function getCurrentGpsFix(timeoutMs = 10000): Promise<GpsFix> {
           timestamp: pos.timestamp || Date.now(),
         }),
       err => reject(new Error(err.message || 'Location permission denied.')),
-      { enableHighAccuracy: true, timeout: timeoutMs, maximumAge: 2000 },
+      { enableHighAccuracy: true, timeout: timeoutMs, maximumAge: 2500 },
     )
   })
 }
@@ -98,6 +141,15 @@ export function watchGpsPosition(
   let active = true
   let nativeWatchId: string | null = null
   let webWatchId: number | null = null
+  let lastAccepted: GpsFix | null = null
+
+  const ingest = (raw: GpsFix) => {
+    if (!active) return
+    const filtered = filterGpsSample(lastAccepted, raw)
+    if (!filtered.accepted) return
+    lastAccepted = filtered.fix
+    onFix(filtered.fix)
+  }
 
   if (Capacitor.isNativePlatform()) {
     void Geolocation.watchPosition(
@@ -105,11 +157,11 @@ export function watchGpsPosition(
       (pos, err) => {
         if (!active) return
         if (err) {
-          onError(err.message || 'GPS signal lost.')
+          onError(err.message || 'GPS signal lost — keep device Location ON.')
           return
         }
         if (!pos) return
-        onFix({
+        ingest({
           lat: pos.coords.latitude,
           lng: pos.coords.longitude,
           accuracyM: pos.coords.accuracy ?? 25,
@@ -139,8 +191,7 @@ export function watchGpsPosition(
   if (typeof navigator !== 'undefined' && navigator.geolocation) {
     webWatchId = navigator.geolocation.watchPosition(
       pos => {
-        if (!active) return
-        onFix({
+        ingest({
           lat: pos.coords.latitude,
           lng: pos.coords.longitude,
           accuracyM: pos.coords.accuracy ?? 25,
