@@ -147,3 +147,49 @@ export function turnDirectionLabel(
   if (abs <= 65) return delta > 0 ? 'Bear right' : 'Bear left'
   return delta > 0 ? 'Turn right' : 'Turn left'
 }
+
+/** Normalize user-entered room codes (uppercase A-Z0-9, up to 6 chars). */
+export function normalizeRoomCode(raw: string): string {
+  return raw.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6)
+}
+
+export function isValidRoomCode(raw: string): boolean {
+  return /^[A-Z0-9]{6}$/.test(normalizeRoomCode(raw))
+}
+
+/** Balanced hunter count recommendation based on room capacity (min 1, always leaves >=1 runner). */
+export function recommendHunterCount(playerCount: number): number {
+  const safe = Math.max(2, Math.floor(playerCount))
+  if (safe <= 4) return 1
+  if (safe <= 7) return 2
+  return Math.max(2, Math.min(safe - 1, Math.round(safe * 0.3)))
+}
+
+export function validateRoomConfig(input: {
+  name?: string
+  radiusM: number
+  maxPlayers: number
+  durationMin: number
+  hunterCount: number
+  headStartSec: number
+}): string | null {
+  if (input.name !== undefined && input.name.trim().length > 48) {
+    return 'Room name must be 48 characters or fewer.'
+  }
+  if (!Number.isFinite(input.radiusM) || input.radiusM < 100 || input.radiusM > 10000) {
+    return 'Play area radius must be between 100 m and 10 km.'
+  }
+  if (!Number.isFinite(input.maxPlayers) || input.maxPlayers < 2 || input.maxPlayers > 30) {
+    return 'Room capacity must be between 2 and 30 players.'
+  }
+  if (!Number.isFinite(input.hunterCount) || input.hunterCount < 1 || input.hunterCount >= input.maxPlayers) {
+    return 'Hunters must be at least 1 and less than total capacity.'
+  }
+  if (!Number.isFinite(input.durationMin) || input.durationMin < 5 || input.durationMin > 90) {
+    return 'Match duration must be between 5 and 90 minutes.'
+  }
+  if (!Number.isFinite(input.headStartSec) || input.headStartSec < 0 || input.headStartSec > 300) {
+    return 'Runner head start must be between 0 and 300 seconds.'
+  }
+  return null
+}

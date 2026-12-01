@@ -458,6 +458,7 @@ function CAMPUSApp() {
   const [openCommunityId, setOpenCommunityId] = useState<string | null>(null)
   const [openEventSlug, setOpenEventSlug] = useState<string | null>(null)
   const [openListingSlug, setOpenListingSlug] = useState<string | null>(null)
+  const [pendingGameCode, setPendingGameCode] = useState<string | null>(null)
   const [chatDraft, setChatDraft] = useState<string | null>(null)
   const [clubs, setClubs] = useState<db.Club[]>([])
   const openCommunityIdRef = useRef<string | null>(null)
@@ -1602,6 +1603,10 @@ function CAMPUSApp() {
       if (window.location.hash === '#games' || window.location.hash.startsWith('#game/')) {
         markWelcomeSeen()
         setExplored(true)
+        if (window.location.hash.startsWith('#game/')) {
+          const code = window.location.hash.slice('#game/'.length).trim()
+          if (code) setPendingGameCode(code)
+        }
         setActiveNav('Campus Games')
         navHistory.preserveCurrentEntry()
         return
@@ -3671,6 +3676,10 @@ function CAMPUSApp() {
                       }}
                       onOpenProfile={openMentionProfile}
                       onOpenPulse={() => navigate('Campus Pulse')}
+                      onOpenGame={roomKey => {
+                        setPendingGameCode(roomKey)
+                        navigate('Campus Games')
+                      }}
                     />
                 : activeNav === 'Search'
                   ? <Discovery
@@ -3744,6 +3753,8 @@ function CAMPUSApp() {
                     requireAuth={requireAuth}
                     notify={message => flash(message)}
                     onOpenProfile={openMentionProfile}
+                    initialRoomCode={pendingGameCode}
+                    onRoomCodeConsumed={() => setPendingGameCode(null)}
                   />
                 : <SectionPage name={activeNav} onCreate={openComposer} onSignIn={() => setAuthMode('signup')} isMember={status === 'member'} displayName={identity.name} />}
         </PageSuspense>

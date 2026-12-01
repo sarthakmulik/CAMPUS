@@ -27,6 +27,8 @@ type Props = {
   onOpenProfile: (profileId: string) => void
   /** Pulse quiz/nudge rows land on the Campus Pulse tab */
   onOpenPulse: () => void
+  /** Game invite or start rows open Campus Games and resolve room code/id */
+  onOpenGame?: (roomCodeOrId: string) => void
 }
 
 const FILTERS: { key: NotificationFilter; label: string }[] = [
@@ -57,7 +59,7 @@ type DisplayRow = {
 }
 
 type Destination = {
-  action: 'post' | 'chat' | 'community' | 'event' | 'listing' | 'profile' | 'pulse' | 'none'
+  action: 'post' | 'chat' | 'community' | 'event' | 'listing' | 'profile' | 'pulse' | 'game' | 'none'
   param: string | null
   flow: boolean
 }
@@ -86,6 +88,12 @@ function destination(item: NotificationItem): Destination {
       return { action: 'event', param: item.slug ?? null, flow: false }
     case 'listing_removed': case 'listing_restored':
       return { action: 'listing', param: item.slug ?? null, flow: false }
+    case 'game_invite': case 'game_started':
+      return {
+        action: 'game',
+        param: (item.metadata.roomCode as string) || (item.metadata.roomId as string) || item.entityId || null,
+        flow: false,
+      }
     default:
       return { action: 'none', param: null, flow: false }
   }
@@ -181,6 +189,16 @@ function rowText(
         title: (item.metadata.title as string) || '🏆 Your week on Campus Pulse',
         detail: (item.metadata.detail as string) || 'See how many quizzes, reactions & points you stacked this week.',
       }
+    case 'game_invite':
+      return {
+        title: (item.metadata.title as string) || `${who ?? 'A classmate'} invited you to Manhunt`,
+        detail: (item.metadata.detail as string) || 'Tap to jump directly into their room lobby.',
+      }
+    case 'game_started':
+      return {
+        title: (item.metadata.title as string) || 'Game match started!',
+        detail: (item.metadata.detail as string) || 'Open CAMPUS Games to enter the live tactical map.',
+      }
     default:
       return { title: 'Important update about your account', detail: entityTitle ?? null }
   }
@@ -208,7 +226,7 @@ function typeIcon(type: string) {
     case 'club_join_accepted': case 'event_registered': case 'event_updated':
     case 'event_cancelled': case 'event_promoted': return <CalendarDays size={18}/>
     case 'listing_restored': return <Store size={18}/>
-    case 'pulse_quiz': case 'pulse_nudge': return <Gamepad2 size={18}/>
+    case 'pulse_quiz': case 'pulse_nudge': case 'game_invite': case 'game_started': return <Gamepad2 size={18}/>
     case 'pulse_trending': case 'pulse_trending_post': return <Flame size={18}/>
     case 'pulse_recap': return <Sparkles size={18}/>
     default: return <Tag size={18}/>
@@ -233,7 +251,7 @@ type Suggestion = {
  * never notification records.
  */
 export default function NotificationCenter({
-  identity, configured, notify, collegeId, liveTick, onCountsChanged, onOpenChat, onOpenProfile, onOpenPulse,
+  identity, configured, notify, collegeId, liveTick, onCountsChanged, onOpenChat, onOpenProfile, onOpenPulse, onOpenGame,
 }: Props) {
   const [filter, setFilter] = useState<NotificationFilter>('all')
   const [rows, setRows] = useState<DisplayRow[]>([])
@@ -392,6 +410,10 @@ export default function NotificationCenter({
       case 'event': window.location.hash = `#e/${destination.param}`; break
       case 'listing': window.location.hash = `#m/${destination.param}`; break
       case 'pulse': onOpenPulse(); break
+      case 'game':
+        if (onOpenGame) onOpenGame(destination.param)
+        else window.location.hash = `#game/${destination.param}`
+        break
       case 'profile': onOpenProfile(destination.param); break
       default: notify('This notification no longer points anywhere.')
     }

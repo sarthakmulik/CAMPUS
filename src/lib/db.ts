@@ -5095,9 +5095,13 @@ export async function pulseGenerateQuiz(topic?: string): Promise<{ ok?: boolean;
 /* -------------------------------------------------------------------------- */
 
 import type {
+  CreateRoomInput,
+  GameInvitableFriend,
   GameLeaderboardScope,
+  GameRoomDetail,
   GamesHomeSummary,
   GamesLeaderboardEntry,
+  UpdateRoomPatch,
 } from './games/types'
 
 export async function fetchGamesHome(): Promise<GamesHomeSummary> {
@@ -5155,6 +5159,187 @@ export async function fetchGamesLeaderboard(
     rankPosition: Number(r.rank_position ?? 0),
   }))
 }
+
+/* -------------------------------------------------------------------------- */
+/* CAMPUS GAMES — Phase 2 Multiplayer Rooms, Lobbies & Invites (0087)         */
+/* -------------------------------------------------------------------------- */
+
+function unwrapGameRoomResponse(data: unknown, fallbackMsg: string): GameRoomDetail {
+  const payload = (data ?? {}) as { ok?: boolean; error?: string; room?: GameRoomDetail }
+  if (payload.error) throw new Error(payload.error)
+  if (!payload.room) throw new Error(fallbackMsg)
+  return payload.room
+}
+
+export async function createGameRoom(input: CreateRoomInput): Promise<GameRoomDetail> {
+  if (!supabase) throw new Error('CAMPUS is not connected.')
+  const { data, error } = await supabase.rpc('game_create_room', { p_params: input })
+  if (error) throw new Error(friendlyMessage(error))
+  return unwrapGameRoomResponse(data, 'Could not create game room.')
+}
+
+export async function joinGameRoom(params: { code?: string; roomId?: string }): Promise<GameRoomDetail> {
+  if (!supabase) throw new Error('CAMPUS is not connected.')
+  const { data, error } = await supabase.rpc('game_join_room', {
+    p_code: params.code?.trim().toUpperCase() || null,
+    p_room_id: params.roomId || null,
+  })
+  if (error) throw new Error(friendlyMessage(error))
+  return unwrapGameRoomResponse(data, 'Could not join game room.')
+}
+
+export async function fetchGameRoomDetail(roomId: string): Promise<GameRoomDetail> {
+  if (!supabase) throw new Error('CAMPUS is not connected.')
+  const { data, error } = await supabase.rpc('game_room_detail', { p_room_id: roomId })
+  if (error) throw new Error(friendlyMessage(error))
+  return unwrapGameRoomResponse(data, 'Room unavailable.')
+}
+
+export async function setGameRoomReady(
+  roomId: string,
+  ready: boolean,
+  safetyAccepted = true,
+): Promise<GameRoomDetail> {
+  if (!supabase) throw new Error('CAMPUS is not connected.')
+  const { data, error } = await supabase.rpc('game_set_ready', {
+    p_room_id: roomId,
+    p_ready: ready,
+    p_safety_accepted: safetyAccepted,
+  })
+  if (error) throw new Error(friendlyMessage(error))
+  return unwrapGameRoomResponse(data, 'Could not update ready state.')
+}
+
+export async function updateGameRoomSettings(
+  roomId: string,
+  patch: UpdateRoomPatch,
+): Promise<GameRoomDetail> {
+  if (!supabase) throw new Error('CAMPUS is not connected.')
+  const { data, error } = await supabase.rpc('game_update_room', {
+    p_room_id: roomId,
+    p_patch: patch,
+  })
+  if (error) throw new Error(friendlyMessage(error))
+  return unwrapGameRoomResponse(data, 'Could not update room settings.')
+}
+
+export async function leaveOrKickGameRoom(
+  roomId: string,
+  targetUserId?: string,
+): Promise<{ roomClosed: boolean; room: GameRoomDetail | null }> {
+  if (!supabase) throw new Error('CAMPUS is not connected.')
+  const { data, error } = await supabase.rpc('game_leave_or_kick', {
+    p_room_id: roomId,
+    p_target_user: targetUserId ?? null,
+  })
+  if (error) throw new Error(friendlyMessage(error))
+  const payload = (data ?? {}) as {
+    ok?: boolean
+    error?: string
+    roomClosed?: boolean
+    room?: GameRoomDetail | null
+  }
+  if (payload.error) throw new Error(payload.error)
+  return {
+    roomClosed: Boolean(payload.roomClosed),
+    room: payload.room ?? null,
+  }
+}
+
+export async function listInvitableFriends(roomId: string): Promise<GameInvitableFriend[]> {
+  if (!supabase) throw new Error('CAMPUS is not connected.')
+  const { data, error } = await supabase.rpc('game_list_invitable_friends', {
+    p_room_id: roomId,
+  })
+  if (error) throw new Error(friendlyMessage(error))
+  if (data && !Array.isArray(data) && typeof data === 'object' && 'error' in (data as Record<string, unknown>)) {
+    throw new Error(String((data as { error: string }).error))
+  }
+  return (Array.isArray(data) ? data : []) as GameInvitableFriend[]
+}
+
+export async function inviteFriendToGame(roomId: string, inviteeId: string): Promise<void> {
+  if (!supabase) throw new Error('CAMPUS is not connected.')
+  const { data, error } = await supabase.rpc('game_invite_friend', {
+    p_room_id: roomId,
+    p_invitee_id: inviteeId,
+  })
+  if (error) throw new Error(friendlyMessage(error))
+  const payload = (data ?? {}) as { ok?: boolean; error?: string }
+  if (payload.error) throw new Error(payload.error)
+}
+
+export async function respondGameInvite(
+  inviteId: string,
+  accept: boolean,
+): Promise<{ declined: boolean; room: GameRoomDetail | null }> {
+  if (!supabase) throw new Error('CAMPUS is not connected.')
+  const { data, error } = await supabase.rpc('game_respond_invite', {
+    p_invite_id: inviteId,
+    p_accept: accept,
+  })
+  if (error) throw new Error(friendlyMessage(error))
+  const payload = (data ?? {}) as {
+    ok?: boolean
+    error?: string
+    declined?: boolean
+    room?: GameRoomDetail | null
+  }
+  if (payload.error) throw new Error(payload.error)
+  return {
+    declined: Boolean(payload.declined),
+    room: payload.room ?? null,
+  }
+}
+
+/** Realtime lobby watcher for room settings, joined members, and pending invites. */
+export function subscribeGameRoom(
+  roomId: string,
+  onChange: () => void,
+  onStatus?: (status: string) => void,
+): () => void {
+  if (!supabase) return () => {}
+  const client = supabase
+  const channel = client
+    .channel(`game-room:${roomId}`)
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'game_rooms', filter: `id=eq.${roomId}` },
+      () => onChange(),
+    )
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'game_room_members', filter: `room_id=eq.${roomId}` },
+      () => onChange(),
+    )
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'game_room_invites', filter: `room_id=eq.${roomId}` },
+      () => onChange(),
+    )
+    .subscribe(status => onStatus?.(status))
+  return () => {
+    void client.removeChannel(channel)
+  }
+}
+
+/** Realtime watcher for incoming friend game invites on Games Home. */
+export function subscribeGameInvites(userId: string, onChange: () => void): () => void {
+  if (!supabase || !userId) return () => {}
+  const client = supabase
+  const channel = client
+    .channel(`game-invites:${userId}`)
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'game_room_invites', filter: `invitee_id=eq.${userId}` },
+      () => onChange(),
+    )
+    .subscribe()
+  return () => {
+    void client.removeChannel(channel)
+  }
+}
+
 
 
 

@@ -1,0 +1,630 @@
+import { useCallback, useEffect, useState } from 'react'
+import {
+  ArrowLeft, Check, CheckCircle2, Copy, Crown, Globe, Lock, LogOut, MapPin,
+  Play, Radio, Settings2, Share2, ShieldAlert, ShieldCheck, UserPlus, Users, X,
+} from 'lucide-react'
+import * as db from '../../lib/db'
+import type {
+  GameInvitableFriend,
+  GameLocationMode,
+  GameRoomDetail,
+  GameRoomVisibility,
+  GameZoneShrinkSpeed,
+} from '../../lib/games/types'
+
+type Props = {
+  room: GameRoomDetail
+  currentUserId: string
+  notify: (msg: string) => void
+  onRoomUpdated: (room: GameRoomDetail | null) => void
+  onBackHome: () => void
+  onOpenProfile: (profileId: string) => void
+}
+
+export default function GameLobby({
+  room,
+  currentUserId,
+  notify,
+  onRoomUpdated,
+  onBackHome,
+  onOpenProfile,
+}: Props) {
+  const [busyAction, setBusyAction] = useState<string | null>(null)
+  const [liveStatus, setLiveStatus] = useState<string>('CONNECTING')
+  const [inviteOpen, setInviteOpen] = useState(false)
+  const [friends, setFriends] = useState<GameInvitableFriend[]>([])
+  const [friendsLoading, setFriendsLoading] = useState(false)
+  const [friendSearch, setFriendSearch] = useState('')
+  const [invitingId, setInvitingId] = useState<string | null>(null)
+
+  const [editOpen, setEditOpen] = useState(false)
+  const [editDuration, setEditDuration] = useState(room.durationMin)
+  const [editHunters, setEditHunters] = useState(room.hunterCount)
+  const [editRadius, setEditRadius] = useState(room.radiusM)
+  const [editVisibility, setEditVisibility] = useState<GameRoomVisibility>(room.visibility)
+  const [editShrink, setEditShrink] = useState<GameZoneShrinkSpeed>(room.zoneShrinkSpeed)
+  const [editLocationMode, setEditLocationMode] = useState<GameLocationMode>(room.locationMode)
+  const [editAbilities, setEditAbilities] = useState(room.abilitiesEnabled)
+
+  const me = room.members.find(m => m.userId === currentUserId) ?? null
+  const isHost = room.hostId === currentUserId
+  const [safetyChecked, setSafetyChecked] = useState<boolean>(me?.safetyAccepted ?? false)
+
+  useEffect(() => {
+    setSafetyChecked(me?.safetyAccepted ?? false)
+  }, [me?.safetyAccepted])
+
+  useEffect(() => {
+    setEditDuration(room.durationMin)
+    setEditHunters(room.hunterCount)
+    setEditRadius(room.radiusM)
+    setEditVisibility(room.visibility)
+    setEditShrink(room.zoneShrinkSpeed)
+    setEditLocationMode(room.locationMode)
+    setEditAbilities(room.abilitiesEnabled)
+  }, [
+    room.durationMin,
+    room.hunterCount,
+    room.radiusM,
+    room.visibility,
+    room.zoneShrinkSpeed,
+    room.locationMode,
+    room.abilitiesEnabled,
+  ])
+
+  const refreshRoom = useCallback(async () => {
+    try {
+      const latest = await db.fetchGameRoomDetail(room.id)
+      onRoomUpdated(latest)
+    } catch {
+      onRoomUpdated(null)
+    }
+  }, [room.id, onRoomUpdated])
+
+  useEffect(() => {
+    const unsub = db.subscribeGameRoom(
+      room.id,
+      () => { void refreshRoom() },
+      status => setLiveStatus(status),
+    )
+    const fallback = window.setInterval(() => {
+      void refreshRoom()
+    }, 10000)
+    return () => {
+      unsub()
+      window.clearInterval(fallback)
+    }
+  }, [room.id, refreshRoom])
+
+  const copyRoomCode = async () => {
+    const shareText = `Join my CAMPUS Manhunt room "${room.name}" — code: ${room.code}\n${window.location.origin}/#game/${room.code}`
+    try {
+      await navigator.clipboard.writeText(room.code)
+      notify(`Copied room code ${room.code}.`)
+    } catch {
+      notify(shareText)
+    }
+  }
+
+  const shareRoomLink = async () => {
+    const url = `${window.location.origin}/#game/${room.code}`
+    if (navigator.share) {
+      try {
+        await navigator.share({
+          title: `CAMPUS Manhunt: ${room.name}`,
+          text: `Join my Manhunt match on CAMPUS using code ${room.code}`,
+          url,
+        })
+        return
+      } catch {
+        // User cancelled or native sheet unavailable — copy fallback below
+      }
+    }
+    try {
+      await navigator.clipboard.writeText(url)
+      notify(`Invite link copied (#game/${room.code}).`)
+    } catch {
+      notify(`Share code: ${room.code}`)
+    }
+  }
+
+  const toggleReady = async () => {
+    if (!me) return
+    const nextReady = !me.isReady
+    if (nextReady && !safetyChecked) {
+      notify('Please confirm pedestrian safety guidelines before readying up.')
+      return
+    }
+    setBusyAction('ready')
+    try {
+      const updated = await db.setGameRoomReady(room.id, nextReady, safetyChecked)
+      onRoomUpdated(updated)
+    } catch (err) {
+      notify(db.friendlyMessage(err))
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const handleLeaveOrKick = async (targetUserId?: string) => {
+    const isSelf = !targetUserId || targetUserId === currentUserId
+    setBusyAction(targetUserId ?? 'leave')
+    try {
+      const res = await db.leaveOrKickGameRoom(room.id, targetUserId)
+      if (isSelf || res.roomClosed) {
+        onRoomUpdated(null)
+        notify(isHost && isSelf ? 'Room closed and lobby cleared.' : 'Left the room.')
+      } else if (res.room) {
+        onRoomUpdated(res.room)
+        notify('Participant removed.')
+      }
+    } catch (err) {
+      notify(db.friendlyMessage(err))
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const openInvitesDrawer = async () => {
+    setInviteOpen(true)
+    setFriendsLoading(true)
+    try {
+      const rows = await db.listInvitableFriends(room.id)
+      setFriends(rows)
+    } catch (err) {
+      notify(db.friendlyMessage(err))
+    } finally {
+      setFriendsLoading(false)
+    }
+  }
+
+  const sendInvite = async (friendId: string) => {
+    setInvitingId(friendId)
+    try {
+      await db.inviteFriendToGame(room.id, friendId)
+      setFriends(prev =>
+        prev.map(f => (f.id === friendId ? { ...f, alreadyInvited: true } : f)),
+      )
+      notify('Invite sent! Your friend received a notification.')
+    } catch (err) {
+      notify(db.friendlyMessage(err))
+    } finally {
+      setInvitingId(null)
+    }
+  }
+
+  const saveHostSettings = async () => {
+    setBusyAction('save-settings')
+    try {
+      const updated = await db.updateGameRoomSettings(room.id, {
+        durationMin: editDuration,
+        hunterCount: Math.min(editHunters, Math.max(1, room.maxPlayers - 1)),
+        radiusM: editRadius,
+        visibility: editVisibility,
+        zoneShrinkSpeed: editShrink,
+        locationMode: editLocationMode,
+        abilitiesEnabled: editAbilities,
+      })
+      onRoomUpdated(updated)
+      setEditOpen(false)
+      notify('Match configuration updated for all players.')
+    } catch (err) {
+      notify(db.friendlyMessage(err))
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const allReady =
+    room.members.length >= 2 &&
+    room.members.every(m => m.isReady && m.safetyAccepted)
+
+  const filteredFriends = friends.filter(f => {
+    const q = friendSearch.trim().toLowerCase()
+    if (!q) return true
+    return (
+      f.displayName.toLowerCase().includes(q) ||
+      (f.username ?? '').toLowerCase().includes(q)
+    )
+  })
+
+  return (
+    <div className="games-stack">
+      {/* Lobby Top Bar */}
+      <div className="games-lobby-topbar">
+        <button type="button" className="games-back-pill" onClick={onBackHome}>
+          <ArrowLeft size={15} /> Lobby Home
+        </button>
+        <span className={`games-live-dot ${liveStatus === 'SUBSCRIBED' ? 'on' : ''}`}>
+          <Radio size={12} /> {liveStatus === 'SUBSCRIBED' ? 'Live Sync' : 'Syncing…'}
+        </span>
+      </div>
+
+      {/* Room Identity + 6-Char Invite Code Card */}
+      <section className="games-card games-lobby-hero">
+        <div className="games-lobby-hero-head">
+          <div>
+            <span className="games-eyebrow">MANHUNT LOBBY · {room.visibility.toUpperCase()}</span>
+            <h2 className="games-lobby-title">{room.name}</h2>
+            <p className="games-lobby-area">
+              <MapPin size={13} aria-hidden="true" /> {room.arenaName} · {room.radiusM}m radius
+            </p>
+          </div>
+          <div className="games-code-box">
+            <small>ROOM CODE</small>
+            <strong>{room.code}</strong>
+            <div className="games-code-actions">
+              <button
+                type="button"
+                className="icon-button"
+                title="Copy room code"
+                onClick={() => void copyRoomCode()}
+              >
+                <Copy size={14} />
+              </button>
+              <button
+                type="button"
+                className="icon-button"
+                title="Share invite link"
+                onClick={() => void shareRoomLink()}
+              >
+                <Share2 size={14} />
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* Config Specs Strip */}
+        <div className="games-spec-grid">
+          <div>
+            <small>Players</small>
+            <b>{room.playerCount} / {room.maxPlayers}</b>
+          </div>
+          <div>
+            <small>Hunters</small>
+            <b>{room.hunterCount}</b>
+          </div>
+          <div>
+            <small>Duration</small>
+            <b>{room.durationMin} min</b>
+          </div>
+          <div>
+            <small>Head Start</small>
+            <b>{room.headStartSec}s</b>
+          </div>
+          <div>
+            <small>Zone Shrink</small>
+            <b>{room.zoneShrinkSpeed}</b>
+          </div>
+          <div>
+            <small>Map Intel</small>
+            <b>{room.locationMode === 'live_turns' ? 'Live Turns' : 'Tactical'}</b>
+          </div>
+        </div>
+
+        {isHost && (
+          <div className="games-lobby-host-tools">
+            <button
+              type="button"
+              className="secondary-button games-small-btn"
+              onClick={() => setEditOpen(v => !v)}
+            >
+              <Settings2 size={14} /> {editOpen ? 'Close Settings' : 'Edit Rules'}
+            </button>
+            <button
+              type="button"
+              className="secondary-button games-small-btn"
+              onClick={() => void openInvitesDrawer()}
+            >
+              <UserPlus size={14} /> Invite Friends
+            </button>
+          </div>
+        )}
+
+        {editOpen && isHost && (
+          <div className="games-edit-panel">
+            <div className="games-grid-two">
+              <label className="games-field">
+                <span>Radius ({editRadius} m)</span>
+                <input
+                  type="range"
+                  min={150}
+                  max={3000}
+                  step={50}
+                  value={editRadius}
+                  onChange={e => setEditRadius(Number(e.target.value))}
+                />
+              </label>
+              <label className="games-field">
+                <span>Duration ({editDuration} min)</span>
+                <input
+                  type="range"
+                  min={5}
+                  max={60}
+                  step={5}
+                  value={editDuration}
+                  onChange={e => setEditDuration(Number(e.target.value))}
+                />
+              </label>
+            </div>
+            <div className="games-grid-three">
+              <label className="games-field">
+                <span>Privacy</span>
+                <select
+                  value={editVisibility}
+                  onChange={e => setEditVisibility(e.target.value as GameRoomVisibility)}
+                >
+                  <option value="private">Private</option>
+                  <option value="friends">Friends</option>
+                  <option value="public">Public</option>
+                </select>
+              </label>
+              <label className="games-field">
+                <span>Hunters</span>
+                <select
+                  value={editHunters}
+                  onChange={e => setEditHunters(Number(e.target.value))}
+                >
+                  {Array.from({ length: Math.max(1, room.maxPlayers - 1) }, (_, i) => i + 1)
+                    .slice(0, 8)
+                    .map(n => <option key={n} value={n}>{n}</option>)}
+                </select>
+              </label>
+              <label className="games-field">
+                <span>Location Mode</span>
+                <select
+                  value={editLocationMode}
+                  onChange={e => setEditLocationMode(e.target.value as GameLocationMode)}
+                >
+                  <option value="tactical_clues">Tactical</option>
+                  <option value="live_turns">Live Turns</option>
+                </select>
+              </label>
+            </div>
+            <div className="games-grid-two">
+              <label className="games-field">
+                <span>Shrink Speed</span>
+                <select
+                  value={editShrink}
+                  onChange={e => setEditShrink(e.target.value as GameZoneShrinkSpeed)}
+                >
+                  <option value="slow">Slow</option>
+                  <option value="normal">Normal</option>
+                  <option value="fast">Fast</option>
+                  <option value="none">None</option>
+                </select>
+              </label>
+              <label className="games-switch-inline">
+                <span>Abilities</span>
+                <input
+                  type="checkbox"
+                  checked={editAbilities}
+                  onChange={e => setEditAbilities(e.target.checked)}
+                />
+              </label>
+            </div>
+            <button
+              type="button"
+              className="primary-button games-small-btn"
+              disabled={busyAction === 'save-settings'}
+              onClick={() => void saveHostSettings()}
+            >
+              {busyAction === 'save-settings' ? 'Saving…' : 'Save & Notify Room'}
+            </button>
+          </div>
+        )}
+      </section>
+
+      {/* Joined Players Roster */}
+      <section className="games-card" aria-label="Lobby players">
+        <div className="games-card-head">
+          <b><Users size={14} /> Squad Roster ({room.readyCount}/{room.playerCount} ready)</b>
+          {!isHost && (
+            <button
+              type="button"
+              className="games-inline-link"
+              onClick={() => void openInvitesDrawer()}
+            >
+              <UserPlus size={12} /> Invite
+            </button>
+          )}
+        </div>
+
+        <ul className="games-roster-list">
+          {room.members.map(member => (
+            <li key={member.userId} className="games-roster-row">
+              <button
+                type="button"
+                className="games-roster-profile"
+                onClick={() => onOpenProfile(member.userId)}
+              >
+                {member.avatarUrl ? (
+                  <img src={member.avatarUrl} alt={member.displayName} className="games-avatar-img" />
+                ) : (
+                  <span className="games-avatar-fallback">{db.initialsFor(member.displayName)}</span>
+                )}
+                <div className="games-roster-copy">
+                  <b>
+                    {member.displayName}
+                    {member.isHost && (
+                      <span className="games-host-tag" title="Room host">
+                        <Crown size={11} /> Host
+                      </span>
+                    )}
+                  </b>
+                  <small>
+                    @{member.username ?? 'player'}
+                    {member.collegeShortName ? ` · ${member.collegeShortName}` : ''}
+                  </small>
+                </div>
+              </button>
+
+              <div className="games-roster-state">
+                <span className={`games-ready-pill ${member.isReady ? 'ready' : ''}`}>
+                  {member.isReady ? <><CheckCircle2 size={12} /> Ready</> : 'Waiting'}
+                </span>
+                {isHost && member.userId !== currentUserId && (
+                  <button
+                    type="button"
+                    className="games-kick-btn"
+                    title={`Remove ${member.displayName}`}
+                    disabled={busyAction === member.userId}
+                    onClick={() => void handleLeaveOrKick(member.userId)}
+                  >
+                    <X size={14} />
+                  </button>
+                )}
+              </div>
+            </li>
+          ))}
+        </ul>
+      </section>
+
+      {/* Safety Acceptance & Primary Controls */}
+      <section className="games-card games-lobby-controls">
+        <label className="games-safety-check">
+          <input
+            type="checkbox"
+            checked={safetyChecked}
+            onChange={e => setSafetyChecked(e.target.checked)}
+          />
+          <span>
+            <ShieldCheck size={14} aria-hidden="true" /> I agree to play safely in pedestrian areas, respect private property &amp; boundaries, and prioritize awareness over speed.
+          </span>
+        </label>
+
+        <div className="games-lobby-action-bar">
+          <button
+            type="button"
+            className="secondary-button games-leave-btn"
+            disabled={busyAction === 'leave'}
+            onClick={() => void handleLeaveOrKick()}
+          >
+            <LogOut size={14} /> {isHost ? 'Close Room' : 'Leave'}
+          </button>
+
+          <button
+            type="button"
+            className={me?.isReady ? 'secondary-button' : 'primary-button'}
+            disabled={busyAction === 'ready'}
+            onClick={() => void toggleReady()}
+          >
+            {me?.isReady ? <><Lock size={14} /> Unready</> : <><Check size={14} /> Ready Up</>}
+          </button>
+
+          {isHost && (
+            <button
+              type="button"
+              className="primary-button games-start-btn"
+              onClick={() => {
+                if (!allReady) {
+                  notify('Need at least 2 ready players with safety guidelines confirmed.')
+                  return
+                }
+                notify('Lobby & roles ready! Next step unlocks 3D Map & Live Manhunt Start Engine.')
+              }}
+            >
+              <Play size={14} /> Start Match
+            </button>
+          )}
+        </div>
+
+        {isHost && !allReady && (
+          <p className="games-lobby-hint">
+            <ShieldAlert size={13} /> Invite at least 1 friend ({Math.max(0, 2 - room.playerCount)} more needed) and have everyone mark Ready.
+          </p>
+        )}
+      </section>
+
+      {/* Friend Invite Modal */}
+      {inviteOpen && (
+        <div
+          className="games-modal-backdrop"
+          data-no-page-swipe="true"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="games-invite-title"
+          onClick={e => { if (e.target === e.currentTarget) setInviteOpen(false) }}
+        >
+          <div className="games-modal-sheet">
+            <header className="games-modal-head">
+              <div>
+                <span className="games-eyebrow">INVITE CAMPUS FRIENDS</span>
+                <h2 id="games-invite-title">Send Room Invite</h2>
+              </div>
+              <button
+                type="button"
+                className="icon-button"
+                aria-label="Close invites modal"
+                onClick={() => setInviteOpen(false)}
+              >
+                <X size={20} />
+              </button>
+            </header>
+
+            <input
+              type="search"
+              className="games-search-input"
+              placeholder="Search people you follow or mutual friends…"
+              value={friendSearch}
+              onChange={e => setFriendSearch(e.target.value)}
+            />
+
+            <div className="games-invite-list">
+              {friendsLoading ? (
+                <p className="games-empty-inline">Loading friends list…</p>
+              ) : filteredFriends.length === 0 ? (
+                <p className="games-empty-inline">
+                  {friends.length === 0
+                    ? 'Follow classmates on CAMPUS or share your 6-char room code to invite anyone!'
+                    : 'No matching friends found.'}
+                </p>
+              ) : (
+                filteredFriends.map(friend => (
+                  <div key={friend.id} className="games-invite-row">
+                    <div className="games-roster-profile">
+                      {friend.avatarUrl ? (
+                        <img src={friend.avatarUrl} alt={friend.displayName} className="games-avatar-img" />
+                      ) : (
+                        <span className="games-avatar-fallback">{db.initialsFor(friend.displayName)}</span>
+                      )}
+                      <div className="games-roster-copy">
+                        <b>{friend.displayName}</b>
+                        <small>
+                          @{friend.username ?? 'student'}
+                          {friend.collegeShortName ? ` · ${friend.collegeShortName}` : ''}
+                        </small>
+                      </div>
+                    </div>
+
+                    {friend.inRoom ? (
+                      <span className="games-ready-pill ready">In Room</span>
+                    ) : friend.alreadyInvited ? (
+                      <span className="games-ready-pill">Invited</span>
+                    ) : (
+                      <button
+                        type="button"
+                        className="primary-button games-small-btn"
+                        disabled={invitingId === friend.id}
+                        onClick={() => void sendInvite(friend.id)}
+                      >
+                        {invitingId === friend.id ? 'Sending…' : 'Invite'}
+                      </button>
+                    )}
+                  </div>
+                ))
+              )}
+            </div>
+
+            <div className="games-invite-footer">
+              <span>Or share code <b>{room.code}</b></span>
+              <button type="button" className="secondary-button games-small-btn" onClick={() => void shareRoomLink()}>
+                <Globe size={13} /> Share Link
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}

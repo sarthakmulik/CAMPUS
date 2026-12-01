@@ -5,8 +5,12 @@ import {
   formatSurvivalDuration,
   GAME_MANIFEST,
   haversineMeters,
+  isValidRoomCode,
   levelFromXp,
+  normalizeRoomCode,
+  recommendHunterCount,
   turnDirectionLabel,
+  validateRoomConfig,
   xpProgressInLevel,
 } from './registry'
 
@@ -50,4 +54,46 @@ test('formatSurvivalDuration formats seconds, minutes, and hours cleanly', () =>
 test('GAME_MANIFEST exposes live manhunt core cleanly', () => {
   assert.ok(GAME_MANIFEST.manhunt)
   assert.ok(GAME_MANIFEST.manhunt.highlights.length >= 3)
+})
+
+test('room code sanitizer, hunter recommendations, and config validation', () => {
+  assert.equal(normalizeRoomCode(' ab-9x2q! '), 'AB9X2Q')
+  assert.equal(normalizeRoomCode('lowercase1234'), 'LOWERC')
+  assert.equal(isValidRoomCode('mh7q4k'), true)
+  assert.equal(isValidRoomCode('MH7Q4'), false)
+
+  assert.equal(recommendHunterCount(2), 1)
+  assert.equal(recommendHunterCount(4), 1)
+  assert.equal(recommendHunterCount(6), 2)
+  assert.equal(recommendHunterCount(10), 3)
+
+  assert.equal(
+    validateRoomConfig({
+      name: 'Quad Squad',
+      radiusM: 450,
+      maxPlayers: 10,
+      durationMin: 20,
+      hunterCount: 2,
+      headStartSec: 45,
+    }),
+    null,
+  )
+  assert.ok(
+    validateRoomConfig({
+      radiusM: 40,
+      maxPlayers: 10,
+      durationMin: 20,
+      hunterCount: 2,
+      headStartSec: 45,
+    })?.includes('radius'),
+  )
+  assert.ok(
+    validateRoomConfig({
+      radiusM: 450,
+      maxPlayers: 4,
+      durationMin: 20,
+      hunterCount: 4,
+      headStartSec: 45,
+    })?.includes('Hunters'),
+  )
 })

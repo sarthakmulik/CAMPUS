@@ -1,0 +1,394 @@
+import { useState, type FormEvent } from 'react'
+import {
+  Compass, Crosshair, Globe, Lock, MapPin, Navigation, ShieldCheck, Users, X, Zap,
+} from 'lucide-react'
+import * as db from '../../lib/db'
+import { recommendHunterCount, validateRoomConfig } from '../../lib/games/registry'
+import type {
+  GameArena,
+  GameLocationMode,
+  GameRoomDetail,
+  GameRoomVisibility,
+  GameZoneShrinkSpeed,
+} from '../../lib/games/types'
+
+type Props = {
+  arenas: GameArena[]
+  defaultArena: GameArena | null
+  onClose: () => void
+  onCreated: (room: GameRoomDetail) => void
+  notify: (msg: string) => void
+}
+
+export default function CreateRoomModal({
+  arenas,
+  defaultArena,
+  onClose,
+  onCreated,
+  notify,
+}: Props) {
+  const [name, setName] = useState('')
+  const [visibility, setVisibility] = useState<GameRoomVisibility>('friends')
+  const [areaMode, setAreaMode] = useState<'preset' | 'anywhere'>(
+    defaultArena ? 'preset' : 'anywhere',
+  )
+  const [arenaId, setArenaId] = useState<string>(defaultArena?.id ?? arenas[0]?.id ?? '')
+  const [customAreaName, setCustomAreaName] = useState('My Current Zone')
+  const [centerLat, setCenterLat] = useState<number>(defaultArena?.centerLat ?? 18.5529)
+  const [centerLng, setCenterLng] = useState<number>(defaultArena?.centerLng ?? 73.8245)
+  const [locating, setLocating] = useState(false)
+
+  const [radiusM, setRadiusM] = useState<number>(defaultArena?.defaultRadiusM ?? 450)
+  const [maxPlayers, setMaxPlayers] = useState<number>(8)
+  const [hunterCount, setHunterCount] = useState<number>(2)
+  const [durationMin, setDurationMin] = useState<number>(20)
+  const [headStartSec, setHeadStartSec] = useState<number>(45)
+  const [zoneShrinkSpeed, setZoneShrinkSpeed] = useState<GameZoneShrinkSpeed>('normal')
+  const [abilitiesEnabled, setAbilitiesEnabled] = useState<boolean>(true)
+  const [locationMode, setLocationMode] = useState<GameLocationMode>('tactical_clues')
+
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  const handleCapacityChange = (nextMax: number) => {
+    setMaxPlayers(nextMax)
+    setHunterCount(prev => Math.max(1, Math.min(nextMax - 1, prev || recommendHunterCount(nextMax))))
+  }
+
+  const handleSelectPreset = (id: string) => {
+    setArenaId(id)
+    const found = arenas.find(a => a.id === id)
+    if (found) {
+      setCenterLat(found.centerLat)
+      setCenterLng(found.centerLng)
+      setRadiusM(found.defaultRadiusM)
+    }
+  }
+
+  const useBrowserGps = () => {
+    if (typeof navigator === 'undefined' || !navigator.geolocation) {
+      notify('Device GPS unavailable here — enter coordinates or adjust on map in Phase 3.')
+      return
+    }
+    setLocating(true)
+    navigator.geolocation.getCurrentPosition(
+      pos => {
+        setLocating(false)
+        setAreaMode('anywhere')
+        setCenterLat(Number(pos.coords.latitude.toFixed(6)))
+        setCenterLng(Number(pos.coords.longitude.toFixed(6)))
+        if (!customAreaName.trim() || customAreaName === 'My Current Zone') {
+          setCustomAreaName('Live GPS Zone')
+        }
+        notify('Locked onto your current GPS coordinates.')
+      },
+      err => {
+        setLocating(false)
+        notify(err.message || 'Location permission denied.')
+      },
+      { enableHighAccuracy: true, timeout: 9000 },
+    )
+  }
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault()
+    const validationErr = validateRoomConfig({
+      name,
+      radiusM,
+      maxPlayers,
+      durationMin,
+      hunterCount,
+      headStartSec,
+    })
+    if (validationErr) {
+      setError(validationErr)
+      return
+    }
+    setBusy(true)
+    setError(null)
+    try {
+      const activePreset = areaMode === 'preset' ? arenas.find(a => a.id === arenaId) : null
+      const room = await db.createGameRoom({
+        name: name.trim() || undefined,
+        gameKey: 'manhunt',
+        modeKey: 'classic',
+        visibility,
+        arenaId: activePreset?.id ?? null,
+        customAreaName: activePreset ? null : customAreaName.trim() || 'Open Play Zone',
+        centerLat: activePreset ? activePreset.centerLat : centerLat,
+        centerLng: activePreset ? activePreset.centerLng : centerLng,
+        radiusM,
+        maxPlayers,
+        durationMin,
+        hunterCount,
+        headStartSec,
+        zoneShrinkSpeed,
+        abilitiesEnabled,
+        locationMode,
+      })
+      onCreated(room)
+    } catch (err) {
+      setError(db.friendlyMessage(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div
+      className="games-modal-backdrop"
+      data-no-page-swipe="true"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="games-create-title"
+      onClick={e => { if (e.target === e.currentTarget && !busy) onClose() }}
+    >
+      <div className="games-modal-sheet">
+        <header className="games-modal-head">
+          <div>
+            <span className="games-eyebrow">NEW MATCH ROOM</span>
+            <h2 id="games-create-title">Configure Manhunt</h2>
+          </div>
+          <button
+            type="button"
+            className="icon-button"
+            aria-label="Close create room modal"
+            onClick={onClose}
+            disabled={busy}
+          >
+            <X size={20} />
+          </button>
+        </header>
+
+        <form className="games-form" onSubmit={e => void submit(e)}>
+          <label className="games-field">
+            <span>Room Name</span>
+            <input
+              type="text"
+              maxLength={48}
+              placeholder="e.g. Night Quad Run"
+              value={name}
+              onChange={e => setName(e.target.value)}
+            />
+          </label>
+
+          <div className="games-field">
+            <span>Room Privacy</span>
+            <div className="games-seg-row">
+              {([
+                { k: 'private', label: 'Private Code', icon: Lock },
+                { k: 'friends', label: 'Friends', icon: Users },
+                { k: 'public', label: 'Public Campus', icon: Globe },
+              ] as const).map(opt => {
+                const Icon = opt.icon
+                return (
+                  <button
+                    key={opt.k}
+                    type="button"
+                    className={`games-seg-btn ${visibility === opt.k ? 'on' : ''}`}
+                    onClick={() => setVisibility(opt.k)}
+                  >
+                    <Icon size={13} /> {opt.label}
+                  </button>
+                )
+              })}
+            </div>
+          </div>
+
+          <div className="games-field">
+            <div className="games-field-head">
+              <span>Play Area (Play Anywhere Enabled)</span>
+              <button
+                type="button"
+                className="games-inline-link"
+                onClick={useBrowserGps}
+                disabled={locating}
+              >
+                <Navigation size={12} /> {locating ? 'Locating…' : 'Use My GPS'}
+              </button>
+            </div>
+            <div className="games-seg-row">
+              <button
+                type="button"
+                className={`games-seg-btn ${areaMode === 'preset' ? 'on' : ''}`}
+                onClick={() => setAreaMode('preset')}
+              >
+                <MapPin size={13} /> Preset Grounds
+              </button>
+              <button
+                type="button"
+                className={`games-seg-btn ${areaMode === 'anywhere' ? 'on' : ''}`}
+                onClick={() => setAreaMode('anywhere')}
+              >
+                <Compass size={13} /> Play Anywhere
+              </button>
+            </div>
+
+            {areaMode === 'preset' ? (
+              <select
+                value={arenaId}
+                onChange={e => handleSelectPreset(e.target.value)}
+                aria-label="Select preset campus ground"
+              >
+                {arenas.map(a => (
+                  <option key={a.id} value={a.id}>
+                    {a.name} ({a.locality} · {a.defaultRadiusM}m)
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <div className="games-anywhere-inputs">
+                <input
+                  type="text"
+                  maxLength={60}
+                  placeholder="Zone name (e.g. Hostel Block & Ground)"
+                  value={customAreaName}
+                  onChange={e => setCustomAreaName(e.target.value)}
+                />
+                <div className="games-coord-grid">
+                  <label>
+                    <small>Lat</small>
+                    <input
+                      type="number"
+                      step="0.0001"
+                      value={centerLat}
+                      onChange={e => setCenterLat(Number(e.target.value))}
+                    />
+                  </label>
+                  <label>
+                    <small>Lng</small>
+                    <input
+                      type="number"
+                      step="0.0001"
+                      value={centerLng}
+                      onChange={e => setCenterLng(Number(e.target.value))}
+                    />
+                  </label>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="games-grid-two">
+            <label className="games-field">
+              <span>Boundary Radius ({radiusM} m)</span>
+              <input
+                type="range"
+                min={150}
+                max={3000}
+                step={50}
+                value={radiusM}
+                onChange={e => setRadiusM(Number(e.target.value))}
+              />
+            </label>
+            <label className="games-field">
+              <span>Match Duration ({durationMin} min)</span>
+              <input
+                type="range"
+                min={5}
+                max={60}
+                step={5}
+                value={durationMin}
+                onChange={e => setDurationMin(Number(e.target.value))}
+              />
+            </label>
+          </div>
+
+          <div className="games-grid-three">
+            <label className="games-field">
+              <span>Max Players</span>
+              <select
+                value={maxPlayers}
+                onChange={e => handleCapacityChange(Number(e.target.value))}
+              >
+                {[4, 6, 8, 10, 12, 16, 20, 30].map(n => (
+                  <option key={n} value={n}>{n} players</option>
+                ))}
+              </select>
+            </label>
+            <label className="games-field">
+              <span>Hunters</span>
+              <select
+                value={hunterCount}
+                onChange={e => setHunterCount(Number(e.target.value))}
+              >
+                {Array.from({ length: Math.max(1, maxPlayers - 1) }, (_, idx) => idx + 1)
+                  .slice(0, 8)
+                  .map(n => (
+                    <option key={n} value={n}>{n} hunter{n > 1 ? 's' : ''}</option>
+                  ))}
+              </select>
+            </label>
+            <label className="games-field">
+              <span>Head Start</span>
+              <select
+                value={headStartSec}
+                onChange={e => setHeadStartSec(Number(e.target.value))}
+              >
+                {[0, 15, 30, 45, 60, 90, 120].map(s => (
+                  <option key={s} value={s}>{s}s</option>
+                ))}
+              </select>
+            </label>
+          </div>
+
+          <div className="games-grid-two">
+            <label className="games-field">
+              <span>Zone Shrink Speed</span>
+              <select
+                value={zoneShrinkSpeed}
+                onChange={e => setZoneShrinkSpeed(e.target.value as GameZoneShrinkSpeed)}
+              >
+                <option value="slow">Slow</option>
+                <option value="normal">Normal (Balanced)</option>
+                <option value="fast">Fast</option>
+                <option value="none">No Shrink</option>
+              </select>
+            </label>
+
+            <label className="games-field">
+              <span>Location &amp; Guidance Mode</span>
+              <select
+                value={locationMode}
+                onChange={e => setLocationMode(e.target.value as GameLocationMode)}
+              >
+                <option value="tactical_clues">Tactical Clues + Abilities</option>
+                <option value="live_turns">Live 3D Turns &amp; Exact Enemy Pins</option>
+              </select>
+            </label>
+          </div>
+
+          <label className="games-switch-row">
+            <div>
+              <b><Zap size={14} /> Special Abilities</b>
+              <small>Radar Pulse, Footprint Scanner, Ghost Mode &amp; Decoys</small>
+            </div>
+            <input
+              type="checkbox"
+              checked={abilitiesEnabled}
+              onChange={e => setAbilitiesEnabled(e.target.checked)}
+            />
+          </label>
+
+          <div className="games-safety-note">
+            <ShieldCheck size={16} aria-hidden="true" />
+            <span>
+              Stay in safe pedestrian areas, obey campus &amp; traffic rules, and never enter restricted zones. Every player confirms this before ready-up.
+            </span>
+          </div>
+
+          {error && <p className="games-form-error" role="alert">{error}</p>}
+
+          <div className="games-modal-actions">
+            <button type="button" className="secondary-button" onClick={onClose} disabled={busy}>
+              Cancel
+            </button>
+            <button type="submit" className="primary-button" disabled={busy}>
+              <Crosshair size={15} /> {busy ? 'Creating Room…' : 'Create Room'}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  )
+}

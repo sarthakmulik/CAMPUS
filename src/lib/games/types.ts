@@ -93,6 +93,111 @@ export type RecentMatchItem = {
   endedAt: string
 }
 
+export type GameRoomVisibility = 'private' | 'friends' | 'public'
+export type GameLocationMode = 'tactical_clues' | 'live_turns'
+export type GameZoneShrinkSpeed = 'slow' | 'normal' | 'fast' | 'none'
+export type GameRoomModeKey = 'classic' | 'infection' | 'bounty_hunter'
+
+export type GameRoomMember = {
+  userId: string
+  displayName: string
+  username: string | null
+  avatarUrl: string | null
+  collegeShortName: string | null
+  isHost: boolean
+  isReady: boolean
+  safetyAccepted: boolean
+  connectionState: 'online' | 'reconnecting' | 'disconnected' | string
+  joinedAt: string
+}
+
+export type GameRoomDetail = {
+  id: string
+  code: string
+  name: string
+  gameKey: string
+  modeKey: GameRoomModeKey
+  visibility: GameRoomVisibility
+  hostId: string
+  arenaId: string | null
+  arenaName: string
+  customAreaName: string | null
+  centerLat: number
+  centerLng: number
+  radiusM: number
+  maxPlayers: number
+  durationMin: number
+  hunterCount: number
+  headStartSec: number
+  zoneShrinkSpeed: GameZoneShrinkSpeed
+  abilitiesEnabled: boolean
+  locationMode: GameLocationMode
+  status: 'lobby' | 'starting' | 'in_progress' | 'ended' | 'cancelled'
+  playerCount: number
+  readyCount: number
+  createdAt: string
+  members: GameRoomMember[]
+}
+
+export type GameRoomInviteItem = {
+  inviteId: string
+  roomId: string
+  roomCode: string
+  roomName: string
+  inviterId: string
+  inviterName: string
+  inviterAvatarUrl: string | null
+  arenaName: string
+  createdAt: string
+}
+
+export type GameInvitableFriend = {
+  id: string
+  displayName: string
+  username: string | null
+  avatarUrl: string | null
+  collegeShortName: string | null
+  alreadyInvited: boolean
+  inRoom: boolean
+}
+
+export type CreateRoomInput = {
+  name?: string
+  gameKey?: string
+  modeKey?: GameRoomModeKey
+  visibility?: GameRoomVisibility
+  arenaId?: string | null
+  customAreaName?: string | null
+  centerLat?: number
+  centerLng?: number
+  radiusM?: number
+  maxPlayers?: number
+  durationMin?: number
+  hunterCount?: number
+  headStartSec?: number
+  zoneShrinkSpeed?: GameZoneShrinkSpeed
+  abilitiesEnabled?: boolean
+  locationMode?: GameLocationMode
+}
+
+export type UpdateRoomPatch = Partial<{
+  name: string
+  modeKey: GameRoomModeKey
+  visibility: GameRoomVisibility
+  arenaId: string | null
+  customAreaName: string | null
+  centerLat: number
+  centerLng: number
+  radiusM: number
+  maxPlayers: number
+  durationMin: number
+  hunterCount: number
+  headStartSec: number
+  zoneShrinkSpeed: GameZoneShrinkSpeed
+  abilitiesEnabled: boolean
+  locationMode: GameLocationMode
+}>
+
 export type GamesHomeSummary = {
   error?: string
   stats: GamePlayerStats
@@ -100,8 +205,10 @@ export type GamesHomeSummary = {
   arenas: GameArena[]
   achievements: GameAchievementItem[]
   friendsCount: number
+  currentRoom?: GameRoomDetail | null
   activeRooms: GameRoomPreview[]
   friendsPlaying: FriendPlayingItem[]
+  myInvites?: GameRoomInviteItem[]
   recentMatches: RecentMatchItem[]
 }
 

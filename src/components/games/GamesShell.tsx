@@ -1,17 +1,26 @@
-import { useCallback, useEffect, useState, type CSSProperties } from 'react'
+import { useCallback, useEffect, useState, type CSSProperties, type FormEvent } from 'react'
 import {
-  Award, Compass, Crosshair, Flame, Gamepad2, Globe, Lock, MapPin, Plus, Radio,
-  RefreshCw, Shield, Trophy, Users,
+  Award, Check, Compass, Crosshair, Flame, Gamepad2, Globe, KeyRound, Lock, MapPin, Plus, Radio,
+  RefreshCw, Shield, Trophy, Users, X,
 } from 'lucide-react'
 import * as db from '../../lib/db'
-import { formatSurvivalDuration, GAME_MANIFEST, xpProgressInLevel } from '../../lib/games/registry'
+import {
+  formatSurvivalDuration,
+  GAME_MANIFEST,
+  isValidRoomCode,
+  normalizeRoomCode,
+  xpProgressInLevel,
+} from '../../lib/games/registry'
 import type {
   GameArena,
   GameCatalogEntry,
   GameLeaderboardScope,
+  GameRoomDetail,
   GamesHomeSummary,
   GamesLeaderboardEntry,
 } from '../../lib/games/types'
+import CreateRoomModal from './CreateRoomModal'
+import GameLobby from './GameLobby'
 import '../../styles.games.css'
 
 type Identity = { id: string; name: string; username: string; initials: string }
@@ -23,6 +32,8 @@ type Props = {
   requireAuth: (reason: string, returnTo?: string) => boolean
   notify: (message: string) => void
   onOpenProfile: (profileId: string) => void
+  initialRoomCode?: string | null
+  onRoomCodeConsumed?: () => void
 }
 
 type GamesTab = 'home' | 'arenas' | 'leaderboards' | 'profile'
@@ -50,6 +61,8 @@ export default function GamesShell({
   requireAuth,
   notify,
   onOpenProfile,
+  initialRoomCode,
+  onRoomCodeConsumed,
 }: Props) {
   const [tab, setTab] = useState<GamesTab>('home')
   const [summary, setSummary] = useState<GamesHomeSummary | null>(null)
@@ -64,6 +77,13 @@ export default function GamesShell({
   const [selectedGame, setSelectedGame] = useState<GameCatalogEntry | null>(null)
   const [selectedArena, setSelectedArena] = useState<GameArena | null>(null)
 
+  const [activeRoom, setActiveRoom] = useState<GameRoomDetail | null>(null)
+  const [createOpen, setCreateOpen] = useState(false)
+  const [joinOpen, setJoinOpen] = useState(false)
+  const [joinCode, setJoinCode] = useState('')
+  const [joiningBusy, setJoiningBusy] = useState(false)
+  const [respondingInviteId, setRespondingInviteId] = useState<string | null>(null)
+
   const loadHome = useCallback(async () => {
     if (!configured || !isMember || !identity) {
       setLoading(false)
@@ -75,22 +95,46 @@ export default function GamesShell({
       const res = await db.fetchGamesHome()
       if (res.error) throw new Error(res.error)
       setSummary(res)
-      if (!selectedGame && res.catalog.length > 0) {
-        setSelectedGame(res.catalog.find(g => g.status === 'live') ?? res.catalog[0])
+      if (res.currentRoom) {
+        setActiveRoom(res.currentRoom)
       }
-      if (!selectedArena && res.arenas.length > 0) {
-        setSelectedArena(res.arenas[0])
-      }
+      setSelectedGame(prev => prev ?? (res.catalog.find(g => g.status === 'live') ?? res.catalog[0] ?? null))
+      setSelectedArena(prev => prev ?? (res.arenas[0] ?? null))
     } catch (err) {
       setError(db.friendlyMessage(err))
     } finally {
       setLoading(false)
     }
-  }, [configured, isMember, identity, selectedArena, selectedGame])
+  }, [configured, isMember, identity])
 
   useEffect(() => {
     void loadHome()
   }, [loadHome])
+
+  useEffect(() => {
+    if (!configured || !isMember || !identity) return
+    return db.subscribeGameInvites(identity.id, () => {
+      void loadHome()
+    })
+  }, [configured, isMember, identity, loadHome])
+
+  useEffect(() => {
+    if (!initialRoomCode || !configured || !isMember || !identity) return
+    const raw = initialRoomCode.trim()
+    onRoomCodeConsumed?.()
+    const isUuid = /^[0-9a-f-]{36}$/i.test(raw)
+    const code = normalizeRoomCode(raw)
+    if (!isUuid && !isValidRoomCode(code)) return
+    setJoiningBusy(true)
+    void db.joinGameRoom(isUuid ? { roomId: raw } : { code })
+      .then(room => {
+        setActiveRoom(room)
+        setTab('home')
+        notify(`Joined "${room.name}"!`)
+      })
+      .catch(err => notify(db.friendlyMessage(err)))
+      .finally(() => setJoiningBusy(false))
+  }, [initialRoomCode, configured, isMember, identity, onRoomCodeConsumed, notify])
 
   const loadLeaderboard = useCallback(async (scope: GameLeaderboardScope) => {
     if (!configured || !isMember || !identity) return
@@ -147,13 +191,59 @@ export default function GamesShell({
   const xpProg = xpProgressInLevel(stats?.xp ?? 0)
   const manifest = featured ? GAME_MANIFEST[featured.key] : GAME_MANIFEST.manhunt
 
-  const handleRoomPreviewAction = (kind: 'create' | 'join') => {
-    notify(
-      kind === 'create'
-        ? 'Room creation, live codes & friend invites unlock next in Phase 2.'
-        : 'Room code joining activates in Phase 2 alongside live lobbies.',
-    )
+  const handleJoinByCode = async (e?: FormEvent) => {
+    if (e) e.preventDefault()
+    const clean = normalizeRoomCode(joinCode)
+    if (!isValidRoomCode(clean)) {
+      notify('Enter a valid 6-character room code.')
+      return
+    }
+    setJoiningBusy(true)
+    try {
+      const room = await db.joinGameRoom({ code: clean })
+      setActiveRoom(room)
+      setJoinOpen(false)
+      setJoinCode('')
+      notify(`Joined "${room.name}"!`)
+    } catch (err) {
+      notify(db.friendlyMessage(err))
+    } finally {
+      setJoiningBusy(false)
+    }
   }
+
+  const handleJoinRoomId = async (roomId: string) => {
+    setJoiningBusy(true)
+    try {
+      const room = await db.joinGameRoom({ roomId })
+      setActiveRoom(room)
+      notify(`Entered "${room.name}".`)
+    } catch (err) {
+      notify(db.friendlyMessage(err))
+    } finally {
+      setJoiningBusy(false)
+    }
+  }
+
+  const handleRespondInvite = async (inviteId: string, accept: boolean) => {
+    setRespondingInviteId(inviteId)
+    try {
+      const res = await db.respondGameInvite(inviteId, accept)
+      if (accept && res.room) {
+        setActiveRoom(res.room)
+        notify(`Joined "${res.room.name}"!`)
+      } else {
+        notify('Invite declined.')
+      }
+      void loadHome()
+    } catch (err) {
+      notify(db.friendlyMessage(err))
+    } finally {
+      setRespondingInviteId(null)
+    }
+  }
+
+  const pendingInvites = summary?.myInvites ?? []
 
   return (
     <div className="games-page">
@@ -220,15 +310,86 @@ export default function GamesShell({
             <RefreshCw size={14} /> Try again
           </button>
         </div>
+      ) : activeRoom && tab === 'home' ? (
+        <GameLobby
+          room={activeRoom}
+          currentUserId={identity.id}
+          notify={notify}
+          onRoomUpdated={next => {
+            setActiveRoom(next)
+            if (!next) void loadHome()
+          }}
+          onBackHome={() => {
+            setActiveRoom(null)
+            void loadHome()
+          }}
+          onOpenProfile={onOpenProfile}
+        />
       ) : tab === 'home' ? (
         <div className="games-stack">
+          {/* Current Joined Room Quick Resume Banner */}
+          {summary?.currentRoom && (
+            <section className="games-card games-resume-card" aria-label="Your active room">
+              <div>
+                <span className="games-eyebrow">YOU ARE IN A ROOM</span>
+                <b>{summary.currentRoom.name} ({summary.currentRoom.code})</b>
+                <small>
+                  {summary.currentRoom.playerCount}/{summary.currentRoom.maxPlayers} players · {summary.currentRoom.arenaName}
+                </small>
+              </div>
+              <button
+                type="button"
+                className="primary-button games-small-btn"
+                onClick={() => setActiveRoom(summary.currentRoom ?? null)}
+              >
+                Resume Lobby
+              </button>
+            </section>
+          )}
+
+          {/* Pending Friend Invites */}
+          {pendingInvites.length > 0 && (
+            <section className="games-section" aria-label="Incoming room invites">
+              <div className="games-section-head">
+                <h3>Room Invites</h3>
+                <span>{pendingInvites.length} waiting</span>
+              </div>
+              {pendingInvites.map(inv => (
+                <article key={inv.inviteId} className="games-card games-invite-banner">
+                  <div className="games-invite-banner-copy">
+                    <b>{inv.inviterName} invited you to {inv.roomName}</b>
+                    <small>{inv.arenaName} · Code {inv.roomCode}</small>
+                  </div>
+                  <div className="games-invite-banner-actions">
+                    <button
+                      type="button"
+                      className="secondary-button games-small-btn"
+                      disabled={respondingInviteId === inv.inviteId}
+                      onClick={() => void handleRespondInvite(inv.inviteId, false)}
+                    >
+                      <X size={13} /> Decline
+                    </button>
+                    <button
+                      type="button"
+                      className="primary-button games-small-btn"
+                      disabled={respondingInviteId === inv.inviteId}
+                      onClick={() => void handleRespondInvite(inv.inviteId, true)}
+                    >
+                      <Check size={13} /> Join
+                    </button>
+                  </div>
+                </article>
+              ))}
+            </section>
+          )}
+
           {/* Featured Primary Game: Real-World Manhunt */}
           {featured && (
             <section className="games-featured" aria-label="Featured game">
               <div className="games-featured-top">
                 <span className="games-badge-live">LIVE ENGINE</span>
                 <span className="games-featured-meta">
-                  {featured.minPlayers}–{featured.maxPlayers} players · 3D Map · Free Anywhere
+                  {featured.minPlayers}–{featured.maxPlayers} players · 3D Map · Play Anywhere
                 </span>
               </div>
               <h2 className="games-featured-title">{featured.title}</h2>
@@ -247,16 +408,16 @@ export default function GamesShell({
                 <button
                   type="button"
                   className="primary-button games-action-btn"
-                  onClick={() => handleRoomPreviewAction('create')}
+                  onClick={() => setCreateOpen(true)}
                 >
                   <Plus size={15} /> Create Room
                 </button>
                 <button
                   type="button"
                   className="secondary-button games-action-btn"
-                  onClick={() => handleRoomPreviewAction('join')}
+                  onClick={() => setJoinOpen(v => !v)}
                 >
-                  Join by Code
+                  <KeyRound size={14} /> Join by Code
                 </button>
                 <button
                   type="button"
@@ -269,6 +430,27 @@ export default function GamesShell({
             </section>
           )}
 
+          {joinOpen && (
+            <form className="games-card games-join-bar" onSubmit={e => void handleJoinByCode(e)}>
+              <input
+                type="text"
+                inputMode="text"
+                autoCapitalize="characters"
+                maxLength={6}
+                placeholder="Enter 6-char room code (e.g. MH7Q4K)"
+                value={joinCode}
+                onChange={e => setJoinCode(normalizeRoomCode(e.target.value))}
+              />
+              <button
+                type="submit"
+                className="primary-button games-small-btn"
+                disabled={joiningBusy || !isValidRoomCode(joinCode)}
+              >
+                {joiningBusy ? 'Joining…' : 'Join Lobby'}
+              </button>
+            </form>
+          )}
+
           {/* Quick Live Overview Grid: Friends Playing & Active Rooms */}
           <div className="games-two-col">
             <section className="games-card" aria-label="Friends currently playing">
@@ -279,15 +461,31 @@ export default function GamesShell({
               {summary && summary.friendsPlaying.length > 0 ? (
                 <ul className="games-mini-list">
                   {summary.friendsPlaying.map(f => (
-                    <li key={f.userId}>
-                      <span>{f.displayName}</span>
-                      <small>{f.gameTitle}</small>
+                    <li key={`${f.userId}-${f.roomId}`} className="games-mini-row">
+                      <button
+                        type="button"
+                        className="games-mini-link"
+                        onClick={() => onOpenProfile(f.userId)}
+                      >
+                        <b>{f.displayName}</b>
+                        <small>{f.status === 'lobby' ? 'In Lobby' : 'In Match'} · {f.roomCode}</small>
+                      </button>
+                      {f.status === 'lobby' && (
+                        <button
+                          type="button"
+                          className="secondary-button games-xs-btn"
+                          disabled={joiningBusy}
+                          onClick={() => void handleJoinRoomId(f.roomId)}
+                        >
+                          Join
+                        </button>
+                      )}
                     </li>
                   ))}
                 </ul>
               ) : (
                 <p className="games-empty-inline">
-                  No friends are in an active match right now. Multiplayer invites arrive in Phase 2.
+                  No friends are in a room right now. Create a lobby and invite friends directly!
                 </p>
               )}
             </section>
@@ -300,15 +498,25 @@ export default function GamesShell({
               {summary && summary.activeRooms.length > 0 ? (
                 <ul className="games-mini-list">
                   {summary.activeRooms.map(room => (
-                    <li key={room.id}>
-                      <span>{room.name}</span>
-                      <small>{room.playerCount}/{room.maxPlayers} · {room.arenaName}</small>
+                    <li key={room.id} className="games-mini-row">
+                      <div className="games-mini-copy">
+                        <b>{room.name}</b>
+                        <small>{room.playerCount}/{room.maxPlayers} · {room.arenaName}</small>
+                      </div>
+                      <button
+                        type="button"
+                        className="secondary-button games-xs-btn"
+                        disabled={joiningBusy || room.playerCount >= room.maxPlayers}
+                        onClick={() => void handleJoinRoomId(room.id)}
+                      >
+                        {room.playerCount >= room.maxPlayers ? 'Full' : 'Join'}
+                      </button>
                     </li>
                   ))}
                 </ul>
               ) : (
                 <p className="games-empty-inline">
-                  No open lobbies right now — private &amp; public rooms unlock next in Phase 2.
+                  No open lobbies right now — create a private, friends-only, or public campus room above.
                 </p>
               )}
             </section>
@@ -375,7 +583,7 @@ export default function GamesShell({
             <div className="games-anywhere-copy">
               <b>Play Anywhere Mode Enabled</b>
               <p>
-                You are not restricted to preset campuses. In Phase 2 &amp; 3 you can drop a play zone around your current GPS location or pick any neighborhood park on the 3D map.
+                You are not restricted to preset campuses. Drop a play zone around your current GPS location or select any preset below — interactive 3D map boundary picking unlocks next in Phase 3.
               </p>
             </div>
           </section>
@@ -529,6 +737,21 @@ export default function GamesShell({
             </p>
           </section>
         </div>
+      )}
+
+      {createOpen && (
+        <CreateRoomModal
+          arenas={summary?.arenas ?? []}
+          defaultArena={selectedArena}
+          onClose={() => setCreateOpen(false)}
+          onCreated={room => {
+            setCreateOpen(false)
+            setActiveRoom(room)
+            setTab('home')
+            notify(`Room "${room.name}" ready — code ${room.code}`)
+          }}
+          notify={notify}
+        />
       )}
     </div>
   )
