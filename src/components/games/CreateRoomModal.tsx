@@ -1,9 +1,9 @@
-import { lazy, Suspense, useState, type FormEvent } from 'react'
+import { lazy, Suspense, useEffect, useState, type FormEvent } from 'react'
 import {
   Compass, Crosshair, Globe, Lock, MapPin, Navigation, ShieldCheck, Users, X, Zap,
 } from 'lucide-react'
 import * as db from '../../lib/db'
-import { getCurrentGpsFix, requestGpsPermission } from '../../lib/games/geolocation'
+import { checkGpsPermission, getCurrentGpsFix, requestGpsPermission } from '../../lib/games/geolocation'
 import { recommendHunterCount, validateRoomConfig } from '../../lib/games/registry'
 
 const TacticalMap3D = lazy(() => import('./TacticalMap3D'))
@@ -11,6 +11,7 @@ import type {
   GameArena,
   GameLocationMode,
   GameRoomDetail,
+  GameRoomModeKey,
   GameRoomVisibility,
   GameZoneShrinkSpeed,
 } from '../../lib/games/types'
@@ -18,6 +19,7 @@ import type {
 type Props = {
   arenas: GameArena[]
   defaultArena: GameArena | null
+  initialMode?: GameRoomModeKey
   onClose: () => void
   onCreated: (room: GameRoomDetail) => void
   notify: (msg: string) => void
@@ -26,24 +28,40 @@ type Props = {
 export default function CreateRoomModal({
   arenas,
   defaultArena,
+  initialMode = 'classic',
   onClose,
   onCreated,
   notify,
 }: Props) {
   const [name, setName] = useState('')
-  const [visibility, setVisibility] = useState<GameRoomVisibility>('friends')
-  const [areaMode, setAreaMode] = useState<'preset' | 'anywhere'>(
-    defaultArena && !defaultArena.isPreset ? 'anywhere' : 'preset',
+  const [modeKey, setModeKey] = useState<GameRoomModeKey>(initialMode)
+  const [visibility, setVisibility] = useState<GameRoomVisibility>('public')
+  const [areaMode, setAreaMode] = useState<'saved' | 'anywhere'>(
+    defaultArena && defaultArena.id && arenas.length > 0 ? 'saved' : 'anywhere',
   )
-  const [arenaId, setArenaId] = useState<string>(
-    defaultArena?.isPreset ? defaultArena.id : (arenas[0]?.id ?? ''),
-  )
+  const [arenaId, setArenaId] = useState<string>(defaultArena?.id || arenas[0]?.id || '')
   const [customAreaName, setCustomAreaName] = useState(
-    defaultArena && !defaultArena.isPreset ? defaultArena.name : 'My Current Zone',
+    defaultArena && !defaultArena.id ? defaultArena.name : 'My Play Zone',
   )
-  const [centerLat, setCenterLat] = useState<number>(defaultArena?.centerLat ?? 18.5529)
-  const [centerLng, setCenterLng] = useState<number>(defaultArena?.centerLng ?? 73.8245)
+  const [centerLat, setCenterLat] = useState<number>(defaultArena?.centerLat ?? 18.5204)
+  const [centerLng, setCenterLng] = useState<number>(defaultArena?.centerLng ?? 73.8567)
   const [locating, setLocating] = useState(false)
+
+  useEffect(() => {
+    if (defaultArena) return
+    let active = true
+    void checkGpsPermission().then(st => {
+      if (!active || st !== 'granted') return
+      void getCurrentGpsFix(6000)
+        .then(fix => {
+          if (!active) return
+          setCenterLat(Number(fix.lat.toFixed(6)))
+          setCenterLng(Number(fix.lng.toFixed(6)))
+        })
+        .catch(() => undefined)
+    })
+    return () => { active = false }
+  }, [defaultArena])
 
   const [radiusM, setRadiusM] = useState<number>(defaultArena?.defaultRadiusM ?? 450)
   const [maxPlayers, setMaxPlayers] = useState<number>(8)
@@ -112,16 +130,16 @@ export default function CreateRoomModal({
     setBusy(true)
     setError(null)
     try {
-      const activePreset = areaMode === 'preset' ? arenas.find(a => a.id === arenaId) : null
+      const activeSaved = areaMode === 'saved' ? arenas.find(a => a.id === arenaId) : null
       const room = await db.createGameRoom({
         name: name.trim() || undefined,
         gameKey: 'manhunt',
-        modeKey: 'classic',
+        modeKey,
         visibility,
-        arenaId: activePreset?.id ?? null,
-        customAreaName: activePreset ? null : customAreaName.trim() || 'Open Play Zone',
-        centerLat: activePreset ? activePreset.centerLat : centerLat,
-        centerLng: activePreset ? activePreset.centerLng : centerLng,
+        arenaId: activeSaved?.id ?? null,
+        customAreaName: activeSaved ? null : customAreaName.trim() || 'Open Play Zone',
+        centerLat: activeSaved ? activeSaved.centerLat : centerLat,
+        centerLng: activeSaved ? activeSaved.centerLng : centerLng,
         radiusM,
         maxPlayers,
         durationMin,
@@ -150,18 +168,21 @@ export default function CreateRoomModal({
     >
       <div className="games-modal-sheet">
         <header className="games-modal-head">
-          <div>
-            <span className="games-eyebrow">NEW MATCH ROOM</span>
-            <h2 id="games-create-title">Configure Manhunt</h2>
+          <div className="games-modal-hero-pin">
+            <span className="games-pin-orb" aria-hidden="true"><MapPin size={18} /></span>
+            <div>
+              <span className="games-eyebrow">NEW MATCH ROOM</span>
+              <h2 id="games-create-title">Create Game Room</h2>
+            </div>
           </div>
           <button
             type="button"
-            className="icon-button"
+            className="icon-button games-close-x"
             aria-label="Close create room modal"
             onClick={onClose}
             disabled={busy}
           >
-            <X size={20} />
+            <X size={18} />
           </button>
         </header>
 
@@ -171,69 +192,84 @@ export default function CreateRoomModal({
             <input
               type="text"
               maxLength={48}
-              placeholder="e.g. Night Quad Run"
+              placeholder="e.g. Night Quad Hunt"
               value={name}
               onChange={e => setName(e.target.value)}
             />
           </label>
 
-          <div className="games-field">
-            <span>Room Privacy</span>
-            <div className="games-seg-row">
-              {([
-                { k: 'private', label: 'Private Code', icon: Lock },
-                { k: 'friends', label: 'Friends', icon: Users },
-                { k: 'public', label: 'Public Campus', icon: Globe },
-              ] as const).map(opt => {
-                const Icon = opt.icon
-                return (
-                  <button
-                    key={opt.k}
-                    type="button"
-                    className={`games-seg-btn ${visibility === opt.k ? 'on' : ''}`}
-                    onClick={() => setVisibility(opt.k)}
-                  >
-                    <Icon size={13} /> {opt.label}
-                  </button>
-                )
-              })}
+          <div className="games-grid-two">
+            <label className="games-field">
+              <span>Game Mode</span>
+              <select
+                value={modeKey}
+                onChange={e => setModeKey(e.target.value as GameRoomModeKey)}
+              >
+                <option value="classic">Classic Manhunt</option>
+                <option value="infection">Infection Mode</option>
+              </select>
+            </label>
+
+            <div className="games-field">
+              <span>Room Privacy</span>
+              <div className="games-seg-row">
+                {([
+                  { k: 'public', label: 'Public', icon: Globe },
+                  { k: 'friends', label: 'Friends', icon: Users },
+                  { k: 'private', label: 'Private', icon: Lock },
+                ] as const).map(opt => {
+                  const Icon = opt.icon
+                  return (
+                    <button
+                      key={opt.k}
+                      type="button"
+                      className={`games-seg-btn ${visibility === opt.k ? 'on' : ''}`}
+                      onClick={() => setVisibility(opt.k)}
+                    >
+                      <Icon size={12} /> {opt.label}
+                    </button>
+                  )
+                })}
+              </div>
             </div>
           </div>
 
           <div className="games-field">
             <div className="games-field-head">
-              <span>Play Area (Play Anywhere Enabled)</span>
+              <span>Play Area Map (Play Anywhere)</span>
               <button
                 type="button"
                 className="games-inline-link"
                 onClick={useBrowserGps}
                 disabled={locating}
               >
-                <Navigation size={12} /> {locating ? 'Locating…' : 'Use My GPS'}
+                <Navigation size={12} /> {locating ? 'Locating…' : 'Snap to My GPS'}
               </button>
             </div>
-            <div className="games-seg-row">
-              <button
-                type="button"
-                className={`games-seg-btn ${areaMode === 'preset' ? 'on' : ''}`}
-                onClick={() => setAreaMode('preset')}
-              >
-                <MapPin size={13} /> Preset Grounds
-              </button>
-              <button
-                type="button"
-                className={`games-seg-btn ${areaMode === 'anywhere' ? 'on' : ''}`}
-                onClick={() => setAreaMode('anywhere')}
-              >
-                <Compass size={13} /> Play Anywhere
-              </button>
-            </div>
+            {arenas.length > 0 && (
+              <div className="games-seg-row">
+                <button
+                  type="button"
+                  className={`games-seg-btn ${areaMode === 'anywhere' ? 'on' : ''}`}
+                  onClick={() => setAreaMode('anywhere')}
+                >
+                  <Compass size={13} /> Play Anywhere
+                </button>
+                <button
+                  type="button"
+                  className={`games-seg-btn ${areaMode === 'saved' ? 'on' : ''}`}
+                  onClick={() => setAreaMode('saved')}
+                >
+                  <MapPin size={13} /> Saved Zones ({arenas.length})
+                </button>
+              </div>
+            )}
 
-            {areaMode === 'preset' ? (
+            {areaMode === 'saved' && arenas.length > 0 ? (
               <select
                 value={arenaId}
                 onChange={e => handleSelectPreset(e.target.value)}
-                aria-label="Select preset campus ground"
+                aria-label="Select saved play zone"
               >
                 {arenas.map(a => (
                   <option key={a.id} value={a.id}>

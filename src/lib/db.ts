@@ -5097,6 +5097,7 @@ export async function pulseGenerateQuiz(topic?: string): Promise<{ ok?: boolean;
 import type {
   CreateRoomInput,
   GameAbilityKey,
+  GameArena,
   GameInvitableFriend,
   GameLeaderboardScope,
   GameMatchState,
@@ -5292,6 +5293,32 @@ export async function respondGameInvite(
     declined: Boolean(payload.declined),
     room: payload.room ?? null,
   }
+}
+
+export async function saveCustomGameArena(params: {
+  name: string
+  locality?: string
+  city?: string
+  centerLat: number
+  centerLng: number
+  radiusM: number
+  safetyNotes?: string
+}): Promise<GameArena> {
+  if (!supabase) throw new Error('CAMPUS is not connected.')
+  const { data, error } = await supabase.rpc('game_save_arena', {
+    p_name: params.name,
+    p_locality: params.locality ?? '',
+    p_city: params.city ?? '',
+    p_center_lat: params.centerLat,
+    p_center_lng: params.centerLng,
+    p_radius_m: params.radiusM,
+    p_safety_notes: params.safetyNotes ?? '',
+  })
+  if (error) throw new Error(friendlyMessage(error))
+  const payload = (data ?? {}) as { ok?: boolean; error?: string; arena?: GameArena }
+  if (payload.error) throw new Error(payload.error)
+  if (!payload.arena) throw new Error('Could not save play zone.')
+  return payload.arena
 }
 
 /** Realtime lobby watcher for room settings, joined members, and pending invites. */

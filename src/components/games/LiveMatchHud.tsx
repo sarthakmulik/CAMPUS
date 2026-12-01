@@ -324,32 +324,63 @@ export default function LiveMatchHud({
       match.winnerSide !== 'cancelled' &&
       ((me?.role === 'hunter' && match.winnerSide === 'hunters') ||
         (me?.role === 'runner' && match.winnerSide === 'runners' && me?.status === 'active'))
+    const survivedRunners = match.players.filter(p => p.role === 'runner' && p.status === 'active').length
+    const capturedRunners = match.players.filter(p => p.role === 'runner' && p.status !== 'active').length
+    const totalMatchSec = Math.max(
+      0,
+      Math.round((Date.parse(match.endedAt ?? match.serverNow) - Date.parse(match.startedAt)) / 1000),
+    )
 
     return (
       <div className="games-stack">
         <section className={`games-card games-results-hero ${didWin ? 'win' : match.winnerSide === 'cancelled' ? 'neutral' : 'loss'}`}>
-          <div className="games-results-badge">
-            <Trophy size={18} />
-            <span>
-              {match.winnerSide === 'cancelled'
-                ? 'MATCH CANCELLED'
-                : didWin
-                  ? 'VICTORY'
-                  : 'MATCH COMPLETE'}
-            </span>
-          </div>
+          <span className="games-trophy-crest" aria-hidden="true">
+            <Trophy size={26} />
+          </span>
+          <span className="games-results-badge">
+            {match.winnerSide === 'cancelled'
+              ? 'MATCH CANCELLED'
+              : didWin
+                ? 'VICTORY'
+                : 'MATCH RESULTS'}
+          </span>
           <h2>
             {match.winnerSide === 'hunters'
-              ? 'Hunters Swept the Field'
+              ? 'Hunters Swept the Field!'
               : match.winnerSide === 'runners'
                 ? 'Runners Survived!'
                 : 'Match Ended Safely'}
           </h2>
           <p>{match.endReason}</p>
+
+          {match.winnerSide !== 'cancelled' && (
+            <div className="games-vs-board">
+              <div className="games-vs-side runners">
+                <small>Runners</small>
+                <b>{survivedRunners} Survived</b>
+              </div>
+              <span className="games-vs-badge">VS</span>
+              <div className="games-vs-side hunters">
+                <small>Hunters</small>
+                <b>{capturedRunners} Captured</b>
+              </div>
+            </div>
+          )}
+
           {me && match.winnerSide !== 'cancelled' && (
-            <div className="games-results-my-xp">
-              <span>Your Reward</span>
-              <strong>+{me.xpEarned} XP</strong>
+            <div className="games-results-kpis">
+              <div>
+                <small>Duration</small>
+                <b>{formatCountdownClock(totalMatchSec)}</b>
+              </div>
+              <div>
+                <small>XP Earned</small>
+                <b className="xp">+{me.xpEarned} XP</b>
+              </div>
+              <div>
+                <small>Captures / Obj</small>
+                <b>{me.capturesCount} / {me.objectivesCount}</b>
+              </div>
             </div>
           )}
         </section>
@@ -462,23 +493,45 @@ export default function LiveMatchHud({
         </section>
       )}
 
-      {/* Full Tactical 3D Map */}
-      <Suspense fallback={<div className="games-skel games-skel-map" />}>
-        <TacticalMap3D
-          centerLat={match.centerLat}
-          centerLng={match.centerLng}
-          boundaryRadiusM={match.initialRadiusM}
-          safeRadiusM={match.currentSafeRadiusM}
-          height={310}
-          followSelf
-          selfFix={selfFix}
-          markers={mapMarkers}
-          objectives={mapObjectives}
-          clues={mapClues}
-          targetCoord={targetNav ? { lat: targetNav.lat, lng: targetNav.lng } : null}
-          onMapError={msg => notify(msg)}
-        />
-      </Suspense>
+      {/* Full Tactical 3D Map Stage with Floating HUD Overlays */}
+      <div className="games-map-stage">
+        <Suspense fallback={<div className="games-skel games-skel-map" />}>
+          <TacticalMap3D
+            centerLat={match.centerLat}
+            centerLng={match.centerLng}
+            boundaryRadiusM={match.initialRadiusM}
+            safeRadiusM={match.currentSafeRadiusM}
+            height={350}
+            followSelf
+            selfFix={selfFix}
+            markers={mapMarkers}
+            objectives={mapObjectives}
+            clues={mapClues}
+            targetCoord={targetNav ? { lat: targetNav.lat, lng: targetNav.lng } : null}
+            onMapError={msg => notify(msg)}
+          />
+        </Suspense>
+
+        <div className="games-stage-top-left">
+          <span className={`games-hud-pill ${!insideZone ? 'danger' : ''}`}>
+            <Timer size={12} /> {match.phase === 'head_start' ? 'Head Start' : 'Safe Zone'} · {formatCountdownClock(countdownSec)}
+          </span>
+        </div>
+
+        <div className="games-stage-top-right">
+          <span className="games-hud-pill dark">
+            <Users size={12} /> {activeRunners.length}/{match.players.length}
+          </span>
+        </div>
+
+        <div className="games-stage-legend" aria-hidden="true">
+          <span><i style={{ background: '#38bdf8' }} /> You</span>
+          <span><i style={{ background: '#3b82f6' }} /> Ally</span>
+          <span><i style={{ background: '#f43f5e' }} /> Hunter</span>
+          <span><i style={{ background: '#facc15' }} /> Obj</span>
+          <span><i style={{ background: '#10b981' }} /> Safe</span>
+        </div>
+      </div>
 
       {/* Hunter Capture Panel */}
       {match.myRole === 'hunter' && match.myStatus === 'active' && (

@@ -1,9 +1,10 @@
 import { lazy, Suspense, useCallback, useEffect, useState, type CSSProperties, type FormEvent } from 'react'
 import {
-  Award, Check, Compass, Crosshair, Flame, Gamepad2, Globe, KeyRound, Lock, MapPin, Plus, Radio,
-  RefreshCw, Shield, Trophy, Users, X,
+  ArrowLeft, Award, BookmarkPlus, Check, ChevronRight, Compass, Crosshair, Flame, Gamepad2,
+  Globe, KeyRound, Lock, MapPin, Play, Plus, Radio, RefreshCw, Shield, Swords, Trophy, Users, X,
 } from 'lucide-react'
 import * as db from '../../lib/db'
+import { getCurrentGpsFix } from '../../lib/games/geolocation'
 import {
   formatSurvivalDuration,
   GAME_MANIFEST,
@@ -13,10 +14,10 @@ import {
 } from '../../lib/games/registry'
 import type {
   GameArena,
-  GameCatalogEntry,
   GameLeaderboardScope,
   GameMatchState,
   GameRoomDetail,
+  GameRoomModeKey,
   GamesHomeSummary,
   GamesLeaderboardEntry,
 } from '../../lib/games/types'
@@ -52,8 +53,8 @@ const ACHIEVEMENT_ICON: Record<string, typeof Trophy> = {
 }
 
 const LEADERBOARD_SCOPES: { key: GameLeaderboardScope; label: string }[] = [
+  { key: 'campus', label: 'Campus' },
   { key: 'friends', label: 'Friends' },
-  { key: 'campus', label: 'My Campus' },
   { key: 'global', label: 'Global' },
   { key: 'seasonal', label: 'Season' },
 ]
@@ -69,22 +70,30 @@ export default function GamesShell({
   onRoomCodeConsumed,
 }: Props) {
   const [tab, setTab] = useState<GamesTab>('home')
+  /** Level 1 ('null') shows the multi-game CAMPUS GAMES Hub; Level 2 ('manhunt') opens that game's dedicated view. */
+  const [selectedGameKey, setSelectedGameKey] = useState<string | null>(null)
+
   const [summary, setSummary] = useState<GamesHomeSummary | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
 
-  const [lbScope, setLbScope] = useState<GameLeaderboardScope>('friends')
+  const [lbScope, setLbScope] = useState<GameLeaderboardScope>('global')
   const [lbRows, setLbRows] = useState<GamesLeaderboardEntry[]>([])
   const [lbLoading, setLbLoading] = useState(false)
   const [lbError, setLbError] = useState<string | null>(null)
 
-  const [selectedGame, setSelectedGame] = useState<GameCatalogEntry | null>(null)
   const [selectedArena, setSelectedArena] = useState<GameArena | null>(null)
+  const [mapCenter, setMapCenter] = useState<{ lat: number; lng: number }>({ lat: 18.5204, lng: 73.8567 })
+  const [mapRadiusM, setMapRadiusM] = useState<number>(450)
+  const [saveZoneName, setSaveZoneName] = useState('')
+  const [savingZone, setSavingZone] = useState(false)
 
   const [activeRoom, setActiveRoom] = useState<GameRoomDetail | null>(null)
   const [activeMatchId, setActiveMatchId] = useState<string | null>(null)
   const [initialMatchSnapshot, setInitialMatchSnapshot] = useState<GameMatchState | null>(null)
+
   const [createOpen, setCreateOpen] = useState(false)
+  const [createInitialMode, setCreateInitialMode] = useState<GameRoomModeKey>('classic')
   const [joinOpen, setJoinOpen] = useState(false)
   const [joinCode, setJoinCode] = useState('')
   const [joiningBusy, setJoiningBusy] = useState(false)
@@ -103,12 +112,14 @@ export default function GamesShell({
       setSummary(res)
       if (res.currentRoom) {
         setActiveRoom(res.currentRoom)
+        setSelectedGameKey(res.currentRoom.gameKey || 'manhunt')
         if (res.currentRoom.status === 'in_progress' && res.currentRoom.activeMatchId) {
           setActiveMatchId(res.currentRoom.activeMatchId)
         }
       }
-      setSelectedGame(prev => prev ?? (res.catalog.find(g => g.status === 'live') ?? res.catalog[0] ?? null))
-      setSelectedArena(prev => prev ?? (res.arenas[0] ?? null))
+      if (res.arenas.length > 0) {
+        setSelectedArena(prev => prev ?? res.arenas[0])
+      }
     } catch (err) {
       setError(db.friendlyMessage(err))
     } finally {
@@ -138,6 +149,7 @@ export default function GamesShell({
     void db.joinGameRoom(isUuid ? { roomId: raw } : { code })
       .then(room => {
         setActiveRoom(room)
+        setSelectedGameKey(room.gameKey || 'manhunt')
         setTab('home')
         notify(`Joined "${room.name}"!`)
       })
@@ -163,13 +175,25 @@ export default function GamesShell({
     if (tab === 'leaderboards') void loadLeaderboard(lbScope)
   }, [tab, lbScope, loadLeaderboard])
 
+  useEffect(() => {
+    if (tab !== 'arenas') return
+    if (selectedArena) {
+      setMapCenter({ lat: selectedArena.centerLat, lng: selectedArena.centerLng })
+      setMapRadiusM(selectedArena.defaultRadiusM)
+      return
+    }
+    void getCurrentGpsFix(6000)
+      .then(fix => setMapCenter({ lat: Number(fix.lat.toFixed(6)), lng: Number(fix.lng.toFixed(6)) }))
+      .catch(() => undefined)
+  }, [tab, selectedArena])
+
   if (!configured) {
     return (
       <div className="games-page">
-        <div className="games-empty">
-          <Gamepad2 size={24} />
+        <div className="games-card games-empty">
+          <Gamepad2 size={26} />
           <h2>CAMPUS Games</h2>
-          <p>CAMPUS is offline right now — reconnect to enter multiplayer rooms and maps.</p>
+          <p>CAMPUS is offline right now — reconnect to enter multiplayer games and 3D GPS maps.</p>
         </div>
       </div>
     )
@@ -178,16 +202,16 @@ export default function GamesShell({
   if (!isMember || !identity) {
     return (
       <div className="games-page">
-        <div className="games-empty">
-          <Gamepad2 size={24} />
+        <div className="games-card games-empty">
+          <Gamepad2 size={26} />
           <h2>CAMPUS Games</h2>
-          <p>Real-world GPS Manhunt and live campus games with your friends. Sign in to join rooms and track your stats.</p>
+          <p>Real-world multiplayer GPS games with friends on your campus or anywhere. Sign in to play.</p>
           <button
             type="button"
-            className="primary-button"
+            className="games-cta-primary"
             onClick={() => requireAuth('enter CAMPUS Games', 'Campus Games')}
           >
-            Sign in to play
+            Sign in to Play
           </button>
         </div>
       </div>
@@ -195,10 +219,27 @@ export default function GamesShell({
   }
 
   const featured = summary?.catalog.find(g => g.key === 'manhunt') ?? summary?.catalog[0] ?? null
-  const upcomingGames = (summary?.catalog ?? []).filter(g => g.key !== featured?.key)
+  const catalogGames = summary?.catalog ?? []
   const stats = summary?.stats
   const xpProg = xpProgressInLevel(stats?.xp ?? 0)
-  const manifest = featured ? GAME_MANIFEST[featured.key] : GAME_MANIFEST.manhunt
+  const winRate = stats && stats.gamesPlayed > 0
+    ? Math.round((stats.gamesWon / stats.gamesPlayed) * 100)
+    : 0
+  const pendingInvites = summary?.myInvites ?? []
+
+  const openGameCreateModal = (mode: GameRoomModeKey = 'classic') => {
+    setCreateInitialMode(mode)
+    setCreateOpen(true)
+  }
+
+  const handleOpenGameCard = (gameKey: string, gameStatus: string) => {
+    if (gameStatus !== 'live') {
+      notify('This game mode is coming soon — Real-World Manhunt is live now!')
+      return
+    }
+    setSelectedGameKey(gameKey)
+    setTab('home')
+  }
 
   const handleJoinByCode = async (e?: FormEvent) => {
     if (e) e.preventDefault()
@@ -211,6 +252,7 @@ export default function GamesShell({
     try {
       const room = await db.joinGameRoom({ code: clean })
       setActiveRoom(room)
+      setSelectedGameKey(room.gameKey || 'manhunt')
       setJoinOpen(false)
       setJoinCode('')
       notify(`Joined "${room.name}"!`)
@@ -226,6 +268,7 @@ export default function GamesShell({
     try {
       const room = await db.joinGameRoom({ roomId })
       setActiveRoom(room)
+      setSelectedGameKey(room.gameKey || 'manhunt')
       notify(`Entered "${room.name}".`)
     } catch (err) {
       notify(db.friendlyMessage(err))
@@ -240,6 +283,7 @@ export default function GamesShell({
       const res = await db.respondGameInvite(inviteId, accept)
       if (accept && res.room) {
         setActiveRoom(res.room)
+        setSelectedGameKey(res.room.gameKey || 'manhunt')
         notify(`Joined "${res.room.name}"!`)
       } else {
         notify('Invite declined.')
@@ -252,15 +296,51 @@ export default function GamesShell({
     }
   }
 
-  const pendingInvites = summary?.myInvites ?? []
+  const handleSaveCustomArena = async (e: FormEvent) => {
+    e.preventDefault()
+    if (saveZoneName.trim().length < 2) {
+      notify('Give your play zone a name first.')
+      return
+    }
+    setSavingZone(true)
+    try {
+      const arena = await db.saveCustomGameArena({
+        name: saveZoneName.trim(),
+        centerLat: mapCenter.lat,
+        centerLng: mapCenter.lng,
+        radiusM: mapRadiusM,
+      })
+      setSaveZoneName('')
+      setSelectedArena(arena)
+      notify(`Saved "${arena.name}".`)
+      void loadHome()
+    } catch (err) {
+      notify(db.friendlyMessage(err))
+    } finally {
+      setSavingZone(false)
+    }
+  }
 
   return (
     <div className="games-page">
-      {/* Crisp Games Header */}
+      {/* Arena Header */}
       <header className="games-head">
-        <div className="games-head-copy">
-          <span className="games-eyebrow">CAMPUS GAMES</span>
-          <h1 className="games-h1">Field &amp; Tactical Play</h1>
+        <div className="games-head-brand">
+          <span className="games-head-emblem" aria-hidden="true">
+            <Gamepad2 size={18} />
+          </span>
+          <div className="games-head-copy">
+            <span className="games-eyebrow">CAMPUS GAMES</span>
+            <h1 className="games-h1">
+              {activeMatchId
+                ? 'Live Manhunt'
+                : activeRoom
+                  ? 'Game Lobby'
+                  : selectedGameKey === 'manhunt'
+                    ? 'Real-World Manhunt'
+                    : 'Play. Track. Survive.'}
+            </h1>
+          </div>
         </div>
         <button
           type="button"
@@ -273,37 +353,39 @@ export default function GamesShell({
         </button>
       </header>
 
-      {/* Expandable Games Section Sub-Navigation */}
-      <nav className="games-tabs" data-no-page-swipe="true" aria-label="CAMPUS Games sections">
-        <button
-          type="button"
-          className={`games-tab ${tab === 'home' ? 'on' : ''}`}
-          onClick={() => setTab('home')}
-        >
-          <Gamepad2 size={14} aria-hidden="true" /> Games Home
-        </button>
-        <button
-          type="button"
-          className={`games-tab ${tab === 'arenas' ? 'on' : ''}`}
-          onClick={() => setTab('arenas')}
-        >
-          <MapPin size={14} aria-hidden="true" /> Play Areas
-        </button>
-        <button
-          type="button"
-          className={`games-tab ${tab === 'leaderboards' ? 'on' : ''}`}
-          onClick={() => setTab('leaderboards')}
-        >
-          <Trophy size={14} aria-hidden="true" /> Leaderboards
-        </button>
-        <button
-          type="button"
-          className={`games-tab ${tab === 'profile' ? 'on' : ''}`}
-          onClick={() => setTab('profile')}
-        >
-          <Award size={14} aria-hidden="true" /> Profile &amp; Stats
-        </button>
-      </nav>
+      {/* Primary Section Tabs */}
+      {!activeMatchId && !activeRoom && (
+        <nav className="games-tabs" data-no-page-swipe="true" aria-label="CAMPUS Games navigation">
+          <button
+            type="button"
+            className={`games-tab ${tab === 'home' ? 'on' : ''}`}
+            onClick={() => setTab('home')}
+          >
+            <Gamepad2 size={14} aria-hidden="true" /> Games
+          </button>
+          <button
+            type="button"
+            className={`games-tab ${tab === 'leaderboards' ? 'on' : ''}`}
+            onClick={() => setTab('leaderboards')}
+          >
+            <Trophy size={14} aria-hidden="true" /> Leaderboard
+          </button>
+          <button
+            type="button"
+            className={`games-tab ${tab === 'arenas' ? 'on' : ''}`}
+            onClick={() => setTab('arenas')}
+          >
+            <MapPin size={14} aria-hidden="true" /> Play Areas
+          </button>
+          <button
+            type="button"
+            className={`games-tab ${tab === 'profile' ? 'on' : ''}`}
+            onClick={() => setTab('profile')}
+          >
+            <Award size={14} aria-hidden="true" /> Stats &amp; History
+          </button>
+        </nav>
+      )}
 
       {loading ? (
         <div className="games-stack" aria-busy="true">
@@ -315,7 +397,7 @@ export default function GamesShell({
         <div className="games-card games-error-card" role="alert">
           <b>Could not load CAMPUS Games</b>
           <p>{error}</p>
-          <button type="button" className="secondary-button" onClick={() => void loadHome()}>
+          <button type="button" className="games-cta-secondary" onClick={() => void loadHome()}>
             <RefreshCw size={14} /> Try again
           </button>
         </div>
@@ -352,34 +434,116 @@ export default function GamesShell({
           }}
           onOpenProfile={onOpenProfile}
         />
-      ) : tab === 'home' ? (
+      ) : tab === 'home' && selectedGameKey === 'manhunt' ? (
+        /* LEVEL 2: DEDICATED GAME LANDING PAGE (Real-World Manhunt) */
         <div className="games-stack">
-          {/* Current Joined Room Quick Resume Banner */}
-          {summary?.currentRoom && (
-            <section className="games-card games-resume-card" aria-label="Your active room">
-              <div>
-                <span className="games-eyebrow">YOU ARE IN A ROOM</span>
-                <b>{summary.currentRoom.name} ({summary.currentRoom.code})</b>
-                <small>
-                  {summary.currentRoom.playerCount}/{summary.currentRoom.maxPlayers} players · {summary.currentRoom.arenaName}
-                </small>
+          <div className="games-lobby-topbar">
+            <button
+              type="button"
+              className="games-back-pill"
+              onClick={() => setSelectedGameKey(null)}
+            >
+              <ArrowLeft size={14} /> All Games
+            </button>
+            <span className="games-badge-live">LIVE 3D GPS ENGINE</span>
+          </div>
+
+          {/* Atmospheric Manhunt Hero Card */}
+          <section className="games-manhunt-hero" aria-label="Real-World Manhunt overview">
+            <div className="games-reticle-bg" aria-hidden="true">
+              <Crosshair size={110} />
+            </div>
+            <div className="games-manhunt-hero-body">
+              <span className="games-eyebrow">FEATURED MULTIPLAYER</span>
+              <h2>Real-World Manhunt</h2>
+              <p>
+                Hunters vs Runners with live 3D buildings, turn vectors, shrinking safe zones, and tactical abilities anywhere you play.
+              </p>
+              <div className="games-featured-actions">
+                <button
+                  type="button"
+                  className="games-cta-primary"
+                  onClick={() => openGameCreateModal('classic')}
+                >
+                  <Play size={15} /> Play Now · Create Room
+                </button>
+                <button
+                  type="button"
+                  className="games-cta-secondary"
+                  onClick={() => setJoinOpen(v => !v)}
+                >
+                  <KeyRound size={14} /> Join Code
+                </button>
               </div>
+            </div>
+          </section>
+
+          {joinOpen && (
+            <form className="games-card games-join-bar" onSubmit={e => void handleJoinByCode(e)}>
+              <input
+                type="text"
+                inputMode="text"
+                autoCapitalize="characters"
+                maxLength={6}
+                placeholder="6-char code (e.g. MH7Q4K)"
+                value={joinCode}
+                onChange={e => setJoinCode(normalizeRoomCode(e.target.value))}
+              />
               <button
-                type="button"
-                className="primary-button games-small-btn"
-                onClick={() => setActiveRoom(summary.currentRoom ?? null)}
+                type="submit"
+                className="games-cta-primary games-small-btn"
+                disabled={joiningBusy || !isValidRoomCode(joinCode)}
               >
-                Resume Lobby
+                {joiningBusy ? 'Joining…' : 'Join'}
               </button>
-            </section>
+            </form>
           )}
 
-          {/* Pending Friend Invites */}
+          {/* Game Modes Grid (Reference UI Inspired — Interactive) */}
+          <section className="games-section" aria-label="Manhunt game modes">
+            <div className="games-section-head">
+              <h3>Game Modes</h3>
+              <span>Tap a mode to host</span>
+            </div>
+            <div className="games-modes-row">
+              <button
+                type="button"
+                className="games-card games-mode-tile active"
+                onClick={() => openGameCreateModal('classic')}
+              >
+                <span className="games-mode-icon crimson"><Crosshair size={20} /></span>
+                <b>Classic Manhunt</b>
+                <small>Hunters tag Runners</small>
+              </button>
+
+              <button
+                type="button"
+                className="games-card games-mode-tile active"
+                onClick={() => openGameCreateModal('infection')}
+              >
+                <span className="games-mode-icon amber"><Flame size={20} /></span>
+                <b>Infection Mode</b>
+                <small>Captured turn Hunter</small>
+              </button>
+
+              <button
+                type="button"
+                className="games-card games-mode-tile"
+                onClick={() => notify('Squad Relay mode arrives in the next game update.')}
+              >
+                <span className="games-mode-icon cyan"><Swords size={20} /></span>
+                <b>Team vs Team</b>
+                <small>Coming soon</small>
+              </button>
+            </div>
+          </section>
+
+          {/* Pending Invites & Active Lobbies */}
           {pendingInvites.length > 0 && (
             <section className="games-section" aria-label="Incoming room invites">
               <div className="games-section-head">
                 <h3>Room Invites</h3>
-                <span>{pendingInvites.length} waiting</span>
+                <span>{pendingInvites.length} pending</span>
               </div>
               {pendingInvites.map(inv => (
                 <article key={inv.inviteId} className="games-card games-invite-banner">
@@ -390,7 +554,7 @@ export default function GamesShell({
                   <div className="games-invite-banner-actions">
                     <button
                       type="button"
-                      className="secondary-button games-small-btn"
+                      className="games-cta-secondary games-xs-btn"
                       disabled={respondingInviteId === inv.inviteId}
                       onClick={() => void handleRespondInvite(inv.inviteId, false)}
                     >
@@ -398,7 +562,7 @@ export default function GamesShell({
                     </button>
                     <button
                       type="button"
-                      className="primary-button games-small-btn"
+                      className="games-cta-primary games-xs-btn"
                       disabled={respondingInviteId === inv.inviteId}
                       onClick={() => void handleRespondInvite(inv.inviteId, true)}
                     >
@@ -410,76 +574,39 @@ export default function GamesShell({
             </section>
           )}
 
-          {/* Featured Primary Game: Real-World Manhunt */}
-          {featured && (
-            <section className="games-featured" aria-label="Featured game">
-              <div className="games-featured-top">
-                <span className="games-badge-live">LIVE ENGINE</span>
-                <span className="games-featured-meta">
-                  {featured.minPlayers}–{featured.maxPlayers} players · 3D Map · Play Anywhere
-                </span>
+          {/* Active Manhunt Rooms & Friends Playing */}
+          <div className="games-two-col">
+            <section className="games-card" aria-label="Active Manhunt rooms">
+              <div className="games-card-head">
+                <b><Radio size={14} /> Active Rooms</b>
+                <span className="games-muted-pill">{summary?.activeRooms.length ?? 0} live</span>
               </div>
-              <h2 className="games-featured-title">{featured.title}</h2>
-              <p className="games-featured-desc">{featured.description}</p>
-              {manifest && (
-                <ul className="games-highlights">
-                  {manifest.highlights.map(item => (
-                    <li key={item}>
-                      <Compass size={13} aria-hidden="true" />
-                      <span>{item}</span>
+              {summary && summary.activeRooms.length > 0 ? (
+                <ul className="games-mini-list">
+                  {summary.activeRooms.map(room => (
+                    <li key={room.id} className="games-mini-row">
+                      <div className="games-mini-copy">
+                        <b>{room.name}</b>
+                        <small>{room.playerCount}/{room.maxPlayers} · {room.arenaName}</small>
+                      </div>
+                      <button
+                        type="button"
+                        className="games-join-pill"
+                        disabled={joiningBusy || room.playerCount >= room.maxPlayers}
+                        onClick={() => void handleJoinRoomId(room.id)}
+                      >
+                        {room.playerCount >= room.maxPlayers ? 'Full' : 'Join'}
+                      </button>
                     </li>
                   ))}
                 </ul>
+              ) : (
+                <p className="games-empty-inline">
+                  No open Manhunt rooms right now. Tap Play Now above to create one!
+                </p>
               )}
-              <div className="games-featured-actions">
-                <button
-                  type="button"
-                  className="primary-button games-action-btn"
-                  onClick={() => setCreateOpen(true)}
-                >
-                  <Plus size={15} /> Create Room
-                </button>
-                <button
-                  type="button"
-                  className="secondary-button games-action-btn"
-                  onClick={() => setJoinOpen(v => !v)}
-                >
-                  <KeyRound size={14} /> Join by Code
-                </button>
-                <button
-                  type="button"
-                  className="games-ghost-btn"
-                  onClick={() => setTab('arenas')}
-                >
-                  Browse Play Areas
-                </button>
-              </div>
             </section>
-          )}
 
-          {joinOpen && (
-            <form className="games-card games-join-bar" onSubmit={e => void handleJoinByCode(e)}>
-              <input
-                type="text"
-                inputMode="text"
-                autoCapitalize="characters"
-                maxLength={6}
-                placeholder="Enter 6-char room code (e.g. MH7Q4K)"
-                value={joinCode}
-                onChange={e => setJoinCode(normalizeRoomCode(e.target.value))}
-              />
-              <button
-                type="submit"
-                className="primary-button games-small-btn"
-                disabled={joiningBusy || !isValidRoomCode(joinCode)}
-              >
-                {joiningBusy ? 'Joining…' : 'Join Lobby'}
-              </button>
-            </form>
-          )}
-
-          {/* Quick Live Overview Grid: Friends Playing & Active Rooms */}
-          <div className="games-two-col">
             <section className="games-card" aria-label="Friends currently playing">
               <div className="games-card-head">
                 <b><Users size={14} /> Friends Playing</b>
@@ -500,7 +627,7 @@ export default function GamesShell({
                       {f.status === 'lobby' && (
                         <button
                           type="button"
-                          className="secondary-button games-xs-btn"
+                          className="games-join-pill"
                           disabled={joiningBusy}
                           onClick={() => void handleJoinRoomId(f.roomId)}
                         >
@@ -512,49 +639,240 @@ export default function GamesShell({
                 </ul>
               ) : (
                 <p className="games-empty-inline">
-                  No friends are in a room right now. Create a lobby and invite friends directly!
-                </p>
-              )}
-            </section>
-
-            <section className="games-card" aria-label="Active game rooms">
-              <div className="games-card-head">
-                <b><Radio size={14} /> Active Rooms</b>
-                <span className="games-muted-pill">{summary?.activeRooms.length ?? 0} open</span>
-              </div>
-              {summary && summary.activeRooms.length > 0 ? (
-                <ul className="games-mini-list">
-                  {summary.activeRooms.map(room => (
-                    <li key={room.id} className="games-mini-row">
-                      <div className="games-mini-copy">
-                        <b>{room.name}</b>
-                        <small>{room.playerCount}/{room.maxPlayers} · {room.arenaName}</small>
-                      </div>
-                      <button
-                        type="button"
-                        className="secondary-button games-xs-btn"
-                        disabled={joiningBusy || room.playerCount >= room.maxPlayers}
-                        onClick={() => void handleJoinRoomId(room.id)}
-                      >
-                        {room.playerCount >= room.maxPlayers ? 'Full' : 'Join'}
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-              ) : (
-                <p className="games-empty-inline">
-                  No open lobbies right now — create a private, friends-only, or public campus room above.
+                  None of your friends are in a live match yet. Invite classmates once your lobby opens.
                 </p>
               )}
             </section>
           </div>
 
-          {/* Personal Quick Telemetry Strip */}
+          {/* Real Personal Manhunt Stats Strip */}
+          {stats && (
+            <section className="games-card" aria-label="Your Manhunt stats">
+              <div className="games-card-head">
+                <b>Your Game Stats</b>
+                <button type="button" className="games-inline-link" onClick={() => setTab('profile')}>
+                  View Details <ChevronRight size={13} />
+                </button>
+              </div>
+              <div className="games-stat-strip">
+                <div className="games-stat-cell">
+                  <b>{stats.gamesPlayed}</b>
+                  <span>Played</span>
+                </div>
+                <div className="games-stat-cell">
+                  <b>{stats.gamesWon}</b>
+                  <span>Wins</span>
+                </div>
+                <div className="games-stat-cell">
+                  <b>{winRate}%</b>
+                  <span>Win Rate</span>
+                </div>
+                <div className="games-stat-cell">
+                  <b>{stats.totalCaptures}</b>
+                  <span>Captures</span>
+                </div>
+              </div>
+            </section>
+          )}
+        </div>
+      ) : tab === 'home' ? (
+        /* LEVEL 1: MULTI-GAME HUB (Shows all games -> tap Real-World Manhunt to enter!) */
+        <div className="games-stack">
+          {/* Current Joined Room Quick Resume Banner */}
+          {summary?.currentRoom && (
+            <section className="games-card games-resume-card" aria-label="Your active room">
+              <div>
+                <span className="games-eyebrow">ACTIVE SESSION</span>
+                <b>{summary.currentRoom.name} ({summary.currentRoom.code})</b>
+                <small>
+                  {summary.currentRoom.playerCount}/{summary.currentRoom.maxPlayers} players · {summary.currentRoom.arenaName}
+                </small>
+              </div>
+              <button
+                type="button"
+                className="games-cta-primary games-small-btn"
+                onClick={() => setActiveRoom(summary.currentRoom ?? null)}
+              >
+                Resume
+              </button>
+            </section>
+          )}
+
+          {/* Pending Room Invites */}
+          {pendingInvites.length > 0 && (
+            <section className="games-section" aria-label="Incoming game invites">
+              <div className="games-section-head">
+                <h3>Friend Invites</h3>
+                <span>{pendingInvites.length} open</span>
+              </div>
+              {pendingInvites.map(inv => (
+                <article key={inv.inviteId} className="games-card games-invite-banner">
+                  <div className="games-invite-banner-copy">
+                    <b>{inv.inviterName} invited you to {inv.roomName}</b>
+                    <small>{inv.arenaName} · Code {inv.roomCode}</small>
+                  </div>
+                  <div className="games-invite-banner-actions">
+                    <button
+                      type="button"
+                      className="games-cta-secondary games-xs-btn"
+                      disabled={respondingInviteId === inv.inviteId}
+                      onClick={() => void handleRespondInvite(inv.inviteId, false)}
+                    >
+                      Decline
+                    </button>
+                    <button
+                      type="button"
+                      className="games-cta-primary games-xs-btn"
+                      disabled={respondingInviteId === inv.inviteId}
+                      onClick={() => void handleRespondInvite(inv.inviteId, true)}
+                    >
+                      Accept
+                    </button>
+                  </div>
+                </article>
+              ))}
+            </section>
+          )}
+
+          {/* Featured Game Entry Banner */}
+          {featured && (
+            <section
+              className="games-manhunt-hero"
+              aria-label="Featured game"
+              onClick={() => handleOpenGameCard(featured.key, featured.status)}
+              style={{ cursor: 'pointer' }}
+            >
+              <div className="games-reticle-bg" aria-hidden="true">
+                <Crosshair size={115} />
+              </div>
+              <div className="games-manhunt-hero-body">
+                <div className="games-featured-top">
+                  <span className="games-badge-live">FEATURED · LIVE</span>
+                  <span className="games-featured-meta">
+                    {featured.minPlayers}–{featured.maxPlayers} players · 3D Map · Play Anywhere
+                  </span>
+                </div>
+                <h2>{featured.title}</h2>
+                <p>{featured.tagline}</p>
+                <div className="games-featured-actions" onClick={e => e.stopPropagation()}>
+                  <button
+                    type="button"
+                    className="games-cta-primary"
+                    onClick={() => handleOpenGameCard(featured.key, featured.status)}
+                  >
+                    <Play size={15} /> Enter {featured.title}
+                  </button>
+                  <button
+                    type="button"
+                    className="games-cta-secondary"
+                    onClick={() => setJoinOpen(v => !v)}
+                  >
+                    <KeyRound size={14} /> Join Code
+                  </button>
+                </div>
+              </div>
+            </section>
+          )}
+
+          {joinOpen && (
+            <form className="games-card games-join-bar" onSubmit={e => void handleJoinByCode(e)}>
+              <input
+                type="text"
+                inputMode="text"
+                autoCapitalize="characters"
+                maxLength={6}
+                placeholder="Enter 6-char room code"
+                value={joinCode}
+                onChange={e => setJoinCode(normalizeRoomCode(e.target.value))}
+              />
+              <button
+                type="submit"
+                className="games-cta-primary games-small-btn"
+                disabled={joiningBusy || !isValidRoomCode(joinCode)}
+              >
+                {joiningBusy ? 'Joining…' : 'Join'}
+              </button>
+            </form>
+          )}
+
+          {/* Multi-Game Library Grid (Expandable for all upcoming CAMPUS games) */}
+          <section className="games-section" aria-label="All CAMPUS Games">
+            <div className="games-section-head">
+              <h3>All Games</h3>
+              <span>{catalogGames.length} titles</span>
+            </div>
+            <div className="games-catalog-grid">
+              {catalogGames.map(game => {
+                const gm = GAME_MANIFEST[game.key]
+                const isLive = game.status === 'live'
+                return (
+                  <button
+                    key={game.key}
+                    type="button"
+                    className={`games-card games-catalog-card ${isLive ? 'live' : ''}`}
+                    style={{ '--gm-accent': gm?.accent ?? '#7c3aed' } as CSSProperties}
+                    onClick={() => handleOpenGameCard(game.key, game.status)}
+                  >
+                    <div className="games-catalog-top">
+                      <span className="games-catalog-tag">{gm?.badge ?? game.category}</span>
+                      {isLive ? (
+                        <span className="games-badge-live">PLAYABLE</span>
+                      ) : (
+                        <span className="games-soon-pill">
+                          <Lock size={11} aria-hidden="true" /> Coming Soon
+                        </span>
+                      )}
+                    </div>
+                    <b>{game.title}</b>
+                    <p>{game.tagline}</p>
+                    <div className="games-catalog-foot">
+                      <small>{game.minPlayers}–{game.maxPlayers} players · GPS {game.supports3d ? '+ 3D Map' : ''}</small>
+                      {isLive && <ChevronRight size={16} />}
+                    </div>
+                  </button>
+                )
+              })}
+            </div>
+          </section>
+
+          {/* Live Active Rooms (100% Real DB Rooms Only) */}
+          <section className="games-card" aria-label="Active open rooms">
+            <div className="games-card-head">
+              <b><Radio size={14} /> Active Rooms</b>
+              <span className="games-muted-pill">{summary?.activeRooms.length ?? 0} open</span>
+            </div>
+            {summary && summary.activeRooms.length > 0 ? (
+              <ul className="games-mini-list">
+                {summary.activeRooms.map(room => (
+                  <li key={room.id} className="games-mini-row">
+                    <div className="games-mini-copy">
+                      <b>{room.name}</b>
+                      <small>{room.playerCount}/{room.maxPlayers} players · {room.arenaName} · Host {room.hostName}</small>
+                    </div>
+                    <button
+                      type="button"
+                      className="games-join-pill"
+                      disabled={joiningBusy || room.playerCount >= room.maxPlayers}
+                      onClick={() => void handleJoinRoomId(room.id)}
+                    >
+                      {room.playerCount >= room.maxPlayers ? 'Full' : 'Join'}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="games-empty-inline">
+                No active rooms right now — open <b>Real-World Manhunt</b> above to start the first room!
+              </p>
+            )}
+          </section>
+
+          {/* Personal Real Stats Overview */}
           {stats && (
             <section className="games-card games-stat-strip" aria-label="Your gaming snapshot">
               <div className="games-stat-cell">
                 <b>{stats.gamesPlayed}</b>
-                <span>Matches</span>
+                <span>Games</span>
               </div>
               <div className="games-stat-cell">
                 <b>{stats.gamesWon}</b>
@@ -565,41 +883,11 @@ export default function GamesShell({
                 <span>Captures</span>
               </div>
               <div className="games-stat-cell">
-                <b>{formatSurvivalDuration(stats.totalSurvivalSec)}</b>
-                <span>Survived</span>
+                <b>{winRate}%</b>
+                <span>Win Rate</span>
               </div>
             </section>
           )}
-
-          {/* Expandable Game Catalog */}
-          <section className="games-section" aria-label="Game modes catalog">
-            <div className="games-section-head">
-              <h3>Platform Modes &amp; Roadmap</h3>
-              <span>Expandable GPS Engine</span>
-            </div>
-            <div className="games-catalog-grid">
-              {upcomingGames.map(game => {
-                const gm = GAME_MANIFEST[game.key]
-                return (
-                  <article
-                    key={game.key}
-                    className="games-card games-catalog-card"
-                    style={{ '--gm-accent': gm?.accent ?? 'var(--brand)' } as CSSProperties}
-                  >
-                    <div className="games-catalog-top">
-                      <span className="games-catalog-tag">{gm?.badge ?? game.category}</span>
-                      <span className="games-soon-pill">
-                        <Lock size={11} aria-hidden="true" /> Upcoming
-                      </span>
-                    </div>
-                    <b>{game.title}</b>
-                    <p>{game.tagline}</p>
-                    <small>{game.minPlayers}–{game.maxPlayers} players · GPS {game.supports3d ? '+ 3D Map' : ''}</small>
-                  </article>
-                )
-              })}
-            </div>
-          </section>
         </div>
       ) : tab === 'arenas' ? (
         <div className="games-stack">
@@ -608,70 +896,118 @@ export default function GamesShell({
               <Globe size={20} />
             </div>
             <div className="games-anywhere-copy">
-              <b>Play Anywhere Mode Enabled</b>
+              <b>Play Anywhere · Interactive 3D Zone Builder</b>
               <p>
-                Drop a play boundary anywhere using GPS or tap any ground below to inspect 3D buildings and safe boundaries before launching your room.
+                Tap the map or snap to your live GPS to pick any real-world play boundary. Save frequent spots or launch a Manhunt room directly from here.
               </p>
             </div>
           </section>
 
-          {selectedArena && (
-            <section className="games-card" aria-label="Interactive 3D play area preview">
-              <div className="games-card-head">
-                <b><MapPin size={14} /> {selectedArena.name} · 3D Map</b>
-                <button
-                  type="button"
-                  className="primary-button games-xs-btn"
-                  onClick={() => setCreateOpen(true)}
-                >
-                  Create Room Here
-                </button>
-              </div>
-              <Suspense fallback={<div className="games-skel games-skel-map" />}>
-                <TacticalMap3D
-                  centerLat={selectedArena.centerLat}
-                  centerLng={selectedArena.centerLng}
-                  boundaryRadiusM={selectedArena.defaultRadiusM}
-                  height={250}
-                  editableCenter
-                  onCenterChange={(lat, lng) => {
-                    setSelectedArena(prev =>
-                      prev
-                        ? { ...prev, id: '', name: 'Custom Selected Pin', locality: 'Custom GPS', centerLat: lat, centerLng: lng, isPreset: false }
-                        : prev,
-                    )
-                  }}
-                  onMapError={msg => notify(msg)}
-                />
-              </Suspense>
-            </section>
-          )}
+          <section className="games-card" aria-label="Interactive 3D play area preview">
+            <div className="games-card-head">
+              <b><MapPin size={14} /> {selectedArena ? selectedArena.name : 'Custom Play Boundary'}</b>
+              <button
+                type="button"
+                className="games-cta-primary games-xs-btn"
+                onClick={() => {
+                  if (!selectedArena) {
+                    setSelectedArena({
+                      id: '',
+                      campusId: null,
+                      name: saveZoneName.trim() || 'Live GPS Play Zone',
+                      locality: 'Play Anywhere',
+                      city: '',
+                      centerLat: mapCenter.lat,
+                      centerLng: mapCenter.lng,
+                      defaultRadiusM: mapRadiusM,
+                      safetyNotes: 'Stay inside pedestrian areas.',
+                      isPreset: false,
+                    })
+                  }
+                  openGameCreateModal('classic')
+                }}
+              >
+                <Plus size={13} /> Host Match Here
+              </button>
+            </div>
 
-          <section className="games-section" aria-label="Curated preset arenas">
+            <Suspense fallback={<div className="games-skel games-skel-map" />}>
+              <TacticalMap3D
+                centerLat={mapCenter.lat}
+                centerLng={mapCenter.lng}
+                boundaryRadiusM={mapRadiusM}
+                height={270}
+                editableCenter
+                onCenterChange={(lat, lng) => {
+                  setSelectedArena(null)
+                  setMapCenter({ lat, lng })
+                }}
+                onMapError={msg => notify(msg)}
+              />
+            </Suspense>
+
+            <label className="games-field" style={{ marginTop: 10 }}>
+              <span>Zone Radius ({mapRadiusM} m)</span>
+              <input
+                type="range"
+                min={150}
+                max={3000}
+                step={50}
+                value={mapRadiusM}
+                onChange={e => setMapRadiusM(Number(e.target.value))}
+              />
+            </label>
+
+            <form className="games-join-bar" style={{ marginTop: 8 }} onSubmit={e => void handleSaveCustomArena(e)}>
+              <input
+                type="text"
+                maxLength={60}
+                placeholder="Save this location (e.g. Main Lawn)"
+                value={saveZoneName}
+                onChange={e => setSaveZoneName(e.target.value)}
+              />
+              <button
+                type="submit"
+                className="games-cta-secondary games-small-btn"
+                disabled={savingZone || saveZoneName.trim().length < 2}
+              >
+                <BookmarkPlus size={14} /> {savingZone ? 'Saving…' : 'Save Zone'}
+              </button>
+            </form>
+          </section>
+
+          <section className="games-section" aria-label="Saved play zones">
             <div className="games-section-head">
-              <h3>Curated Starter Play Areas</h3>
-              <span>{summary?.arenas.length ?? 0} presets</span>
+              <h3>Saved Play Zones</h3>
+              <span>{summary?.arenas.length ?? 0} saved</span>
             </div>
-            <div className="games-arena-list">
-              {(summary?.arenas ?? []).map(arena => {
-                const active = selectedArena?.id === arena.id
-                return (
-                  <button
-                    key={arena.id}
-                    type="button"
-                    className={`games-card games-arena-card ${active ? 'selected' : ''}`}
-                    onClick={() => setSelectedArena(arena)}
-                  >
-                    <div className="games-arena-head">
-                      <b>{arena.name}</b>
-                      <span>{arena.defaultRadiusM}m radius</span>
-                    </div>
-                    <small>{arena.locality ? `${arena.locality} · ` : ''}{arena.city}</small>
-                    <p>{arena.safetyNotes}</p>
-                  </button>
-                )
-              })}
-            </div>
+            {summary && summary.arenas.length > 0 ? (
+              <div className="games-arena-list">
+                {summary.arenas.map(arena => {
+                  const active = selectedArena?.id === arena.id
+                  return (
+                    <button
+                      key={arena.id}
+                      type="button"
+                      className={`games-card games-arena-card ${active ? 'selected' : ''}`}
+                      onClick={() => setSelectedArena(arena)}
+                    >
+                      <div className="games-arena-head">
+                        <b>{arena.name}</b>
+                        <span>{arena.defaultRadiusM}m radius</span>
+                      </div>
+                      <p>{arena.safetyNotes}</p>
+                    </button>
+                  )
+                })}
+              </div>
+            ) : (
+              <div className="games-card">
+                <p className="games-empty-inline">
+                  No saved custom zones yet. Drop a pin on the 3D map above to save your favorite park or campus ground!
+                </p>
+              </div>
+            )}
           </section>
         </div>
       ) : tab === 'leaderboards' ? (
@@ -699,15 +1035,15 @@ export default function GamesShell({
             <div className="games-card games-error-card" role="alert">
               <b>Leaderboard unavailable</b>
               <p>{lbError}</p>
-              <button type="button" className="secondary-button" onClick={() => void loadLeaderboard(lbScope)}>
+              <button type="button" className="games-cta-secondary" onClick={() => void loadLeaderboard(lbScope)}>
                 Retry
               </button>
             </div>
           ) : lbRows.length === 0 ? (
             <div className="games-card games-empty-inline-card">
               <Trophy size={24} />
-              <b>No ranked players yet in {LEADERBOARD_SCOPES.find(s => s.key === lbScope)?.label}</b>
-              <p>Complete your first live Manhunt match once multiplayer launches in Phase 2–4 to claim Rank #1.</p>
+              <b>No players ranked yet</b>
+              <p>Complete your first live match in {LEADERBOARD_SCOPES.find(s => s.key === lbScope)?.label} to claim Rank #1.</p>
             </div>
           ) : (
             <div className="games-lb-list">
@@ -718,11 +1054,16 @@ export default function GamesShell({
                   className={`games-card games-lb-row ${row.userId === identity.id ? 'me' : ''}`}
                   onClick={() => onOpenProfile(row.userId)}
                 >
-                  <span className="games-lb-rank">#{row.rankPosition}</span>
+                  <span className={`games-lb-rank rank-${row.rankPosition}`}>#{row.rankPosition}</span>
+                  {row.avatarUrl ? (
+                    <img src={row.avatarUrl} alt={row.displayName} className="games-avatar-img" />
+                  ) : (
+                    <span className="games-avatar-fallback">{db.initialsFor(row.displayName)}</span>
+                  )}
                   <div className="games-lb-info">
                     <b>{row.displayName}{row.userId === identity.id ? ' (You)' : ''}</b>
                     <small>
-                      LVL {row.level} · {row.gamesWon}W / {row.gamesPlayed}P
+                      LVL {row.level} · {row.gamesWon} Wins / {row.gamesPlayed} Games
                       {row.collegeShortName ? ` · ${row.collegeShortName}` : ''}
                     </small>
                   </div>
@@ -733,15 +1074,18 @@ export default function GamesShell({
           )}
         </div>
       ) : (
-        /* Player Gaming Profile & Achievements */
+        /* Player Gaming Profile, Real Stats & Real Match History */
         <div className="games-stack">
           <section className="games-card games-xp-card" aria-label="Level and XP">
             <div className="games-xp-top">
-              <div>
-                <b>{identity.name}</b>
-                <span>@{identity.username} · Level {xpProg.level}</span>
+              <div className="games-profile-id-row">
+                <span className="games-avatar-fallback lg">{identity.initials}</span>
+                <div>
+                  <b>{identity.name}</b>
+                  <span>@{identity.username} · Level {xpProg.level}</span>
+                </div>
               </div>
-              <span className="games-xp-total">{stats?.xp ?? 0} Total XP</span>
+              <span className="games-xp-total">{stats?.xp ?? 0} XP</span>
             </div>
             <div className="games-xp-track" role="progressbar" aria-valuemin={0} aria-valuemax={xpProg.needed} aria-valuenow={xpProg.current}>
               <span style={{ width: `${Math.round(xpProg.ratio * 100)}%` }} />
@@ -751,13 +1095,13 @@ export default function GamesShell({
 
           <section className="games-stats-grid" aria-label="Detailed game statistics">
             <div className="games-card games-stat-box"><b>{stats?.gamesPlayed ?? 0}</b><span>Games Played</span></div>
-            <div className="games-card games-stat-box"><b>{stats?.gamesWon ?? 0}</b><span>Games Won</span></div>
+            <div className="games-card games-stat-box"><b>{stats?.gamesWon ?? 0}</b><span>Wins</span></div>
+            <div className="games-card games-stat-box"><b>{stats?.totalCaptures ?? 0}</b><span>Captures</span></div>
+            <div className="games-card games-stat-box"><b>{stats?.totalEscapes ?? 0}</b><span>Escapes</span></div>
             <div className="games-card games-stat-box"><b>{stats?.hunterWins ?? 0}</b><span>Hunter Wins</span></div>
             <div className="games-card games-stat-box"><b>{stats?.runnerWins ?? 0}</b><span>Runner Wins</span></div>
-            <div className="games-card games-stat-box"><b>{stats?.totalCaptures ?? 0}</b><span>Total Captures</span></div>
-            <div className="games-card games-stat-box"><b>{stats?.totalEscapes ?? 0}</b><span>Total Escapes</span></div>
             <div className="games-card games-stat-box"><b>{stats?.objectivesCompleted ?? 0}</b><span>Objectives</span></div>
-            <div className="games-card games-stat-box"><b>{formatSurvivalDuration(stats?.totalSurvivalSec ?? 0)}</b><span>Survival Time</span></div>
+            <div className="games-card games-stat-box"><b>{formatSurvivalDuration(stats?.totalSurvivalSec ?? 0)}</b><span>Survived</span></div>
           </section>
 
           <section className="games-section" aria-label="Game achievements">
@@ -788,7 +1132,7 @@ export default function GamesShell({
 
           <section className="games-card" aria-label="Recent matches">
             <div className="games-card-head">
-              <b>Recent Match History</b>
+              <b>Match History</b>
               <span className="games-muted-pill">{summary?.recentMatches.length ?? 0}</span>
             </div>
             {summary && summary.recentMatches.length > 0 ? (
@@ -797,12 +1141,9 @@ export default function GamesShell({
                   <li key={m.matchId} className="games-mini-row">
                     <div className="games-mini-copy">
                       <b>
-                        {m.arenaName} ·{' '}
-                        <span className={`games-role-tag ${m.role}`}>{m.role}</span>
+                        {m.arenaName} · <span className={`games-role-tag ${m.role}`}>{m.role}</span>
                       </b>
-                      <small>
-                        {m.won ? 'Victory' : 'Completed'} · {db.relativeTime(m.endedAt)}
-                      </small>
+                      <small>{m.won ? 'Victory' : 'Completed'} · {db.relativeTime(m.endedAt)}</small>
                     </div>
                     <span className="games-lb-xp">+{m.xpEarned} XP</span>
                   </li>
@@ -810,7 +1151,7 @@ export default function GamesShell({
               </ul>
             ) : (
               <p className="games-empty-inline">
-                No completed matches yet. Every played Manhunt match and scoreboard breakdown will appear here.
+                No completed matches yet. Every finished Manhunt match and XP reward will be recorded here automatically.
               </p>
             )}
           </section>
@@ -821,10 +1162,12 @@ export default function GamesShell({
         <CreateRoomModal
           arenas={summary?.arenas ?? []}
           defaultArena={selectedArena}
+          initialMode={createInitialMode}
           onClose={() => setCreateOpen(false)}
           onCreated={room => {
             setCreateOpen(false)
             setActiveRoom(room)
+            setSelectedGameKey(room.gameKey || 'manhunt')
             setTab('home')
             notify(`Room "${room.name}" ready — code ${room.code}`)
           }}
