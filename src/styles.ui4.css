@@ -1762,145 +1762,166 @@ textarea:disabled {
 .pulse-head { display: flex; align-items: center; justify-content: space-between; gap: 8px }
 .pulse-feed-banner {
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
-  padding: 4px 2px 2px;
+  padding: 2px 2px 0;
 }
 .pulse-feed-banner-copy { min-width: 0 }
 .pulse-feed-h1 {
-  margin: 0; font-size: 26px; font-weight: 850; letter-spacing: -.6px; line-height: 1.12;
+  margin: 0; font-size: 24px; font-weight: 800; letter-spacing: -.03em; line-height: 1.15;
   color: var(--ink-strong);
 }
 .pulse-feed-sub {
-  margin: 4px 0 0; font-size: 13.5px; color: var(--ink-secondary); line-height: 1.35;
+  margin: 3px 0 0; font-size: 13px; color: var(--ink-secondary); line-height: 1.35;
 }
 .pulse-feed-banner-actions { display: flex; align-items: center; gap: 8px; flex: none }
-.pulse-banner-art {
-  width: 58px; height: 42px; border-radius: 16px;
-  background: var(--brand-soft);
-  display: inline-flex; align-items: flex-end; justify-content: center; gap: 5px;
-  padding: 8px 10px;
-}
-.pulse-banner-art span {
-  width: 7px; border-radius: 999px;
-  background: linear-gradient(180deg, var(--brand), #a78bfa);
-}
-.pulse-banner-art span:nth-child(1) { height: 12px; opacity: .55 }
-.pulse-banner-art span:nth-child(2) { height: 19px; opacity: .8 }
-.pulse-banner-art span:nth-child(3) { height: 26px }
-@media (max-width: 400px) { .pulse-banner-art { display: none } }
 
-/* ---- horizontal filter pill strip (matches social feed header) ---- */
+/* ---- minimal horizontal filter tabs (high-contrast monochrome active state) ---- */
 .pulse-filter-bar {
-  display: flex; align-items: center; gap: 8px;
+  display: flex; align-items: center; gap: 7px;
   overflow-x: auto; scrollbar-width: none;
-  margin: -6px -4px 0; padding: 4px;
+  margin: -8px -4px 0; padding: 4px;
 }
 .pulse-filter-bar::-webkit-scrollbar { display: none }
 .pulse-filter-pill {
   flex: none;
   display: inline-flex; align-items: center; gap: 6px;
-  min-height: 38px; padding: 7px 14px; border-radius: 999px;
+  min-height: 36px; padding: 6px 13px; border-radius: 999px;
   border: 1px solid var(--line); background: var(--surface);
-  color: var(--ink); font-size: 13px; font-weight: 600;
+  color: var(--ink-secondary); font-size: 13px; font-weight: 600;
   cursor: pointer; touch-action: manipulation; -webkit-tap-highlight-color: transparent;
   transition: transform .1s ease, background-color .15s ease, border-color .15s ease, color .15s ease;
 }
 .pulse-filter-pill:active { transform: scale(.96) }
 .pulse-filter-pill.on {
-  background: var(--brand-soft); border-color: color-mix(in srgb, var(--brand) 36%, transparent);
-  color: var(--brand-ink); font-weight: 700;
+  background: var(--ink-strong); border-color: var(--ink-strong);
+  color: var(--surface); font-weight: 650;
 }
 .pulse-filter-pill svg { flex: none }
 .pulse-filter-badge {
   display: inline-flex; align-items: center; justify-content: center;
-  min-width: 18px; height: 18px; padding: 0 5px; border-radius: 999px;
-  font-size: 11px; font-weight: 800; line-height: 1;
-  background: var(--brand); color: #fff;
+  min-width: 17px; height: 17px; padding: 0 5px; border-radius: 999px;
+  font-size: 10.5px; font-weight: 700; line-height: 1; font-variant-numeric: tabular-nums;
+  background: var(--brand-soft); color: var(--brand-ink);
 }
-.pulse-filter-badge.subtle { background: var(--surface-raised); color: var(--ink-secondary) }
+.pulse-filter-pill.on .pulse-filter-badge {
+  background: rgba(255, 255, 255, .2); color: var(--surface);
+}
+.pulse-filter-badge.subtle { background: var(--soft); color: var(--ink-secondary) }
+.pulse-filter-pill.on .pulse-filter-badge.subtle { background: rgba(255, 255, 255, .18); color: var(--surface) }
 
-/* ---- social feed card layout ---- */
-.pulse-feed-stream { display: flex; flex-direction: column; gap: 14px }
+/* ---- editorial social feed card layout ---- */
+.pulse-feed-stream { display: flex; flex-direction: column; gap: 12px }
 .pulse-feed-card {
-  border-radius: 20px; padding: 16px; gap: 12px;
-  box-shadow: 0 2px 12px rgba(20, 30, 60, .04);
+  border-radius: 16px; padding: 16px; gap: 12px;
+  border: 1px solid var(--line);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, .03), 0 4px 16px rgba(15, 23, 42, .03);
 }
 .pulse-social-meta { display: flex; align-items: center; gap: 10px }
 .pulse-social-avatar {
-  width: 34px; height: 34px; border-radius: 999px; flex: none;
+  width: 30px; height: 30px; border-radius: 9px; flex: none;
   display: inline-flex; align-items: center; justify-content: center;
-  font-size: 16px; background: var(--brand-soft); color: var(--brand-ink);
+  background: var(--soft); border: 1px solid var(--line); color: var(--ink-secondary);
 }
-.pulse-social-avatar.subtle { background: var(--surface-raised) }
 .pulse-social-who { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px }
-.pulse-social-who b { font-size: 13.5px; font-weight: 700; color: var(--ink-strong) }
-.pulse-social-who span { font-size: 11.5px; color: var(--ink-secondary) }
+.pulse-social-who b { font-size: 13px; font-weight: 650; color: var(--ink-strong) }
+.pulse-social-who span { font-size: 11.5px; color: var(--ink-secondary); font-variant-numeric: tabular-nums }
 .pulse-feed-xp {
-  font-size: 11px; font-weight: 800; color: var(--brand-ink);
-  background: var(--brand-soft); padding: 4px 9px; border-radius: 999px; flex: none;
+  font-size: 11.5px; font-weight: 650; color: var(--ink-secondary);
+  font-variant-numeric: tabular-nums; flex: none;
 }
-.pulse-feed-question { font-size: 16.5px; font-weight: 750; line-height: 1.32; margin: 0 }
-.pulse-feed-option { min-height: 46px; border-radius: 13px; background: var(--surface-raised); border-color: var(--line) }
+.pulse-feed-question { font-size: 16.5px; font-weight: 700; letter-spacing: -.015em; line-height: 1.32; margin: 0; color: var(--ink-strong) }
+.pulse-feed-option { min-height: 46px; border-radius: 12px; background: var(--surface); border: 1px solid var(--line-strong) }
 .pulse-feed-foot {
   display: flex; align-items: center; justify-content: space-between; gap: 10px;
   padding-top: 2px;
 }
 .pulse-feed-foot-meta {
   display: inline-flex; align-items: center; gap: 5px;
-  font-size: 12px; color: var(--ink-secondary);
+  font-size: 12px; color: var(--ink-secondary); font-variant-numeric: tabular-nums;
 }
 .pulse-feed-voted-pill {
   display: inline-flex; align-items: center; gap: 4px;
-  font-size: 12px; font-weight: 700; color: var(--brand-ink);
-  background: var(--brand-soft); padding: 5px 11px; border-radius: 999px;
+  font-size: 12px; font-weight: 650; color: var(--brand-ink);
 }
 .pulse-skip-inline {
   background: transparent; border: none; padding: 6px 2px;
-  font-size: 12.5px; font-weight: 600; color: var(--brand-ink);
+  font-size: 12.5px; font-weight: 600; color: var(--ink-secondary);
   cursor: pointer; min-height: 36px;
 }
-.pulse-feed-cta {
-  display: inline-flex; align-items: center; gap: 5px;
-  min-height: 38px; padding: 0 14px; border-radius: 999px;
-  border: none; color: #fff; font-size: 12.5px; font-weight: 700;
-  cursor: pointer; box-shadow: 0 3px 10px rgba(95, 76, 240, .2);
+.pulse-skip-inline:hover { color: var(--ink-strong) }
+
+/* ---- editorial quiz row card (Feed) ---- */
+.pulse-quiz-rowcard { padding: 14px 15px }
+.pulse-quiz-row-main {
+  display: flex; align-items: center; gap: 12px; cursor: pointer;
+  touch-action: manipulation; -webkit-tap-highlight-color: transparent;
 }
-.pulse-feed-cta:active { transform: scale(.96) }
+.pulse-quiz-thumb {
+  width: 50px; height: 50px; border-radius: 13px; flex: none;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 24px; box-shadow: inset 0 1px 0 rgba(255, 255, 255, .25);
+}
+.pulse-quiz-row-copy { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px }
+.pulse-quiz-row-kicker { font-size: 11px; font-weight: 650; color: var(--ink-secondary); letter-spacing: .01em }
+.pulse-quiz-rowcard .pulse-feed-question { font-size: 15px; font-weight: 700; line-height: 1.28 }
+.pulse-quiz-row-meta { font-size: 12px; color: var(--ink-secondary); font-variant-numeric: tabular-nums }
+.pulse-quiz-startbtn {
+  flex: none; min-height: 36px; padding: 0 15px; border-radius: 999px;
+  border: none; background: var(--ink-strong); color: var(--surface);
+  font-size: 12.5px; font-weight: 650; cursor: pointer;
+  transition: transform .1s ease, opacity .15s ease;
+}
+.pulse-quiz-startbtn:active { transform: scale(.96); opacity: .88 }
 .pulse-feed-more {
   align-self: center;
   display: inline-flex; align-items: center; gap: 6px;
-  min-height: 40px; padding: 0 16px; border-radius: 999px;
+  min-height: 38px; padding: 0 15px; border-radius: 999px;
   background: var(--surface); border: 1px solid var(--line);
-  color: var(--brand-ink); font-size: 13px; font-weight: 700; cursor: pointer;
+  color: var(--ink-strong); font-size: 12.5px; font-weight: 650; cursor: pointer;
 }
+
+/* ---- statement hairline footer & live swipe stamp ---- */
+.pulse-feed-reactions {
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+  align-items: center;
+}
+.pulse-takes-link { margin-left: auto }
+.pulse-swipe-stamp {
+  font-size: 11px; font-weight: 750; letter-spacing: .04em; text-transform: uppercase;
+  padding: 4px 10px; border-radius: 999px;
+}
+.pulse-swipe-stamp.same { background: var(--good-bg); color: var(--good); border: 1px solid var(--good-line) }
+.pulse-swipe-stamp.nope { background: var(--pink-soft); color: var(--pink-ink); border: 1px solid var(--danger-line) }
 
 /* ---- reference-style poll result bar pills ---- */
 .pulse-feed-poll-row {
   position: relative; display: flex; align-items: center; justify-content: space-between; gap: 10px;
-  padding: 11px 13px; border-radius: 13px; overflow: hidden;
-  background: var(--surface-raised); border: 1px solid var(--line);
+  padding: 11px 13px; border-radius: 12px; overflow: hidden;
+  background: var(--soft); border: 1px solid var(--line);
 }
 .pulse-feed-poll-row.mine {
-  border-color: color-mix(in srgb, var(--brand) 42%, transparent);
+  border-color: color-mix(in srgb, var(--brand) 38%, transparent);
+  background: var(--surface);
 }
 .pulse-feed-poll-fill {
   position: absolute; left: 0; top: 0; bottom: 0; width: var(--pct, 0%);
-  background: color-mix(in srgb, var(--brand) 14%, transparent);
-  border-radius: 12px;
+  background: rgba(98, 114, 152, .1);
+  border-radius: 11px;
   transition: width .55s var(--ease-out, ease-out);
   pointer-events: none;
 }
 .pulse-feed-poll-row.mine .pulse-feed-poll-fill {
-  background: color-mix(in srgb, var(--brand) 22%, transparent);
+  background: color-mix(in srgb, var(--brand) 16%, transparent);
 }
 .pulse-feed-poll-label, .pulse-feed-poll-pct { position: relative; z-index: 1 }
 .pulse-feed-poll-label {
   display: inline-flex; align-items: center; gap: 7px; min-width: 0;
-  font-size: 14px; font-weight: 600; color: var(--ink-strong);
+  font-size: 13.5px; font-weight: 600; color: var(--ink-strong);
 }
 .pulse-feed-poll-row.mine .pulse-feed-poll-label { color: var(--brand-ink); font-weight: 700 }
 .pulse-feed-poll-check { color: var(--brand-ink); flex: none }
 .pulse-feed-poll-pct {
-  font-size: 13.5px; font-weight: 750; color: var(--ink-strong);
+  font-size: 13px; font-weight: 700; color: var(--ink-strong);
   font-variant-numeric: tabular-nums; flex: none;
 }
 .pulse-gear {
@@ -2153,10 +2174,10 @@ textarea:disabled {
 }
 .pulse-quiz .pulse-option:active:not(:disabled) { transform: scale(.975) }
 .pulse-option-key {
-  flex: none; width: 28px; height: 28px; border-radius: 999px;
+  flex: none; width: 26px; height: 26px; border-radius: 8px;
   display: inline-flex; align-items: center; justify-content: center;
-  font-size: 12px; font-weight: 800;
-  background: var(--surface-raised); border: 1px solid var(--line-strong);
+  font-size: 11.5px; font-weight: 750; font-variant-numeric: tabular-nums;
+  background: var(--soft); border: 1px solid var(--line-strong);
   color: var(--ink-secondary);
   transition: background-color .14s ease, color .14s ease, border-color .14s ease;
 }
@@ -2264,9 +2285,9 @@ textarea:disabled {
 }
 .pulse-xp-toast {
   display: inline-flex; align-items: center; gap: 5px;
-  margin-top: 4px; padding: 4px 11px; border-radius: 999px;
-  font-size: 12px; font-weight: 800; color: #1b2238;
-  background: #fde047; box-shadow: 0 3px 12px rgba(0, 0, 0, .2);
+  margin-top: 6px; padding: 5px 12px; border-radius: 999px;
+  font-size: 11.5px; font-weight: 700; color: var(--ink-strong);
+  background: rgba(255, 255, 255, .94); box-shadow: 0 2px 10px rgba(15, 23, 42, .14);
 }
 .pulse-xp-toast.subtle {
   background: rgba(255, 255, 255, .2); color: #fff; font-weight: 650; box-shadow: none;

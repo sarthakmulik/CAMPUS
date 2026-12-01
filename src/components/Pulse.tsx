@@ -1047,10 +1047,10 @@ export default function Pulse({ identity, configured, isMember, requireAuth, not
   ) : daily ? (
     <article className={`pulse-card pulse-feed-card pulse-daily ${daily.status === 'closed' ? 'closed' : ''} ${justVoted ? 'confirmed' : ''}`}>
       <div className="pulse-social-meta">
-        <span className="pulse-social-avatar" aria-hidden="true">⚡</span>
+        <span className="pulse-social-avatar subtle" aria-hidden="true"><BarChart3 size={15} /></span>
         <div className="pulse-social-who">
-          <b>Campus Pulse</b>
-          <span>{endsLabel(daily.endsAt)} · {topicMeta(daily.category).label}</span>
+          <b>Daily Poll · {topicMeta(daily.category).label}</b>
+          <span>{endsLabel(daily.endsAt)}</span>
         </div>
         {engagement && engagement.dailyPointsReward > 0 && daily.myVote === null && daily.status !== 'closed' && (
           <span className="pulse-feed-xp">+{engagement.dailyPointsReward} pts</span>
@@ -1077,10 +1077,10 @@ export default function Pulse({ identity, configured, isMember, requireAuth, not
             <span className="pulse-feed-foot-meta">
               <Users size={13} aria-hidden="true" />
               {daily.responsesTotal} vote{daily.responsesTotal === 1 ? '' : 's'}
-              {daily.responsesTotal < daily.minSample ? ` · unlocks at ${daily.minSample}` : ''}
+              {daily.responsesTotal < daily.minSample ? ` · results at ${daily.minSample}` : ''}
             </span>
             <button className="pulse-skip-inline" disabled={pending} onClick={() => void skipDaily()}>
-              Skip today
+              Skip
             </button>
           </div>
         </>
@@ -1103,6 +1103,7 @@ export default function Pulse({ identity, configured, isMember, requireAuth, not
     </article>
   ) : null
 
+  const dragDx = drag && topCard && drag.id === topCard.id ? drag.dx : 0
   const swipeDeckCard = loading ? (
     <span className="pulse-skel" style={{ width: '100%', height: 112 }} />
   ) : sectionErrors.deck ? (
@@ -1133,21 +1134,27 @@ export default function Pulse({ identity, configured, isMember, requireAuth, not
         onPointerCancel={e => onCardPointerUp(e, topCard)}
       >
         <div className="pulse-social-meta">
-          <span className="pulse-social-avatar subtle" aria-hidden="true">💬</span>
+          <span className="pulse-social-avatar subtle" aria-hidden="true"><MessageSquareHeart size={15} /></span>
           <div className="pulse-social-who">
             <b>Am I the Only One?</b>
-            <span>Anonymous · {deckRemaining} of {statements.length} left</span>
+            <span>Anonymous · {deckRemaining} of {statements.length}</span>
           </div>
-          <button
-            className="pulse-report"
-            onClick={() => setReportTarget({ statementId: topCard.id, text: topCard.text })}
-            aria-label="Report this statement"
-          >
-            <Flag size={15} />
-          </button>
+          {Math.abs(dragDx) > 20 ? (
+            <span className={`pulse-swipe-stamp ${dragDx > 0 ? 'same' : 'nope'}`}>
+              {dragDx > 0 ? 'Same' : 'Not me'}
+            </span>
+          ) : (
+            <button
+              className="pulse-report"
+              onClick={() => setReportTarget({ statementId: topCard.id, text: topCard.text })}
+              aria-label="Report this statement"
+            >
+              <Flag size={15} />
+            </button>
+          )}
         </div>
         <p className="pulse-statement-text">“{topCard.text}”</p>
-        <div className="pulse-reactions">
+        <div className="pulse-reactions pulse-feed-reactions">
           {PULSE_REACTIONS.map((r, i) => (
             <button
               key={i}
@@ -1160,12 +1167,9 @@ export default function Pulse({ identity, configured, isMember, requireAuth, not
               <span className="sr-only">{r.label}</span>
             </button>
           ))}
-        </div>
-        <div className="pulse-feed-foot">
-          <span className="pulse-feed-foot-meta">Swipe → same · ← not me</span>
           {reactedCards.length > 0 && feedTab === 'feed' && (
-            <button type="button" className="pulse-skip-inline" onClick={() => setFeedTab('takes')}>
-              Your takes ({reactedCards.length}) →
+            <button type="button" className="pulse-skip-inline pulse-takes-link" onClick={() => setFeedTab('takes')}>
+              Your takes ({reactedCards.length})
             </button>
           )}
         </div>
@@ -1187,31 +1191,29 @@ export default function Pulse({ identity, configured, isMember, requireAuth, not
     return (
       <article
         key={quiz.id}
-        className="pulse-card pulse-feed-card pulse-quiz-feedcard"
+        className="pulse-card pulse-feed-card pulse-quiz-rowcard"
         style={{ '--pt-ring': theme.ring } as CSSProperties}
       >
-        <div className="pulse-social-meta">
-          <span className="pulse-social-avatar" style={{ background: theme.grad, color: '#fff' }} aria-hidden="true">
+        <div className="pulse-quiz-row-main" onClick={() => void startQuiz(quiz)}>
+          <span className="pulse-quiz-thumb" style={{ background: theme.grad }} aria-hidden="true">
             {meta.emoji}
           </span>
-          <div className="pulse-social-who">
-            <b>Campus Quiz · {meta.label}</b>
-            <span>{quiz.questions.length} quick picks · {quizDurationLabel(quiz.questions.length)}</span>
+          <div className="pulse-quiz-row-copy">
+            <span className="pulse-quiz-row-kicker">
+              {meta.label}{rq.pickedForYou ? ' · Recommended' : ''}
+            </span>
+            <h3 className="pulse-question pulse-feed-question">{quiz.title}</h3>
+            <span className="pulse-quiz-row-meta">
+              {quiz.questions.length} questions · {quizDurationLabel(quiz.questions.length)}
+              {reward > 0 ? ` · +${reward} pts` : ''}
+            </span>
           </div>
-          {reward > 0 && <span className="pulse-feed-xp">+{reward} pts</span>}
-        </div>
-        <h3 className="pulse-question pulse-feed-question">{quiz.title}</h3>
-        <div className="pulse-feed-foot">
-          <span className="pulse-feed-foot-meta">
-            {rq.pickedForYou ? '✦ Picked for you' : 'Reveal your campus archetype'}
-          </span>
           <button
             type="button"
-            className="pulse-feed-cta"
-            style={{ background: theme.grad }}
-            onClick={() => void startQuiz(quiz)}
+            className="pulse-quiz-startbtn"
+            onClick={e => { e.stopPropagation(); void startQuiz(quiz) }}
           >
-            Play quiz <ArrowRight size={13} aria-hidden="true" />
+            Start
           </button>
         </div>
       </article>
@@ -1233,15 +1235,13 @@ export default function Pulse({ identity, configured, isMember, requireAuth, not
           <span className="pulse-result-emoji" aria-hidden="true">{outcome.emoji}</span>
           <p className="pulse-result-label">{outcome.label}</p>
           {outcome.offlineQueued ? (
-            <span className="pulse-xp-toast subtle"><CloudOff size={12} aria-hidden="true" /> Saved offline · Syncs on reconnect</span>
+            <span className="pulse-xp-toast subtle"><CloudOff size={12} aria-hidden="true" /> Saved offline · syncs online</span>
           ) : typeof outcome.pointsAwarded === 'number' && outcome.pointsAwarded > 0 ? (
-            <span className="pulse-xp-toast">+{outcome.pointsAwarded} Leaderboard pts earned · Auto-saved</span>
+            <span className="pulse-xp-toast"><Check size={12} aria-hidden="true" /> Saved · +{outcome.pointsAwarded} pts earned</span>
           ) : outcome.isSavedReview ? (
             <span className="pulse-xp-toast subtle"><CheckCircle2 size={12} aria-hidden="true" /> Saved result</span>
-          ) : outcome.firstAttempt === false ? (
-            <span className="pulse-xp-toast subtle"><CheckCircle2 size={12} aria-hidden="true" /> Auto-saved · Pts already claimed</span>
           ) : (
-            <span className="pulse-xp-toast subtle"><CheckCircle2 size={12} aria-hidden="true" /> Auto-saved to Completed</span>
+            <span className="pulse-xp-toast subtle"><CheckCircle2 size={12} aria-hidden="true" /> Saved to Completed</span>
           )}
         </div>
         <p className="pulse-result-blurb">{outcome.blurb}</p>
@@ -1352,19 +1352,16 @@ export default function Pulse({ identity, configured, isMember, requireAuth, not
       <header className="pulse-feed-banner">
         <div className="pulse-feed-banner-copy">
           <h1 className="pulse-feed-h1">Campus Pulse</h1>
-          <p className="pulse-feed-sub">Share your opinion. See what campus thinks!</p>
+          <p className="pulse-feed-sub">Daily polls, quick quizzes & campus takes</p>
         </div>
         <div className="pulse-feed-banner-actions">
-          <div className="pulse-banner-art" aria-hidden="true">
-            <span /><span /><span />
-          </div>
           <button
             className="pulse-gear"
             onClick={() => setSettingsOpen(true)}
             aria-label="Your interests and personalization settings"
             title="Topics & Preferences"
           >
-            <Settings size={18} />
+            <Settings size={17} />
           </button>
         </div>
       </header>
