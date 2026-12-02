@@ -129,7 +129,10 @@ export default function TacticalMap3D({
 }: Props) {
   const containerRef = useRef<HTMLDivElement | null>(null)
   const mapRef = useRef<maplibregl.Map | null>(null)
-  const domMarkersRef = useRef<maplibregl.Marker[]>([])
+  const markerRegistryRef = useRef<
+    Map<string, { marker: maplibregl.Marker; el: HTMLElement; sig: string }>
+  >(new Map())
+  const userInteractingUntilRef = useRef<number>(0)
   const centerMarkerRef = useRef<maplibregl.Marker | null>(null)
   const switchedFallbackRef = useRef(false)
   const styleReadyRef = useRef(false)
@@ -364,16 +367,32 @@ export default function TacticalMap3D({
     })
 
     map.on('click', (ev: maplibregl.MapMouseEvent) => {
-      if (!editableCenter || !onCenterChange) return
-      onCenterChange(
+      if (!editableCenter || !onCenterChangeRef.current) return
+      onCenterChangeRef.current(
         Number(ev.lngLat.lat.toFixed(6)),
         Number(ev.lngLat.lng.toFixed(6)),
       )
     })
 
+    const pauseFollow = () => {
+      userInteractingUntilRef.current = Date.now() + 5500
+    }
+    map.on('dragstart', pauseFollow)
+    map.on('zoomstart', pauseFollow)
+    map.on('pitchstart', pauseFollow)
+
+    const ro =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => {
+            map?.resize()
+          })
+        : null
+    ro?.observe(el)
+
     return () => {
-      domMarkersRef.current.forEach(m => m.remove())
-      domMarkersRef.current = []
+      ro?.disconnect()
+      markerRegistryRef.current.forEach(entry => entry.marker.remove())
+      markerRegistryRef.current.clear()
       centerMarkerRef.current?.remove()
       centerMarkerRef.current = null
       map?.remove()
@@ -398,16 +417,21 @@ export default function TacticalMap3D({
     map.easeTo({ pitch: is3d ? 50 : 0, duration: 350 })
   }, [is3d])
 
-  // Keep camera framed cleanly when center moves in picker mode
+  // Keep camera framed cleanly when center moves (respecting manual pan gestures)
   useEffect(() => {
     const map = mapRef.current
     if (!map) return
-    if (followSelf && selfFix) {
-      map.easeTo({
-        center: [selfFix.lng, selfFix.lat],
-        bearing: selfFix.headingDeg ?? map.getBearing(),
-        duration: 450,
-      })
+    if (followSelf && selfFix && Date.now() > userInteractingUntilRef.current) {
+      const cur = map.getCenter()
+      const distLat = Math.abs(cur.lat - selfFix.lat)
+      const distLng = Math.abs(cur.lng - selfFix.lng)
+      if (distLat > 0.000012 || distLng > 0.000012) {
+        map.easeTo({
+          center: [selfFix.lng, selfFix.lat],
+          bearing: selfFix.headingDeg ?? map.getBearing(),
+          duration: 500,
+        })
+      }
       return
     }
     if (editableCenter) {
@@ -448,56 +472,101 @@ export default function TacticalMap3D({
     }
   }, [editableCenter, centerLat, centerLng])
 
-  // Sync live player, self, objective, and clue markers cleanly
+  // Sync persistent live player, self, objective, and clue markers smoothly in place
   useEffect(() => {
     const map = mapRef.current
     if (!map) return
-    domMarkersRef.current.forEach(m => m.remove())
-    const nextMarkers: maplibregl.Marker[] = []
+    const registry = markerRegistryRef.current
+    const seen = new Set<string>()
+
+    const upsert = (
+      id: string,
+      lat: number,
+      lng: number,
+      className: string,
+      html: string,
+      sig: string,
+      title?: string,
+    ) => {
+      seen.add(id)
+      const existing = registry.get(id)
+      if (existing) {
+        existing.marker.setLngLat([lng, lat])
+        if (existing.sig !== sig) {
+          existing.el.className = className
+          existing.el.innerHTML = html
+          if (title) existing.el.title = title
+          existing.sig = sig
+        }
+        return
+      }
+      const el = document.createElement('div')
+      el.className = className
+      el.innerHTML = html
+      if (title) el.title = title
+      const marker = new maplibregl.Marker({ element: el }).setLngLat([lng, lat]).addTo(map)
+      registry.set(id, { marker, el, sig })
+    }
 
     if (selfFix) {
-      const el = document.createElement('div')
-      el.className = 'games-map-pin-self'
-      el.title = `You (±${Math.round(selfFix.accuracyM ?? 10)}m)`
-      el.innerHTML = '<i class="games-map-self-pulse"></i><i class="games-map-self-core"></i>'
-      nextMarkers.push(
-        new maplibregl.Marker({ element: el }).setLngLat([selfFix.lng, selfFix.lat]).addTo(map),
+      upsert(
+        '__self__',
+        selfFix.lat,
+        selfFix.lng,
+        'games-map-pin-self',
+        '<i class="games-map-self-pulse"></i><i class="games-map-self-core"></i>',
+        'self',
+        `You (±${Math.round(selfFix.accuracyM ?? 10)}m)`,
       )
     }
 
     for (const pm of markers) {
-      const el = document.createElement('div')
-      el.className = `games-map-pin games-map-pin-${pm.kind}`
-      el.innerHTML = `<span class="games-map-pin-dot"></span><span class="games-map-pin-label">${escapeHtml(pm.label)}</span>`
-      nextMarkers.push(
-        new maplibregl.Marker({ element: el }).setLngLat([pm.lng, pm.lat]).addTo(map),
+      upsert(
+        `p:${pm.id}`,
+        pm.lat,
+        pm.lng,
+        `games-map-pin games-map-pin-${pm.kind}`,
+        `<span class="games-map-pin-dot"></span><span class="games-map-pin-label">${escapeHtml(pm.label)}</span>`,
+        `${pm.kind}:${pm.label}`,
       )
     }
 
     for (const obj of objectives) {
-      const el = document.createElement('div')
-      el.className = `games-map-pin games-map-pin-objective ${obj.completed ? 'done' : ''}`
-      el.innerHTML = `<span class="games-map-pin-dot"></span><span class="games-map-pin-label">${escapeHtml(obj.label)}</span>`
-      nextMarkers.push(
-        new maplibregl.Marker({ element: el }).setLngLat([obj.lng, obj.lat]).addTo(map),
+      upsert(
+        `o:${obj.id}`,
+        obj.lat,
+        obj.lng,
+        `games-map-pin games-map-pin-objective ${obj.completed ? 'done' : ''}`,
+        `<span class="games-map-pin-dot"></span><span class="games-map-pin-label">${escapeHtml(obj.label)}</span>`,
+        `${obj.completed ? '1' : '0'}:${obj.label}`,
       )
     }
 
     for (const clue of clues) {
-      const el = document.createElement('div')
-      el.className = 'games-map-pin games-map-pin-clue'
-      el.innerHTML = `<span class="games-map-pin-dot"></span><span class="games-map-pin-label">${escapeHtml(clue.label)}</span>`
-      nextMarkers.push(
-        new maplibregl.Marker({ element: el }).setLngLat([clue.lng, clue.lat]).addTo(map),
+      upsert(
+        `c:${clue.id}`,
+        clue.lat,
+        clue.lng,
+        'games-map-pin games-map-pin-clue',
+        `<span class="games-map-pin-dot"></span><span class="games-map-pin-label">${escapeHtml(clue.label)}</span>`,
+        `clue:${clue.label}`,
       )
     }
 
-    domMarkersRef.current = nextMarkers
+    for (const [id, entry] of registry.entries()) {
+      if (!seen.has(id)) {
+        entry.marker.remove()
+        registry.delete(id)
+      }
+    }
   }, [markers, objectives, clues, selfFix])
 
   const recenterOnArena = () => {
+    userInteractingUntilRef.current = 0
+    const targetLat = followSelf && selfFix ? selfFix.lat : centerLat
+    const targetLng = followSelf && selfFix ? selfFix.lng : centerLng
     mapRef.current?.flyTo({
-      center: [centerLng, centerLat],
+      center: [targetLng, targetLat],
       zoom: zoomForRadius(boundaryRadiusM),
       pitch: is3d ? 50 : 0,
       duration: 500,
@@ -505,6 +574,7 @@ export default function TacticalMap3D({
   }
 
   const snapToDeviceGps = async () => {
+    userInteractingUntilRef.current = 0
     setLocating(true)
     try {
       const fix = await getCurrentGpsFix(9000)

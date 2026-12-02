@@ -6,7 +6,7 @@
  */
 import { Capacitor } from '@capacitor/core'
 import { Geolocation } from '@capacitor/geolocation'
-import { filterGpsSample } from './telemetryEngine'
+import { createGpsKalmanFilter, stepGpsKalmanFilter } from './telemetryEngine'
 
 export type GpsFix = {
   lat: number
@@ -141,14 +141,14 @@ export function watchGpsPosition(
   let active = true
   let nativeWatchId: string | null = null
   let webWatchId: number | null = null
-  let lastAccepted: GpsFix | null = null
+  const kalman = createGpsKalmanFilter()
 
   const ingest = (raw: GpsFix) => {
     if (!active) return
-    const filtered = filterGpsSample(lastAccepted, raw)
-    if (!filtered.accepted) return
-    lastAccepted = filtered.fix
-    onFix(filtered.fix)
+    const step = stepGpsKalmanFilter(kalman.state, raw)
+    kalman.state = step.state
+    if (!step.emitted) return
+    onFix(step.fix)
   }
 
   if (Capacitor.isNativePlatform()) {

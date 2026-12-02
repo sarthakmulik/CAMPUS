@@ -25,10 +25,12 @@ import {
   projectPointMeters,
 } from './geo'
 import {
+  createGpsKalmanFilter,
   deriveMotionFromFixes,
   filterGpsSample,
   predictPlayerPosition,
   shouldPublishGpsFix,
+  stepGpsKalmanFilter,
 } from './telemetryEngine'
 
 test('XP progression computes deterministic levels without overflow', () => {
@@ -211,4 +213,48 @@ test('Uber-style GPS noise filter, adaptive upload gate, and dead-reckoning pred
     baseTs + 2000,
   )
   assert.ok(pred.lat > 18.5529)
+})
+
+test('2D Kalman + ZUPT locks stationary device against 3-4s GPS drift and tracks true movement', () => {
+  const kf = createGpsKalmanFilter()
+  const baseTs = 1_700_000_000_000
+  const lock = stepGpsKalmanFilter(kf.state, {
+    lat: 18.5529,
+    lng: 73.8245,
+    accuracyM: 9,
+    headingDeg: null,
+    speedMps: null,
+    timestamp: baseTs,
+  })
+  assert.equal(lock.emitted, true)
+  let state = lock.state
+
+  // Simulate 5 stationary GPS multipath jitters (~4.5m away) every 3.5 seconds — must NOT drift marker
+  for (let i = 1; i <= 5; i++) {
+    const step = stepGpsKalmanFilter(state, {
+      lat: 18.5529 + (i % 2 === 0 ? 0.000035 : -0.00003),
+      lng: 73.8245 + (i % 2 === 0 ? -0.000025 : 0.00003),
+      accuracyM: 10,
+      headingDeg: null,
+      speedMps: null,
+      timestamp: baseTs + i * 3500,
+    })
+    state = step.state
+    assert.equal(step.emitted, false)
+    assert.equal(step.fix.lat, 18.5529)
+    assert.equal(step.fix.lng, 73.8245)
+  }
+
+  // Simulate crisp walking motion (~18m north with 6m accuracy) — must break stationary lock cleanly
+  const walk = stepGpsKalmanFilter(state, {
+    lat: 18.55307,
+    lng: 73.8245,
+    accuracyM: 6,
+    headingDeg: 0,
+    speedMps: 1.6,
+    timestamp: baseTs + 22_000,
+  })
+  assert.equal(walk.emitted, true)
+  assert.ok(walk.fix.lat > 18.55295)
+  assert.ok(walk.fix.accuracyM < 12)
 })

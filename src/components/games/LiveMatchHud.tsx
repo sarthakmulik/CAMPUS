@@ -4,7 +4,7 @@ import { Capacitor } from '@capacitor/core'
 import { App } from '@capacitor/app'
 import {
   AlertTriangle, Compass, Crosshair, EyeOff, Flag, Footprints, LogOut,
-  Minimize2, Navigation, Radio, Shield, ShieldAlert, Skull, Sparkles, Timer, Trophy, Users, WifiOff, XCircle, Zap,
+  Minimize2, Navigation, Radio, Shield, ShieldAlert, Skull, Sparkles, Timer, Trophy, Users, WifiOff, X, XCircle, Zap,
 } from 'lucide-react'
 import * as db from '../../lib/db'
 import { computeTargetVector, formatDistanceMeters } from '../../lib/games/geo'
@@ -80,6 +80,8 @@ export default function LiveMatchHud({
   const [busyKey, setBusyKey] = useState<string | null>(null)
   const [confirmExitOpen, setConfirmExitOpen] = useState(false)
   const [backGuardSheetOpen, setBackGuardSheetOpen] = useState(false)
+  const [drawerTab, setDrawerTab] = useState<'targets' | 'objectives' | 'log' | null>(null)
+  const [showLegend, setShowLegend] = useState(false)
 
   // Concurrency / Race Condition Guards (single-flight & monotonic sequence stamps)
   const mountedRef = useRef(true)
@@ -734,108 +736,103 @@ export default function LiveMatchHud({
   const activeRunners = predictedPlayers.filter(p => p.role === 'runner' && p.status === 'active')
   const ghostRemSec = cooldownSecondsRemaining(match.myGhostUntil, alignedNowMs)
 
+  // Quick-reach context checks so player sees 1-tap Tag / Claim without opening drawers
+  const inRangeRunner = useMemo(() => {
+    if (match.myRole !== 'hunter' || match.myStatus !== 'active' || match.phase === 'head_start' || !selfFix) {
+      return null
+    }
+    for (const r of activeRunners) {
+      if (r.lat === null || r.lng === null) continue
+      const d = computeTargetVector(selfFix.lat, selfFix.lng, r.lat, r.lng).distanceM
+      if (d <= match.captureRadiusM + 8) return { runner: r, distM: d }
+    }
+    return null
+  }, [match.myRole, match.myStatus, match.phase, match.captureRadiusM, activeRunners, selfFix])
+
+  const claimableObjective = useMemo(() => {
+    if (match.myStatus !== 'active' || !selfFix) return null
+    for (const o of match.objectives) {
+      if (o.status !== 'active') continue
+      const d = computeTargetVector(selfFix.lat, selfFix.lng, o.lat, o.lng).distanceM
+      if (d <= o.radiusM + 10) return { objective: o, distM: d }
+    }
+    return null
+  }, [match.myStatus, match.objectives, selfFix])
+
+  // Single concise highest-priority status pill (never stack multiple clunky alert banners!)
+  const singleStatusPill = useMemo(() => {
+    if (!insideZone && match.myStatus === 'active') {
+      return {
+        tone: 'danger' as const,
+        icon: 'alert' as const,
+        text: `Outside Safe Zone (${match.currentSafeRadiusM}m) · Head inward`,
+      }
+    }
+    if (gpsError) {
+      return {
+        tone: 'warn' as const,
+        icon: 'alert' as const,
+        text: gpsError,
+      }
+    }
+    if (!isOnline || queuedFixesCount > 0) {
+      return {
+        tone: 'warn' as const,
+        icon: 'offline' as const,
+        text: !isOnline ? 'Offline · Caching GPS updates' : 'Reconnecting · Syncing GPS…',
+      }
+    }
+    if (ghostRemSec > 0) {
+      return {
+        tone: 'stealth' as const,
+        icon: 'ghost' as const,
+        text: `Ghost Stealth · ${ghostRemSec}s`,
+      }
+    }
+    if (match.phase === 'head_start') {
+      return {
+        tone: 'neutral' as const,
+        icon: 'timer' as const,
+        text:
+          match.myRole === 'hunter'
+            ? `Head Start · Hunt begins in ${countdownSec}s`
+            : `Head Start · Get into cover (${countdownSec}s)`,
+      }
+    }
+    if (match.phase === 'final_hunt') {
+      return {
+        tone: 'danger' as const,
+        icon: 'alert' as const,
+        text: 'FINAL HUNT · All runner signals active',
+      }
+    }
+    return null
+  }, [
+    insideZone,
+    match.myStatus,
+    match.currentSafeRadiusM,
+    match.phase,
+    match.myRole,
+    gpsError,
+    isOnline,
+    queuedFixesCount,
+    ghostRemSec,
+    countdownSec,
+  ])
+
+  const activeObjectivesCount = match.objectives.filter(o => o.status === 'active').length
+
   return (
-    <div className="games-stack">
-      {/* Live Role & Clock Header */}
-      <section className={`games-match-banner ${match.myRole}`}>
-        <div className="games-match-banner-left">
-          <span className="games-match-role-pill">
-            {match.myRole === 'hunter' ? <Crosshair size={13} /> : <Shield size={13} />}
-            {match.myRole.toUpperCase()} · {match.myStatus.toUpperCase()}
-          </span>
-          <small>
-            {match.phase === 'head_start'
-              ? match.myRole === 'hunter'
-                ? 'Hold position — Runners escaping!'
-                : 'Head start! Sprint into cover!'
-              : match.phase === 'final_hunt'
-                ? 'FINAL HUNT — All runner signals pulsing!'
-                : `${activeRunners.length} runner${activeRunners.length === 1 ? '' : 's'} remaining`}
-          </small>
-        </div>
-        <div className="games-match-banner-right">
-          <div className="games-match-clock">
-            <small>{match.phase === 'head_start' ? 'HUNT IN' : 'TIME LEFT'}</small>
-            <strong><Timer size={14} /> {formatCountdownClock(countdownSec)}</strong>
-          </div>
-          {onMinimizeMatch && (
-            <button
-              type="button"
-              className="games-minimize-btn"
-              onClick={onMinimizeMatch}
-              title="Minimize match HUD (stay active in background)"
-              aria-label="Minimize match HUD"
-            >
-              <Minimize2 size={14} />
-              <span>Minimize</span>
-            </button>
-          )}
-        </div>
-      </section>
-
-      {/* Network & Telemetry Resilience Pill */}
-      {(!isOnline || queuedFixesCount > 0) && (
-        <div className="games-zone-alert warn" role="status">
-          <WifiOff size={15} />
-          <span>
-            {!isOnline
-              ? 'Unstable / offline connection — caching GPS telemetry until signal returns.'
-              : 'Reconnecting — syncing queued GPS update…'}
-          </span>
-        </div>
-      )}
-
-      {/* Alerts: Out of Safe Zone / GPS Error / Ghost */}
-      {!insideZone && match.myStatus === 'active' && (
-        <div className="games-zone-alert" role="alert">
-          <AlertTriangle size={16} />
-          <span>Outside shrinking safe zone ({match.currentSafeRadiusM}m)! Move inward immediately!</span>
-        </div>
-      )}
-
-      {gpsError && (
-        <div className="games-zone-alert warn" role="status">
-          <AlertTriangle size={16} />
-          <span>{gpsError}</span>
-        </div>
-      )}
-
-      {ghostRemSec > 0 && (
-        <div className="games-stealth-pill">
-          <EyeOff size={14} /> Ghost Stealth Active ({ghostRemSec}s remaining)
-        </div>
-      )}
-
-      {/* Turn-by-Turn Vector Guidance Strip */}
-      {targetNav && (
-        <section className="games-turn-card" aria-label="Turn guidance">
-          <div className="games-turn-icon">
-            <Navigation
-              size={18}
-              style={{
-                transform: `rotate(${Math.round(targetNav.bearingDeg - (selfFix?.headingDeg ?? 0))}deg)`,
-              }}
-            />
-          </div>
-          <div className="games-turn-copy">
-            <b>{targetNav.cue} · {formatDistanceMeters(targetNav.distanceM)}</b>
-            <small>{targetNav.label}</small>
-          </div>
-          <span className="games-muted-pill">
-            {selfFix ? `±${Math.round(selfFix.accuracyM)}m GPS` : 'Acquiring GPS'}
-          </span>
-        </section>
-      )}
-
-      {/* Full Tactical 3D Map Stage with Floating HUD Overlays */}
-      <div className="games-map-stage">
-        <Suspense fallback={<div className="games-skel games-skel-map" />}>
+    <div className="games-live-fullscreen" data-no-page-swipe="true">
+      {/* Edge-to-Edge 3D Live Map Canvas */}
+      <div className="games-fs-map-layer">
+        <Suspense fallback={<div className="games-skel games-skel-map" style={{ height: '100%' }} />}>
           <TacticalMap3D
             centerLat={match.centerLat}
             centerLng={match.centerLng}
             boundaryRadiusM={match.initialRadiusM}
             safeRadiusM={match.currentSafeRadiusM}
-            height={350}
+            height="100%"
             followSelf
             selfFix={selfFix}
             markers={mapMarkers}
@@ -845,85 +842,133 @@ export default function LiveMatchHud({
             onMapError={msg => notify(msg)}
           />
         </Suspense>
+      </div>
 
-        <div className="games-stage-top-left">
-          <span className={`games-hud-pill ${!insideZone ? 'danger' : ''}`}>
-            <Timer size={12} /> {match.phase === 'head_start' ? 'Head Start' : 'Safe Zone'} · {formatCountdownClock(countdownSec)}
-          </span>
+      {/* Top Floating Translucent Status Strip */}
+      <header className="games-fs-top">
+        <div className="games-fs-top-row">
+          <div className="games-fs-top-left">
+            <span className={`games-fs-role-pill ${match.myRole}`}>
+              {match.myRole === 'hunter' ? <Crosshair size={13} /> : <Shield size={13} />}
+              <span>{match.myRole.toUpperCase()}</span>
+              <i className="games-fs-sep">·</i>
+              <Users size={12} />
+              <span>{activeRunners.length}/{match.players.length}</span>
+            </span>
+
+            <span className={`games-fs-gps-chip ${selfFix && selfFix.accuracyM <= 18 ? 'ok' : ''}`}>
+              <span className="games-fs-gps-dot" aria-hidden="true" />
+              {selfFix ? `±${Math.round(selfFix.accuracyM)}m` : 'GPS…'}
+            </span>
+          </div>
+
+          <div className="games-fs-top-right">
+            <div className={`games-fs-clock ${countdownSec <= 60 ? 'urgent' : ''}`}>
+              <Timer size={13} />
+              <strong>{formatCountdownClock(countdownSec)}</strong>
+            </div>
+            {onMinimizeMatch && (
+              <button
+                type="button"
+                className="games-fs-icon-btn"
+                onClick={onMinimizeMatch}
+                title="Minimize HUD (keep match active)"
+                aria-label="Minimize match HUD"
+              >
+                <Minimize2 size={15} />
+              </button>
+            )}
+            <button
+              type="button"
+              className="games-fs-icon-btn"
+              onClick={() => setBackGuardSheetOpen(true)}
+              title="Match controls & exit"
+              aria-label="Match controls"
+            >
+              <ShieldAlert size={15} />
+            </button>
+          </div>
         </div>
 
-        <div className="games-stage-top-right">
-          <span className="games-hud-pill dark">
-            <Users size={12} /> {activeRunners.length}/{match.players.length}
-          </span>
-        </div>
+        {/* Single Minimal Priority Status Pill OR Turn Vector Pill */}
+        {singleStatusPill ? (
+          <div
+            className={`games-fs-status-pill ${singleStatusPill.tone}`}
+            role={singleStatusPill.tone === 'danger' ? 'alert' : 'status'}
+          >
+            {singleStatusPill.icon === 'offline' ? (
+              <WifiOff size={13} />
+            ) : singleStatusPill.icon === 'ghost' ? (
+              <EyeOff size={13} />
+            ) : singleStatusPill.icon === 'timer' ? (
+              <Timer size={13} />
+            ) : (
+              <AlertTriangle size={13} />
+            )}
+            <span>{singleStatusPill.text}</span>
+          </div>
+        ) : targetNav ? (
+          <div className="games-fs-nav-pill">
+            <Navigation
+              size={13}
+              style={{
+                transform: `rotate(${Math.round(targetNav.bearingDeg - (selfFix?.headingDeg ?? 0))}deg)`,
+              }}
+            />
+            <b>{targetNav.cue} · {formatDistanceMeters(targetNav.distanceM)}</b>
+            <span>{targetNav.label}</span>
+          </div>
+        ) : null}
+      </header>
 
-        <div className="games-stage-legend" aria-hidden="true">
+      {/* Collapsible Compact Legend Pill */}
+      {showLegend && (
+        <div className="games-fs-legend-card" role="note" aria-label="Map marker legend">
           <span><i style={{ background: '#38bdf8' }} /> You</span>
           <span><i style={{ background: '#3b82f6' }} /> Ally</span>
           <span><i style={{ background: '#f43f5e' }} /> Hunter</span>
           <span><i style={{ background: '#facc15' }} /> Obj</span>
           <span><i style={{ background: '#10b981' }} /> Safe</span>
         </div>
-      </div>
-
-      {/* Hunter Capture Panel */}
-      {match.myRole === 'hunter' && match.myStatus === 'active' && (
-        <section className="games-card" aria-label="Capture runners">
-          <div className="games-card-head">
-            <b><Crosshair size={14} /> Capture Targets ({match.captureRadiusM}m range)</b>
-            <span className="games-muted-pill">
-              {match.phase === 'head_start' ? 'Locked during head start' : `${activeRunners.length} active`}
-            </span>
-          </div>
-          {match.phase === 'head_start' ? (
-            <p className="games-empty-inline">
-              Capture unlocks in {countdownSec}s once the runner head start ends.
-            </p>
-          ) : activeRunners.length === 0 ? (
-            <p className="games-empty-inline">All runners have been captured!</p>
-          ) : (
-            <ul className="games-mini-list">
-              {activeRunners.map(r => {
-                const distM =
-                  selfFix && r.lat !== null && r.lng !== null
-                    ? computeTargetVector(selfFix.lat, selfFix.lng, r.lat, r.lng).distanceM
-                    : null
-                const inRange = distM !== null && distM <= match.captureRadiusM + 8
-                return (
-                  <li key={r.userId} className="games-mini-row">
-                    <div className="games-mini-copy">
-                      <b>{r.displayName}{r.isBounty ? ' (BOUNTY)' : ''}</b>
-                      <small>
-                        {distM !== null
-                          ? `${formatDistanceMeters(distM)} away`
-                          : 'Signal hidden — use Radar/Footprints'}
-                      </small>
-                    </div>
-                    <button
-                      type="button"
-                      className="games-cta-primary games-xs-btn"
-                      disabled={busyKey === `cap:${r.userId}` || (!inRange && r.lat !== null)}
-                      onClick={() => triggerCapture(r.userId)}
-                    >
-                      {busyKey === `cap:${r.userId}` ? 'Verifying…' : 'Tag / Capture'}
-                    </button>
-                  </li>
-                )
-              })}
-            </ul>
-          )}
-        </section>
       )}
 
-      {/* Special Abilities Bar */}
-      {match.abilitiesEnabled && match.myStatus === 'active' && (
-        <section className="games-card" aria-label="Special abilities">
-          <div className="games-card-head">
-            <b><Zap size={14} /> {match.myRole === 'hunter' ? 'Hunter Abilities' : 'Runner Abilities'}</b>
-            <span className="games-muted-pill">Server Cooldown</span>
+      {/* Floating Bottom Tactical Dock */}
+      <footer className="games-fs-bottom">
+        {/* Contextual 1-Tap Action Chip when a target or objective is in immediate range */}
+        {(inRangeRunner || claimableObjective) && (
+          <div className="games-fs-context-cta-row">
+            {inRangeRunner && (
+              <button
+                type="button"
+                className="games-fs-context-btn capture"
+                disabled={busyKey === `cap:${inRangeRunner.runner.userId}`}
+                onClick={() => triggerCapture(inRangeRunner.runner.userId)}
+              >
+                <Crosshair size={15} />
+                {busyKey === `cap:${inRangeRunner.runner.userId}`
+                  ? 'Capturing…'
+                  : `Tag ${inRangeRunner.runner.displayName} (${Math.round(inRangeRunner.distM)}m)`}
+              </button>
+            )}
+            {claimableObjective && (
+              <button
+                type="button"
+                className="games-fs-context-btn objective"
+                disabled={busyKey === `obj:${claimableObjective.objective.id}`}
+                onClick={() => triggerObjective(claimableObjective.objective.id)}
+              >
+                <Flag size={15} />
+                {busyKey === `obj:${claimableObjective.objective.id}`
+                  ? 'Claiming…'
+                  : `Claim ${claimableObjective.objective.title}`}
+              </button>
+            )}
           </div>
-          <div className="games-ability-grid">
+        )}
+
+        {/* 1-Row Sleek Ability Dock */}
+        {match.abilitiesEnabled && match.myStatus === 'active' && (
+          <div className="games-fs-abilities" aria-label="Special abilities">
             {abilities.map(ab => {
               const Icon = ABILITY_ICON[ab.key] ?? Zap
               const cdSec = cooldownSecondsRemaining(cooldowns[ab.key], alignedNowMs)
@@ -932,113 +977,171 @@ export default function LiveMatchHud({
                 <button
                   key={ab.key}
                   type="button"
-                  className={`games-ability-btn ${cdSec > 0 ? 'cooling' : ''}`}
+                  className={`games-fs-ability-btn ${cdSec > 0 ? 'cooling' : ''}`}
                   disabled={cdSec > 0 || lockedByHeadStart || busyKey === ab.key}
                   onClick={() => triggerAbility(ab.key)}
+                  title={`${ab.label}: ${ab.shortHint}`}
                 >
-                  <Icon size={15} />
+                  <Icon size={16} />
                   <b>{ab.label}</b>
-                  <small>{cdSec > 0 ? `${cdSec}s` : ab.shortHint}</small>
+                  <small>{cdSec > 0 ? `${cdSec}s` : 'Ready'}</small>
                 </button>
               )
             })}
           </div>
-        </section>
-      )}
+        )}
 
-      {/* Live Map Field Objectives */}
-      <section className="games-card" aria-label="Field objectives">
-        <div className="games-card-head">
-          <b><Flag size={14} /> Field Checkpoints</b>
-          <span className="games-muted-pill">
-            {match.objectives.filter(o => o.status === 'completed').length}/{match.objectives.length} claimed
-          </span>
-        </div>
-        <ul className="games-mini-list">
-          {match.objectives.map(obj => {
-            const distM = selfFix ? computeTargetVector(selfFix.lat, selfFix.lng, obj.lat, obj.lng).distanceM : null
-            return (
-              <li key={obj.id} className="games-mini-row">
-                <div className="games-mini-copy">
-                  <b>{obj.title}</b>
-                  <small>
-                    {obj.status === 'completed'
-                      ? 'Completed'
-                      : distM !== null
-                        ? `${formatDistanceMeters(distM)} away (within ${obj.radiusM}m)`
-                        : 'Acquiring distance…'}
-                  </small>
-                </div>
-                {obj.status === 'active' && match.myStatus === 'active' && (
-                  <button
-                    type="button"
-                    className="games-cta-secondary games-xs-btn"
-                    disabled={busyKey === `obj:${obj.id}`}
-                    onClick={() => triggerObjective(obj.id)}
-                  >
-                    Claim
-                  </button>
-                )}
-              </li>
-            )
-          })}
-        </ul>
-      </section>
-
-      {/* Live Match Feed & Emergency Controls */}
-      <section className="games-card" aria-label="Match activity and safety controls">
-        <div className="games-card-head">
-          <b><Skull size={14} /> Match Log</b>
-          <span className="games-muted-pill">{match.currentSafeRadiusM}m safe ring</span>
-        </div>
-        <ul className="games-event-feed">
-          {match.events.slice(0, 6).map(ev => (
-            <li key={ev.id}>
-              <span>{String(ev.payload.message ?? ev.eventType.replace(/_/g, ' '))}</span>
-            </li>
-          ))}
-        </ul>
-
-        <div className="games-emergency-bar">
-          {!confirmExitOpen ? (
+        {/* Minimal Expandable Sheet Switchers */}
+        <div className="games-fs-utility-bar">
+          {match.myRole === 'hunter' && (
             <button
               type="button"
-              className="games-cta-secondary games-small-btn"
-              onClick={() => setConfirmExitOpen(true)}
+              className={`games-fs-util-pill ${drawerTab === 'targets' ? 'on' : ''}`}
+              onClick={() => setDrawerTab(t => (t === 'targets' ? null : 'targets'))}
             >
-              <ShieldAlert size={14} /> Safety / Exit Match
+              <Crosshair size={13} /> Targets ({activeRunners.length})
             </button>
-          ) : (
-            <div className="games-confirm-strip">
-              <button
-                type="button"
-                className="games-cta-secondary games-small-btn"
-                disabled={busyKey === 'exit'}
-                onClick={handleEmergencyExit}
-              >
-                <LogOut size={14} /> Leave Match Safely
-              </button>
-              {isHost && (
-                <button
-                  type="button"
-                  className="games-cta-secondary games-small-btn games-danger-btn"
-                  disabled={busyKey === 'cancel'}
-                  onClick={handleHostCancel}
-                >
-                  <XCircle size={14} /> Cancel Match for All
-                </button>
-              )}
-              <button
-                type="button"
-                className="games-inline-link"
-                onClick={() => setConfirmExitOpen(false)}
-              >
-                Keep Playing
-              </button>
-            </div>
           )}
+          <button
+            type="button"
+            className={`games-fs-util-pill ${drawerTab === 'objectives' ? 'on' : ''}`}
+            onClick={() => setDrawerTab(t => (t === 'objectives' ? null : 'objectives'))}
+          >
+            <Flag size={13} /> Checkpoints ({activeObjectivesCount})
+          </button>
+          <button
+            type="button"
+            className={`games-fs-util-pill ${drawerTab === 'log' ? 'on' : ''}`}
+            onClick={() => setDrawerTab(t => (t === 'log' ? null : 'log'))}
+          >
+            <Skull size={13} /> Log
+          </button>
+          <button
+            type="button"
+            className={`games-fs-util-pill ${showLegend ? 'on' : ''}`}
+            onClick={() => setShowLegend(v => !v)}
+            aria-label="Toggle map legend"
+          >
+            Keys
+          </button>
         </div>
-      </section>
+      </footer>
+
+      {/* Expandable Half-Sheet Drawer for Targets / Checkpoints / Match Log */}
+      {drawerTab && (
+        <div
+          className="games-fs-drawer-backdrop"
+          onClick={() => setDrawerTab(null)}
+        >
+          <section
+            className="games-fs-drawer"
+            onClick={e => e.stopPropagation()}
+            aria-label={drawerTab}
+          >
+            <header className="games-fs-drawer-head">
+              <b>
+                {drawerTab === 'targets'
+                  ? `Capture Targets (${match.captureRadiusM}m range)`
+                  : drawerTab === 'objectives'
+                    ? 'Field Checkpoints'
+                    : `Match Feed · ${match.currentSafeRadiusM}m safe ring`}
+              </b>
+              <button
+                type="button"
+                className="games-fs-icon-btn"
+                onClick={() => setDrawerTab(null)}
+                aria-label="Close panel"
+              >
+                <X size={15} />
+              </button>
+            </header>
+
+            <div className="games-fs-drawer-body">
+              {drawerTab === 'targets' && (
+                match.phase === 'head_start' ? (
+                  <p className="games-empty-inline">
+                    Capture unlocks in {countdownSec}s once the runner head start ends.
+                  </p>
+                ) : activeRunners.length === 0 ? (
+                  <p className="games-empty-inline">All runners have been captured!</p>
+                ) : (
+                  <ul className="games-mini-list">
+                    {activeRunners.map(r => {
+                      const distM =
+                        selfFix && r.lat !== null && r.lng !== null
+                          ? computeTargetVector(selfFix.lat, selfFix.lng, r.lat, r.lng).distanceM
+                          : null
+                      const inRange = distM !== null && distM <= match.captureRadiusM + 8
+                      return (
+                        <li key={r.userId} className="games-mini-row">
+                          <div className="games-mini-copy">
+                            <b>{r.displayName}{r.isBounty ? ' (BOUNTY)' : ''}</b>
+                            <small>
+                              {distM !== null
+                                ? `${formatDistanceMeters(distM)} away`
+                                : 'Signal hidden — use Radar/Footprints'}
+                            </small>
+                          </div>
+                          <button
+                            type="button"
+                            className="games-cta-primary games-xs-btn"
+                            disabled={busyKey === `cap:${r.userId}` || (!inRange && r.lat !== null)}
+                            onClick={() => triggerCapture(r.userId)}
+                          >
+                            {busyKey === `cap:${r.userId}` ? 'Verifying…' : 'Tag'}
+                          </button>
+                        </li>
+                      )
+                    })}
+                  </ul>
+                )
+              )}
+
+              {drawerTab === 'objectives' && (
+                <ul className="games-mini-list">
+                  {match.objectives.map(obj => {
+                    const distM = selfFix ? computeTargetVector(selfFix.lat, selfFix.lng, obj.lat, obj.lng).distanceM : null
+                    return (
+                      <li key={obj.id} className="games-mini-row">
+                        <div className="games-mini-copy">
+                          <b>{obj.title}</b>
+                          <small>
+                            {obj.status === 'completed'
+                              ? 'Completed'
+                              : distM !== null
+                                ? `${formatDistanceMeters(distM)} away (within ${obj.radiusM}m)`
+                                : 'Acquiring distance…'}
+                          </small>
+                        </div>
+                        {obj.status === 'active' && match.myStatus === 'active' && (
+                          <button
+                            type="button"
+                            className="games-cta-secondary games-xs-btn"
+                            disabled={busyKey === `obj:${obj.id}`}
+                            onClick={() => triggerObjective(obj.id)}
+                          >
+                            Claim
+                          </button>
+                        )}
+                      </li>
+                    )
+                  })}
+                </ul>
+              )}
+
+              {drawerTab === 'log' && (
+                <ul className="games-event-feed">
+                  {match.events.slice(0, 12).map(ev => (
+                    <li key={ev.id}>
+                      <span>{String(ev.payload.message ?? ev.eventType.replace(/_/g, ' '))}</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          </section>
+        </div>
+      )}
 
       {backGuardSheetOpen && (
         <div

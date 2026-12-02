@@ -455,35 +455,35 @@ export default function GamesShell({
 
   return (
     <div className="games-page" data-no-page-swipe="true">
-      {/* Arena Header */}
-      <header className="games-head">
-        <div className="games-head-brand">
-          <span className="games-head-emblem" aria-hidden="true">
-            <Gamepad2 size={18} />
-          </span>
-          <div className="games-head-copy">
-            <span className="games-eyebrow">CAMPUS GAMES</span>
-            <h1 className="games-h1">
-              {activeMatchId
-                ? 'Live Manhunt'
-                : activeRoom
+      {/* Arena Header (hidden during full-screen live match) */}
+      {!(activeMatchId && tab === 'home') && (
+        <header className="games-head">
+          <div className="games-head-brand">
+            <span className="games-head-emblem" aria-hidden="true">
+              <Gamepad2 size={18} />
+            </span>
+            <div className="games-head-copy">
+              <span className="games-eyebrow">CAMPUS GAMES</span>
+              <h1 className="games-h1">
+                {activeRoom
                   ? 'Game Lobby'
                   : selectedGameKey === 'manhunt'
                     ? 'Real-World Manhunt'
                     : 'Play. Track. Survive.'}
-            </h1>
+              </h1>
+            </div>
           </div>
-        </div>
-        <button
-          type="button"
-          className="games-level-chip"
-          onClick={() => setTab('profile')}
-          title={`Level ${xpProg.level} · ${stats?.xp ?? 0} XP`}
-        >
-          <span className="games-level-dot">LVL {xpProg.level}</span>
-          <span>{stats?.xp ?? 0} XP</span>
-        </button>
-      </header>
+          <button
+            type="button"
+            className="games-level-chip"
+            onClick={() => setTab('profile')}
+            title={`Level ${xpProg.level} · ${stats?.xp ?? 0} XP`}
+          >
+            <span className="games-level-dot">LVL {xpProg.level}</span>
+            <span>{stats?.xp ?? 0} XP</span>
+          </button>
+        </header>
+      )}
 
       {/* Primary Section Tabs */}
       {!activeMatchId && !activeRoom && (
