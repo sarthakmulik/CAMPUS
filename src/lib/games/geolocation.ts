@@ -13,6 +13,7 @@
  */
 import { Capacitor } from '@capacitor/core'
 import { Geolocation } from '@capacitor/geolocation'
+import type { LocationQuality } from './locationContract'
 import { createGpsKalmanFilter, stepGpsKalmanFilter } from './telemetryEngine'
 
 export type GpsProviderTag = 'gps' | 'fused' | 'network' | 'web'
@@ -28,6 +29,7 @@ export type GpsFix = {
   timestamp: number
   provider?: GpsProviderTag
   source?: GpsSourceKind
+  quality?: LocationQuality
   altitudeM?: number | null
   verticalAccuracyM?: number | null
   speedAccuracyMps?: number | null
