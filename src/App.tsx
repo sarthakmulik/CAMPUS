@@ -490,7 +490,28 @@ function CAMPUSApp() {
   const [openListingSlug, setOpenListingSlug] = useState<string | null>(null)
   const [pendingGameCode, setPendingGameCode] = useState<string | null>(null)
   const [activeGameSession, setActiveGameSession] = useState<ActiveGameSession | null>(null)
-  useEffect(() => subscribeActiveGameSession(user?.id, setActiveGameSession), [user?.id])
+  useEffect(
+    () =>
+      subscribeActiveGameSession(user?.id, next => {
+        setActiveGameSession(prev => {
+          if (!prev && !next) return prev
+          if (
+            prev &&
+            next &&
+            prev.userId === next.userId &&
+            prev.roomId === next.roomId &&
+            prev.roomCode === next.roomCode &&
+            prev.roomName === next.roomName &&
+            prev.matchId === next.matchId
+          ) {
+            return prev
+          }
+          return next
+        })
+      }),
+    [user?.id],
+  )
+  const handleConsumeGameCode = useCallback(() => setPendingGameCode(null), [])
   const [chatDraft, setChatDraft] = useState<string | null>(null)
   const [clubs, setClubs] = useState<db.Club[]>([])
   const openCommunityIdRef = useRef<string | null>(null)
@@ -906,6 +927,14 @@ function CAMPUSApp() {
       ?? ''
     return { name, username, initials, college, handle: username ? `@${username}` : '@campus' }
   }, [profile, user, colleges])
+
+  const gamesIdentity = useMemo(
+    () =>
+      user
+        ? { id: user.id, name: identity.name, username: identity.username, initials: identity.initials }
+        : null,
+    [user?.id, identity.name, identity.username, identity.initials],
+  )
 
   const activeCollege = useMemo(
     () => {
@@ -3779,14 +3808,14 @@ function CAMPUSApp() {
               : activeNav === 'Campus Games'
                 ? <GamesShell
                     key="games"
-                    identity={identity && user ? { id: user.id, name: identity.name, username: identity.username, initials: identity.initials } : null}
+                    identity={gamesIdentity}
                     configured={configured}
                     isMember={status === 'member'}
                     requireAuth={requireAuth}
-                    notify={message => flash(message)}
+                    notify={flash}
                     onOpenProfile={openMentionProfile}
                     initialRoomCode={pendingGameCode}
-                    onRoomCodeConsumed={() => setPendingGameCode(null)}
+                    onRoomCodeConsumed={handleConsumeGameCode}
                   />
                 : <SectionPage name={activeNav} onCreate={openComposer} onSignIn={() => setAuthMode('signup')} isMember={status === 'member'} displayName={identity.name} />}
         </PageSuspense>

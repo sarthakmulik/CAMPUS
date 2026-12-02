@@ -38,6 +38,16 @@ export function readActiveGameSession(expectedUserId?: string | null): ActiveGam
 export function saveActiveGameSession(session: Omit<ActiveGameSession, 'updatedAt'>): void {
   if (typeof window === 'undefined') return
   try {
+    const existing = readActiveGameSession(session.userId)
+    if (
+      existing &&
+      existing.roomId === session.roomId &&
+      existing.roomCode === session.roomCode &&
+      existing.roomName === session.roomName &&
+      existing.matchId === session.matchId
+    ) {
+      return
+    }
     const next: ActiveGameSession = { ...session, updatedAt: Date.now() }
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next))
     window.dispatchEvent(new Event(SESSION_EVENT))

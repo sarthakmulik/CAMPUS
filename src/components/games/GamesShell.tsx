@@ -114,6 +114,12 @@ export default function GamesShell({
   const gpsCheckMutexRef = useRef(false)
   const pendingDeepLinkRef = useRef<string | null>(null)
   const minimizedRef = useRef(false)
+  const hasLoadedHomeRef = useRef(false)
+  const activeRoomRef = useRef<GameRoomDetail | null>(null)
+  activeRoomRef.current = activeRoom
+  const activeMatchIdRef = useRef<string | null>(null)
+  activeMatchIdRef.current = activeMatchId
+  const identityId = identity?.id ?? null
 
   const ensureCompulsoryGps = useCallback(async (onPass: () => void) => {
     if (gpsCheckMutexRef.current) return
@@ -135,18 +141,21 @@ export default function GamesShell({
     }
   }, [])
 
-  const loadHome = useCallback(async () => {
-    if (!configured || !isMember || !identity) {
+  const loadHome = useCallback(async (opts?: { foreground?: boolean }) => {
+    if (!configured || !isMember || !identityId) {
       setLoading(false)
       return
     }
-    setLoading(true)
+    if (!hasLoadedHomeRef.current || opts?.foreground) {
+      setLoading(true)
+    }
     setError(null)
     try {
       const res = await db.fetchGamesHome()
       if (res.error) throw new Error(res.error)
+      hasLoadedHomeRef.current = true
       setSummary(res)
-      if (res.currentRoom && !minimizedRef.current) {
+      if (res.currentRoom && !minimizedRef.current && !activeRoomRef.current && !activeMatchIdRef.current) {
         const roomToResume = res.currentRoom
         void ensureCompulsoryGps(() => {
           setActiveRoom(roomToResume)
@@ -155,7 +164,7 @@ export default function GamesShell({
             setActiveMatchId(roomToResume.activeMatchId)
           }
         })
-      } else if (!res.currentRoom) {
+      } else if (!res.currentRoom && !activeRoomRef.current && !activeMatchIdRef.current) {
         minimizedRef.current = false
         clearActiveGameSession()
       }
@@ -163,22 +172,64 @@ export default function GamesShell({
         setSelectedArena(prev => prev ?? res.arenas[0])
       }
     } catch (err) {
-      setError(db.friendlyMessage(err))
+      if (!hasLoadedHomeRef.current) setError(db.friendlyMessage(err))
     } finally {
       setLoading(false)
     }
-  }, [configured, isMember, identity, ensureCompulsoryGps])
+  }, [configured, isMember, identityId, ensureCompulsoryGps])
+
+  const handleMinimizeMatch = useCallback(() => {
+    minimizedRef.current = true
+    setActiveMatchId(null)
+    setActiveRoom(null)
+    notify('Match still active — tap Resume anytime.')
+    void loadHome()
+  }, [notify, loadHome])
+
+  const handleFinishedExit = useCallback(() => {
+    minimizedRef.current = false
+    clearActiveGameSession()
+    setActiveMatchId(null)
+    setInitialMatchSnapshot(null)
+    setActiveRoom(null)
+    void loadHome()
+  }, [loadHome])
+
+  const handleLobbyRoomUpdated = useCallback(
+    (next: GameRoomDetail | null) => {
+      setActiveRoom(next)
+      if (!next) {
+        minimizedRef.current = false
+        clearActiveGameSession()
+        void loadHome()
+      }
+    },
+    [loadHome],
+  )
+
+  const handleMatchStarted = useCallback((matchId: string, initial?: GameMatchState) => {
+    minimizedRef.current = false
+    setInitialMatchSnapshot(initial ?? null)
+    setActiveMatchId(matchId)
+  }, [])
+
+  const handleBackFromLobby = useCallback(() => {
+    minimizedRef.current = true
+    setActiveRoom(null)
+    void loadHome()
+  }, [loadHome])
 
   useEffect(() => {
     void loadHome()
   }, [loadHome])
 
   useEffect(() => {
-    if (!configured || !isMember || !identity) return
-    return db.subscribeGameInvites(identity.id, () => {
+    if (!configured || !isMember || !identityId) return
+    return db.subscribeGameInvites(identityId, () => {
+      if (activeRoomRef.current || activeMatchIdRef.current) return
       void loadHome()
     })
-  }, [configured, isMember, identity, loadHome])
+  }, [configured, isMember, identityId, loadHome])
 
   useEffect(() => {
     if (!initialRoomCode || !configured || !isMember || !identity) return
@@ -500,45 +551,17 @@ export default function GamesShell({
           currentUserId={identity.id}
           isHost={activeRoom?.hostId === identity.id}
           notify={notify}
-          onMinimizeMatch={() => {
-            minimizedRef.current = true
-            setActiveMatchId(null)
-            setActiveRoom(null)
-            notify('Match still active — tap Resume anytime.')
-            void loadHome()
-          }}
-          onFinishedExit={() => {
-            minimizedRef.current = false
-            clearActiveGameSession()
-            setActiveMatchId(null)
-            setInitialMatchSnapshot(null)
-            setActiveRoom(null)
-            void loadHome()
-          }}
+          onMinimizeMatch={handleMinimizeMatch}
+          onFinishedExit={handleFinishedExit}
         />
       ) : activeRoom && tab === 'home' ? (
         <GameLobby
           room={activeRoom}
           currentUserId={identity.id}
           notify={notify}
-          onRoomUpdated={next => {
-            setActiveRoom(next)
-            if (!next) {
-              minimizedRef.current = false
-              clearActiveGameSession()
-              void loadHome()
-            }
-          }}
-          onMatchStarted={(matchId, initial) => {
-            minimizedRef.current = false
-            setInitialMatchSnapshot(initial ?? null)
-            setActiveMatchId(matchId)
-          }}
-          onBackHome={() => {
-            minimizedRef.current = true
-            setActiveRoom(null)
-            void loadHome()
-          }}
+          onRoomUpdated={handleLobbyRoomUpdated}
+          onMatchStarted={handleMatchStarted}
+          onBackHome={handleBackFromLobby}
           onOpenProfile={onOpenProfile}
         />
       ) : tab === 'home' && selectedGameKey === 'manhunt' ? (

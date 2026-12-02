@@ -133,6 +133,10 @@ export default function TacticalMap3D({
   const centerMarkerRef = useRef<maplibregl.Marker | null>(null)
   const switchedFallbackRef = useRef(false)
   const styleReadyRef = useRef(false)
+  const onCenterChangeRef = useRef(onCenterChange)
+  onCenterChangeRef.current = onCenterChange
+  const onMapErrorRef = useRef(onMapError)
+  onMapErrorRef.current = onMapError
 
   const [is3d, setIs3d] = useState(true)
   const [webglError, setWebglError] = useState<string | null>(null)
@@ -407,11 +411,14 @@ export default function TacticalMap3D({
       return
     }
     if (editableCenter) {
-      map.easeTo({
-        center: [centerLng, centerLat],
-        zoom: zoomForRadius(boundaryRadiusM),
-        duration: 380,
-      })
+      const cur = map.getCenter()
+      if (Math.abs(cur.lat - centerLat) > 1e-5 || Math.abs(cur.lng - centerLng) > 1e-5) {
+        map.easeTo({
+          center: [centerLng, centerLat],
+          zoom: zoomForRadius(boundaryRadiusM),
+          duration: 380,
+        })
+      }
     }
   }, [centerLat, centerLng, boundaryRadiusM, editableCenter, followSelf, selfFix?.lat, selfFix?.lng, selfFix?.headingDeg])
 
@@ -429,7 +436,7 @@ export default function TacticalMap3D({
           .addTo(map)
         mk.on('dragend', () => {
           const ll = mk.getLngLat()
-          onCenterChange?.(Number(ll.lat.toFixed(6)), Number(ll.lng.toFixed(6)))
+          onCenterChangeRef.current?.(Number(ll.lat.toFixed(6)), Number(ll.lng.toFixed(6)))
         })
         centerMarkerRef.current = mk
       } else {
@@ -439,7 +446,7 @@ export default function TacticalMap3D({
       centerMarkerRef.current.remove()
       centerMarkerRef.current = null
     }
-  }, [editableCenter, centerLat, centerLng, onCenterChange])
+  }, [editableCenter, centerLat, centerLng])
 
   // Sync live player, self, objective, and clue markers cleanly
   useEffect(() => {
@@ -511,7 +518,7 @@ export default function TacticalMap3D({
       }
       onGpsLocated?.(fix.lat, fix.lng)
     } catch (err) {
-      onMapError?.(err instanceof Error ? err.message : 'Unable to lock GPS.')
+      onMapErrorRef.current?.(err instanceof Error ? err.message : 'Unable to lock GPS.')
     } finally {
       setLocating(false)
     }

@@ -71,6 +71,14 @@ export default function GameLobby({
   const [confirmKickId, setConfirmKickId] = useState<string | null>(null)
   const actionLockRef = useRef(false)
   const pullDebounceRef = useRef<number | null>(null)
+  const liveStatusRef = useRef<string>('CONNECTING')
+  liveStatusRef.current = liveStatus
+  const onRoomUpdatedRef = useRef(onRoomUpdated)
+  onRoomUpdatedRef.current = onRoomUpdated
+  const onMatchStartedRef = useRef(onMatchStarted)
+  onMatchStartedRef.current = onMatchStarted
+  const onBackHomeRef = useRef(onBackHome)
+  onBackHomeRef.current = onBackHome
 
   useEffect(() => {
     setSafetyChecked(me?.safetyAccepted ?? false)
@@ -112,15 +120,15 @@ export default function GameLobby({
   const refreshRoom = useCallback(async () => {
     try {
       const latest = await db.fetchGameRoomDetail(room.id)
-      onRoomUpdated(latest)
+      onRoomUpdatedRef.current(latest)
     } catch (err) {
       const msg = err instanceof Error ? err.message : ''
       if (/unavailable|not found|closed|ended|cancelled/i.test(msg)) {
-        onRoomUpdated(null)
+        onRoomUpdatedRef.current(null)
       }
       // Transient offline blips keep the lobby intact and retry automatically
     }
-  }, [room.id, onRoomUpdated])
+  }, [room.id])
 
   useEffect(() => {
     saveActiveGameSession({
@@ -142,11 +150,11 @@ export default function GameLobby({
         setEditOpen(false)
         return true
       }
-      onBackHome()
+      onBackHomeRef.current()
       return true
     })
     return () => setGameBackGuard(null)
-  }, [inviteOpen, editOpen, onBackHome])
+  }, [inviteOpen, editOpen])
 
   useEffect(() => {
     const triggerDebounced = () => {
@@ -161,10 +169,13 @@ export default function GameLobby({
       triggerDebounced,
       status => setLiveStatus(status),
     )
-    // Snappy 3.5s fallback lobby sync guarantees players joining/leaving always show automatically
+    // Snappy fallback lobby sync guarantees players joining/leaving always show automatically
+    let tick = 0
     const syncTimer = window.setInterval(() => {
+      tick += 1
+      if (liveStatusRef.current === 'SUBSCRIBED' && tick % 2 === 1) return
       void refreshRoom()
-    }, liveStatus === 'SUBSCRIBED' ? 6000 : 3000)
+    }, 3000)
     const onOnline = () => {
       auditGps()
       void refreshRoom()
@@ -184,13 +195,13 @@ export default function GameLobby({
       window.removeEventListener('online', onOnline)
       if (appSub) void appSub.then(h => h.remove())
     }
-  }, [room.id, refreshRoom, liveStatus, auditGps])
+  }, [room.id, refreshRoom, auditGps])
 
   useEffect(() => {
     if (room.status === 'in_progress' && room.activeMatchId) {
-      onMatchStarted(room.activeMatchId)
+      onMatchStartedRef.current(room.activeMatchId)
     }
-  }, [room.status, room.activeMatchId, onMatchStarted])
+  }, [room.status, room.activeMatchId])
 
   const handleStartMatch = async () => {
     if (actionLockRef.current) return
