@@ -30,12 +30,28 @@
   color: var(--gm-ink);
   border: 1px solid var(--gm-border);
   box-shadow: 0 20px 50px rgba(8, 10, 20, .35);
+  overscroll-behavior: contain;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
+  touch-action: pan-y;
+}
+.games-page input,
+.games-page textarea,
+.games-page select {
+  -webkit-user-select: text;
+  user-select: text;
 }
 
 @media (max-width: 650px) {
   .games-page {
     border-radius: 18px;
     padding: 12px 12px calc(108px + var(--safe-inset-bottom, 0px));
+  }
+  .games-cta-primary,
+  .games-cta-secondary {
+    min-height: 46px;
   }
 }
 
@@ -878,6 +894,7 @@
   overflow: hidden;
   border: 1px solid rgba(255, 255, 255, .14);
   background: #0f172a;
+  touch-action: none;
 }
 .games-map-canvas { width: 100%; height: 100% }
 .games-map-hud-controls { position: absolute; top: 10px; right: 10px; z-index: 6; display: flex; flex-direction: column; gap: 6px }
@@ -1182,3 +1199,136 @@
 .games-gps-gate-copy p { margin: 4px 0 0; font-size: 13px; color: #cbd5e1; max-width: 420px; line-height: 1.45 }
 .games-gps-gate-copy small { display: block; margin-top: 6px; font-size: 11.5px; color: #fda4af }
 .games-gps-gate-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center }
+
+/* Android Tactile Mis-Touch Guards & Frosted Glass Back Shield */
+.games-cta-secondary,
+.games-tab,
+.games-back-pill,
+.games-minimize-btn,
+.games-ability-btn {
+  transition: transform 100ms ease-out, opacity 120ms ease, background 150ms ease;
+}
+.games-cta-secondary:active,
+.games-tab:active,
+.games-back-pill:active,
+.games-minimize-btn:active,
+.games-ability-btn:active {
+  transform: scale(.965);
+}
+
+.games-kick-confirm {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.games-match-banner-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.games-minimize-btn {
+  min-height: 36px;
+  padding: 0 11px;
+  border-radius: 11px;
+  border: 1px solid rgba(255, 255, 255, .18);
+  background: rgba(15, 23, 42, .65);
+  backdrop-filter: blur(10px);
+  color: #e2e8f0;
+  font-size: 12px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+}
+
+.games-back-sheet-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  padding: 16px 14px calc(18px + var(--safe-inset-bottom, 0px));
+  background: rgba(6, 8, 16, .62);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+}
+
+.games-back-sheet {
+  width: 100%;
+  max-width: 460px;
+  border-radius: 24px;
+  padding: 10px 18px 20px;
+  background: rgba(20, 22, 36, .78);
+  backdrop-filter: blur(18px) saturate(165%);
+  -webkit-backdrop-filter: blur(18px) saturate(165%);
+  border: 1px solid rgba(255, 255, 255, .2);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, .24),
+    0 24px 56px rgba(2, 4, 14, .65);
+  color: #f8fafc;
+}
+
+.games-back-sheet-handle {
+  width: 38px;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, .28);
+  margin: 2px auto 12px;
+}
+
+.games-back-sheet-head h3 {
+  margin: 4px 0 6px;
+  font-size: 18px;
+  font-weight: 800;
+  color: #ffffff;
+}
+
+.games-back-sheet-head p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: #cbd5e1;
+}
+
+.games-back-sheet-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  margin-top: 16px;
+}
+
+.games-back-sheet-actions > button,
+.games-back-sheet-danger-group > button {
+  width: 100%;
+  min-height: 48px;
+}
+
+.games-sheet-exit-trigger {
+  color: #fda4af;
+  border-color: rgba(244, 63, 94, .34);
+}
+
+.games-back-sheet-danger-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 4px;
+  border-top: 1px solid rgba(255, 255, 255, .1);
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .games-back-sheet {
+    background: #141624;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+  .games-back-sheet-backdrop {
+    background: rgba(6, 8, 16, .84);
+    backdrop-filter: none;
+  }
+}

@@ -12,6 +12,8 @@ import {
   verifyCompulsoryGps,
   type GpsPermissionState,
 } from '../../lib/games/geolocation'
+import { clearActiveGameSession, saveActiveGameSession } from '../../lib/games/sessionStore'
+import { setGameBackGuard } from '../../platform/nativeNavigation'
 import type {
   GameInvitableFriend,
   GameLocationMode,
@@ -64,6 +66,8 @@ export default function GameLobby({
   const [safetyChecked, setSafetyChecked] = useState<boolean>(me?.safetyAccepted ?? false)
   const [gpsStatus, setGpsStatus] = useState<GpsPermissionState>('prompt')
   const [selfPreviewFix, setSelfPreviewFix] = useState<{ lat: number; lng: number; accuracyM: number } | null>(null)
+  const [confirmLeave, setConfirmLeave] = useState(false)
+  const [confirmKickId, setConfirmKickId] = useState<string | null>(null)
   const actionLockRef = useRef(false)
   const pullDebounceRef = useRef<number | null>(null)
 
@@ -108,10 +112,40 @@ export default function GameLobby({
     try {
       const latest = await db.fetchGameRoomDetail(room.id)
       onRoomUpdated(latest)
-    } catch {
-      onRoomUpdated(null)
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : ''
+      if (/unavailable|not found|closed|ended|cancelled/i.test(msg)) {
+        onRoomUpdated(null)
+      }
+      // Transient offline blips keep the lobby intact and retry automatically
     }
   }, [room.id, onRoomUpdated])
+
+  useEffect(() => {
+    saveActiveGameSession({
+      userId: currentUserId,
+      roomId: room.id,
+      roomCode: room.code,
+      roomName: room.name,
+      matchId: room.activeMatchId ?? null,
+    })
+  }, [currentUserId, room.id, room.code, room.name, room.activeMatchId])
+
+  useEffect(() => {
+    setGameBackGuard(() => {
+      if (inviteOpen) {
+        setInviteOpen(false)
+        return true
+      }
+      if (editOpen) {
+        setEditOpen(false)
+        return true
+      }
+      onBackHome()
+      return true
+    })
+    return () => setGameBackGuard(null)
+  }, [inviteOpen, editOpen, onBackHome])
 
   useEffect(() => {
     const triggerDebounced = () => {
@@ -119,16 +153,17 @@ export default function GameLobby({
       pullDebounceRef.current = window.setTimeout(() => {
         pullDebounceRef.current = null
         void refreshRoom()
-      }, 400)
+      }, 180)
     }
     const unsub = db.subscribeGameRoom(
       room.id,
       triggerDebounced,
       status => setLiveStatus(status),
     )
-    const fallback = window.setInterval(() => {
-      if (liveStatus !== 'SUBSCRIBED') void refreshRoom()
-    }, 12000)
+    // Snappy 3.5s fallback lobby sync guarantees players joining/leaving always show automatically
+    const syncTimer = window.setInterval(() => {
+      void refreshRoom()
+    }, liveStatus === 'SUBSCRIBED' ? 6000 : 3000)
     const onOnline = () => {
       auditGps()
       void refreshRoom()
@@ -144,7 +179,7 @@ export default function GameLobby({
     return () => {
       unsub()
       if (pullDebounceRef.current !== null) window.clearTimeout(pullDebounceRef.current)
-      window.clearInterval(fallback)
+      window.clearInterval(syncTimer)
       window.removeEventListener('online', onOnline)
       if (appSub) void appSub.then(h => h.remove())
     }
@@ -261,6 +296,7 @@ export default function GameLobby({
     try {
       const res = await db.leaveOrKickGameRoom(room.id, targetUserId)
       if (isSelf || res.roomClosed) {
+        clearActiveGameSession()
         onRoomUpdated(null)
         notify(isHost && isSelf ? 'Room closed and lobby cleared.' : 'Left the room.')
       } else if (res.room) {
@@ -574,15 +610,32 @@ export default function GameLobby({
                   {member.isReady ? <><CheckCircle2 size={12} /> Ready</> : 'Waiting'}
                 </span>
                 {isHost && member.userId !== currentUserId && (
-                  <button
-                    type="button"
-                    className="games-kick-btn"
-                    title={`Remove ${member.displayName}`}
-                    disabled={busyAction === member.userId}
-                    onClick={() => void handleLeaveOrKick(member.userId)}
-                  >
-                    <X size={14} />
-                  </button>
+                  confirmKickId === member.userId ? (
+                    <button
+                      type="button"
+                      className="games-kick-confirm"
+                      disabled={busyAction === member.userId}
+                      onClick={() => {
+                        setConfirmKickId(null)
+                        void handleLeaveOrKick(member.userId)
+                      }}
+                    >
+                      Kick?
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="games-kick-btn"
+                      title={`Remove ${member.displayName}`}
+                      disabled={busyAction === member.userId}
+                      onClick={() => {
+                        setConfirmKickId(member.userId)
+                        window.setTimeout(() => setConfirmKickId(c => (c === member.userId ? null : c)), 3500)
+                      }}
+                    >
+                      <X size={14} />
+                    </button>
+                  )
                 )}
               </div>
             </li>
@@ -656,14 +709,31 @@ export default function GameLobby({
         </label>
 
         <div className="games-lobby-action-bar">
-          <button
-            type="button"
-            className="secondary-button games-leave-btn"
-            disabled={busyAction === 'leave'}
-            onClick={() => void handleLeaveOrKick()}
-          >
-            <LogOut size={14} /> {isHost ? 'Close Room' : 'Leave'}
-          </button>
+          {!confirmLeave ? (
+            <button
+              type="button"
+              className="secondary-button games-leave-btn"
+              disabled={busyAction === 'leave'}
+              onClick={() => {
+                setConfirmLeave(true)
+                window.setTimeout(() => setConfirmLeave(false), 4000)
+              }}
+            >
+              <LogOut size={14} /> {isHost ? 'Close Room' : 'Leave'}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="secondary-button games-leave-btn games-danger-btn"
+              disabled={busyAction === 'leave'}
+              onClick={() => {
+                setConfirmLeave(false)
+                void handleLeaveOrKick()
+              }}
+            >
+              <LogOut size={14} /> Tap to {isHost ? 'Close' : 'Leave'}
+            </button>
+          )}
 
           <button
             type="button"

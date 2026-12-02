@@ -5107,10 +5107,63 @@ import type {
   UpdateRoomPatch,
 } from './games/types'
 
+/**
+ * Honest error formatter for CAMPUS Games RPCs — translates network / rate-limit
+ * issues cleanly without ever mis-blaming unrelated 0001 feed migrations.
+ */
+function gamesErrorMessage(error: unknown): string {
+  const anyError = error as { message?: string } | null
+  const raw = String(anyError?.message ?? error ?? 'Something went wrong.')
+  if (/failed to fetch|networkerror|load failed/i.test(raw)) {
+    return 'Network unreachable — retrying cleanly once signal stabilizes.'
+  }
+  if (/rate limit|too many/i.test(raw)) return 'Too many requests — wait a moment.'
+  if (/jwt|not authenticated|signin/i.test(raw)) return 'Please sign in again to continue playing.'
+  return raw
+}
+
+type RealtimeBroadcastChannel = ReturnType<NonNullable<typeof supabase>['channel']>
+const activeRoomChannels = new Map<string, RealtimeBroadcastChannel>()
+const activeMatchChannels = new Map<string, RealtimeBroadcastChannel>()
+
+function broadcastRoomPulse(roomId: string): void {
+  if (!supabase || !roomId) return
+  const existing = activeRoomChannels.get(roomId)
+  if (existing) {
+    void existing.send({ type: 'broadcast', event: 'room_sync', payload: { ts: Date.now() } })
+    return
+  }
+  const ch = supabase.channel(`game-room:${roomId}`, { config: { broadcast: { self: false } } })
+  ch.subscribe(status => {
+    if (status === 'SUBSCRIBED') {
+      void ch.send({ type: 'broadcast', event: 'room_sync', payload: { ts: Date.now() } }).finally(() => {
+        setTimeout(() => { void supabase?.removeChannel(ch) }, 400)
+      })
+    }
+  })
+}
+
+function broadcastMatchPulse(matchId: string): void {
+  if (!supabase || !matchId) return
+  const existing = activeMatchChannels.get(matchId)
+  if (existing) {
+    void existing.send({ type: 'broadcast', event: 'match_sync', payload: { ts: Date.now() } })
+    return
+  }
+  const ch = supabase.channel(`game-match:${matchId}`, { config: { broadcast: { self: false } } })
+  ch.subscribe(status => {
+    if (status === 'SUBSCRIBED') {
+      void ch.send({ type: 'broadcast', event: 'match_sync', payload: { ts: Date.now() } }).finally(() => {
+        setTimeout(() => { void supabase?.removeChannel(ch) }, 400)
+      })
+    }
+  })
+}
+
 export async function fetchGamesHome(): Promise<GamesHomeSummary> {
   if (!supabase) throw new Error('CAMPUS is not connected.')
   const { data, error } = await supabase.rpc('games_home_summary')
-  if (error) throw new Error(friendlyMessage(error))
+  if (error) throw new Error(gamesErrorMessage(error))
   return (data ?? {
     stats: {
       gamesPlayed: 0,
@@ -5144,7 +5197,7 @@ export async function fetchGamesLeaderboard(
     p_scope: scope,
     p_limit: limit,
   })
-  if (error) throw new Error(friendlyMessage(error))
+  if (error) throw new Error(gamesErrorMessage(error))
   const rows = (data ?? []) as Record<string, unknown>[]
   return rows.map(r => ({
     userId: String(r.user_id ?? ''),
@@ -5177,7 +5230,7 @@ function unwrapGameRoomResponse(data: unknown, fallbackMsg: string): GameRoomDet
 export async function createGameRoom(input: CreateRoomInput): Promise<GameRoomDetail> {
   if (!supabase) throw new Error('CAMPUS is not connected.')
   const { data, error } = await supabase.rpc('game_create_room', { p_params: input })
-  if (error) throw new Error(friendlyMessage(error))
+  if (error) throw new Error(gamesErrorMessage(error))
   return unwrapGameRoomResponse(data, 'Could not create game room.')
 }
 
@@ -5187,14 +5240,16 @@ export async function joinGameRoom(params: { code?: string; roomId?: string }): 
     p_code: params.code?.trim().toUpperCase() || null,
     p_room_id: params.roomId || null,
   })
-  if (error) throw new Error(friendlyMessage(error))
-  return unwrapGameRoomResponse(data, 'Could not join game room.')
+  if (error) throw new Error(gamesErrorMessage(error))
+  const room = unwrapGameRoomResponse(data, 'Could not join game room.')
+  broadcastRoomPulse(room.id)
+  return room
 }
 
 export async function fetchGameRoomDetail(roomId: string): Promise<GameRoomDetail> {
   if (!supabase) throw new Error('CAMPUS is not connected.')
   const { data, error } = await supabase.rpc('game_room_detail', { p_room_id: roomId })
-  if (error) throw new Error(friendlyMessage(error))
+  if (error) throw new Error(gamesErrorMessage(error))
   return unwrapGameRoomResponse(data, 'Room unavailable.')
 }
 
@@ -5209,8 +5264,10 @@ export async function setGameRoomReady(
     p_ready: ready,
     p_safety_accepted: safetyAccepted,
   })
-  if (error) throw new Error(friendlyMessage(error))
-  return unwrapGameRoomResponse(data, 'Could not update ready state.')
+  if (error) throw new Error(gamesErrorMessage(error))
+  const room = unwrapGameRoomResponse(data, 'Could not update ready state.')
+  broadcastRoomPulse(roomId)
+  return room
 }
 
 export async function updateGameRoomSettings(
@@ -5222,8 +5279,10 @@ export async function updateGameRoomSettings(
     p_room_id: roomId,
     p_patch: patch,
   })
-  if (error) throw new Error(friendlyMessage(error))
-  return unwrapGameRoomResponse(data, 'Could not update room settings.')
+  if (error) throw new Error(gamesErrorMessage(error))
+  const room = unwrapGameRoomResponse(data, 'Could not update room settings.')
+  broadcastRoomPulse(roomId)
+  return room
 }
 
 export async function leaveOrKickGameRoom(
@@ -5235,7 +5294,7 @@ export async function leaveOrKickGameRoom(
     p_room_id: roomId,
     p_target_user: targetUserId ?? null,
   })
-  if (error) throw new Error(friendlyMessage(error))
+  if (error) throw new Error(gamesErrorMessage(error))
   const payload = (data ?? {}) as {
     ok?: boolean
     error?: string
@@ -5243,6 +5302,7 @@ export async function leaveOrKickGameRoom(
     room?: GameRoomDetail | null
   }
   if (payload.error) throw new Error(payload.error)
+  broadcastRoomPulse(roomId)
   return {
     roomClosed: Boolean(payload.roomClosed),
     room: payload.room ?? null,
@@ -5254,7 +5314,7 @@ export async function listInvitableFriends(roomId: string): Promise<GameInvitabl
   const { data, error } = await supabase.rpc('game_list_invitable_friends', {
     p_room_id: roomId,
   })
-  if (error) throw new Error(friendlyMessage(error))
+  if (error) throw new Error(gamesErrorMessage(error))
   if (data && !Array.isArray(data) && typeof data === 'object' && 'error' in (data as Record<string, unknown>)) {
     throw new Error(String((data as { error: string }).error))
   }
@@ -5267,9 +5327,10 @@ export async function inviteFriendToGame(roomId: string, inviteeId: string): Pro
     p_room_id: roomId,
     p_invitee_id: inviteeId,
   })
-  if (error) throw new Error(friendlyMessage(error))
+  if (error) throw new Error(gamesErrorMessage(error))
   const payload = (data ?? {}) as { ok?: boolean; error?: string }
   if (payload.error) throw new Error(payload.error)
+  broadcastRoomPulse(roomId)
 }
 
 export async function respondGameInvite(
@@ -5281,7 +5342,7 @@ export async function respondGameInvite(
     p_invite_id: inviteId,
     p_accept: accept,
   })
-  if (error) throw new Error(friendlyMessage(error))
+  if (error) throw new Error(gamesErrorMessage(error))
   const payload = (data ?? {}) as {
     ok?: boolean
     error?: string
@@ -5289,6 +5350,7 @@ export async function respondGameInvite(
     room?: GameRoomDetail | null
   }
   if (payload.error) throw new Error(payload.error)
+  if (payload.room?.id) broadcastRoomPulse(payload.room.id)
   return {
     declined: Boolean(payload.declined),
     room: payload.room ?? null,
@@ -5314,14 +5376,14 @@ export async function saveCustomGameArena(params: {
     p_radius_m: params.radiusM,
     p_safety_notes: params.safetyNotes ?? '',
   })
-  if (error) throw new Error(friendlyMessage(error))
+  if (error) throw new Error(gamesErrorMessage(error))
   const payload = (data ?? {}) as { ok?: boolean; error?: string; arena?: GameArena }
   if (payload.error) throw new Error(payload.error)
   if (!payload.arena) throw new Error('Could not save play zone.')
   return payload.arena
 }
 
-/** Realtime lobby watcher for room settings, joined members, and pending invites. */
+/** Realtime lobby watcher: DB WAL changes + instant low-latency Broadcast channel. */
 export function subscribeGameRoom(
   roomId: string,
   onChange: () => void,
@@ -5330,7 +5392,7 @@ export function subscribeGameRoom(
   if (!supabase) return () => {}
   const client = supabase
   const channel = client
-    .channel(`game-room:${roomId}`)
+    .channel(`game-room:${roomId}`, { config: { broadcast: { self: false } } })
     .on(
       'postgres_changes',
       { event: '*', schema: 'public', table: 'game_rooms', filter: `id=eq.${roomId}` },
@@ -5346,13 +5408,23 @@ export function subscribeGameRoom(
       { event: '*', schema: 'public', table: 'game_room_invites', filter: `room_id=eq.${roomId}` },
       () => onChange(),
     )
+    .on(
+      'postgres_changes',
+      { event: 'INSERT', schema: 'public', table: 'game_matches', filter: `room_id=eq.${roomId}` },
+      () => onChange(),
+    )
+    .on('broadcast', { event: 'room_sync' }, () => onChange())
     .subscribe(status => onStatus?.(status))
+  activeRoomChannels.set(roomId, channel)
   return () => {
+    if (activeRoomChannels.get(roomId) === channel) {
+      activeRoomChannels.delete(roomId)
+    }
     void client.removeChannel(channel)
   }
 }
 
-/** Realtime watcher for incoming friend game invites on Games Home. */
+/** Realtime watcher for incoming friend invites AND open public/friend rooms on Games Home. */
 export function subscribeGameInvites(userId: string, onChange: () => void): () => void {
   if (!supabase || !userId) return () => {}
   const client = supabase
@@ -5361,6 +5433,11 @@ export function subscribeGameInvites(userId: string, onChange: () => void): () =
     .on(
       'postgres_changes',
       { event: '*', schema: 'public', table: 'game_room_invites', filter: `invitee_id=eq.${userId}` },
+      () => onChange(),
+    )
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'game_rooms' },
       () => onChange(),
     )
     .subscribe()
@@ -5412,8 +5489,10 @@ function unwrapMatchResponse(
 export async function startGameMatch(roomId: string): Promise<GameMatchState> {
   if (!supabase) throw new Error('CAMPUS is not connected.')
   const { data, error } = await supabase.rpc('game_start_match', { p_room_id: roomId })
-  if (error) throw new Error(friendlyMessage(error))
-  return unwrapMatchResponse(data, 'Could not start match.').match
+  if (error) throw new Error(gamesErrorMessage(error))
+  const match = unwrapMatchResponse(data, 'Could not start match.').match
+  broadcastRoomPulse(roomId)
+  return match
 }
 
 export async function fetchGameMatchState(matchId: string): Promise<{
@@ -5422,7 +5501,7 @@ export async function fetchGameMatchState(matchId: string): Promise<{
 }> {
   if (!supabase) throw new Error('CAMPUS is not connected.')
   const { data, error } = await supabase.rpc('game_match_state', { p_match_id: matchId })
-  if (error) throw new Error(friendlyMessage(error))
+  if (error) throw new Error(gamesErrorMessage(error))
   const res = unwrapMatchResponse(data, 'Match data unavailable.')
   return { match: res.match, cooldowns: res.cooldowns ?? {} }
 }
@@ -5448,7 +5527,7 @@ export async function updateMatchGps(
     p_speed_mps: fix.speedMps,
     p_client_ts: fix.timestamp ? new Date(fix.timestamp).toISOString() : new Date().toISOString(),
   })
-  if (error) throw new Error(friendlyMessage(error))
+  if (error) throw new Error(gamesErrorMessage(error))
   return unwrapMatchResponse(data, 'GPS sync failed.')
 }
 
@@ -5458,8 +5537,10 @@ export async function attemptMatchCapture(matchId: string, targetUserId: string)
     p_match_id: matchId,
     p_target_user: targetUserId,
   })
-  if (error) throw new Error(friendlyMessage(error))
-  return unwrapMatchResponse(data, 'Capture failed.').match
+  if (error) throw new Error(gamesErrorMessage(error))
+  const match = unwrapMatchResponse(data, 'Capture failed.').match
+  broadcastMatchPulse(matchId)
+  return match
 }
 
 export async function useMatchAbility(
@@ -5473,8 +5554,10 @@ export async function useMatchAbility(
     p_ability_key: abilityKey,
     p_target_user: targetUserId ?? null,
   })
-  if (error) throw new Error(friendlyMessage(error))
-  return unwrapMatchResponse(data, 'Could not activate ability.')
+  if (error) throw new Error(gamesErrorMessage(error))
+  const res = unwrapMatchResponse(data, 'Could not activate ability.')
+  broadcastMatchPulse(matchId)
+  return res
 }
 
 export async function completeMatchObjective(matchId: string, objectiveId: string) {
@@ -5483,25 +5566,31 @@ export async function completeMatchObjective(matchId: string, objectiveId: strin
     p_match_id: matchId,
     p_objective_id: objectiveId,
   })
-  if (error) throw new Error(friendlyMessage(error))
-  return unwrapMatchResponse(data, 'Could not complete objective.')
+  if (error) throw new Error(gamesErrorMessage(error))
+  const res = unwrapMatchResponse(data, 'Could not complete objective.')
+  broadcastMatchPulse(matchId)
+  return res
 }
 
 export async function emergencyExitMatch(matchId: string): Promise<GameMatchState> {
   if (!supabase) throw new Error('CAMPUS is not connected.')
   const { data, error } = await supabase.rpc('game_emergency_exit', { p_match_id: matchId })
-  if (error) throw new Error(friendlyMessage(error))
-  return unwrapMatchResponse(data, 'Could not exit match.').match
+  if (error) throw new Error(gamesErrorMessage(error))
+  const match = unwrapMatchResponse(data, 'Could not exit match.').match
+  broadcastMatchPulse(matchId)
+  return match
 }
 
 export async function cancelMatchAsHost(matchId: string): Promise<GameMatchState> {
   if (!supabase) throw new Error('CAMPUS is not connected.')
   const { data, error } = await supabase.rpc('game_cancel_match', { p_match_id: matchId })
-  if (error) throw new Error(friendlyMessage(error))
-  return unwrapMatchResponse(data, 'Could not cancel match.').match
+  if (error) throw new Error(gamesErrorMessage(error))
+  const match = unwrapMatchResponse(data, 'Could not cancel match.').match
+  broadcastMatchPulse(matchId)
+  return match
 }
 
-/** Realtime watcher for match phase, players, objectives, events & clues (never raw GPS table). */
+/** Realtime watcher for match phase, players, objectives, events, clues & instant broadcast. */
 export function subscribeGameMatch(
   matchId: string,
   onChange: () => void,
@@ -5510,7 +5599,7 @@ export function subscribeGameMatch(
   if (!supabase || !matchId) return () => {}
   const client = supabase
   const channel = client
-    .channel(`game-match:${matchId}`)
+    .channel(`game-match:${matchId}`, { config: { broadcast: { self: false } } })
     .on(
       'postgres_changes',
       { event: '*', schema: 'public', table: 'game_matches', filter: `id=eq.${matchId}` },
@@ -5536,8 +5625,13 @@ export function subscribeGameMatch(
       { event: '*', schema: 'public', table: 'game_clue_pings', filter: `match_id=eq.${matchId}` },
       () => onChange(),
     )
+    .on('broadcast', { event: 'match_sync' }, () => onChange())
     .subscribe(status => onStatus?.(status))
+  activeMatchChannels.set(matchId, channel)
   return () => {
+    if (activeMatchChannels.get(matchId) === channel) {
+      activeMatchChannels.delete(matchId)
+    }
     void client.removeChannel(channel)
   }
 }

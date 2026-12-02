@@ -19,6 +19,7 @@ import { initNativeNavigation } from './platform/nativeNavigation'
 import { initNativePush, reconcileNativePush } from './platform/nativePush'
 import { onAppResume } from './platform/lifecycle'
 import * as navHistory from './lib/navHistory'
+import { subscribeActiveGameSession, type ActiveGameSession } from './lib/games/sessionStore'
 import * as db from './lib/db'
 import { uploadPostMedia, type StorageProvider } from './services/mediaUploadService'
 import WelcomeScreen from './components/WelcomeScreen'
@@ -459,6 +460,8 @@ function CAMPUSApp() {
   const [openEventSlug, setOpenEventSlug] = useState<string | null>(null)
   const [openListingSlug, setOpenListingSlug] = useState<string | null>(null)
   const [pendingGameCode, setPendingGameCode] = useState<string | null>(null)
+  const [activeGameSession, setActiveGameSession] = useState<ActiveGameSession | null>(null)
+  useEffect(() => subscribeActiveGameSession(user?.id, setActiveGameSession), [user?.id])
   const [chatDraft, setChatDraft] = useState<string | null>(null)
   const [clubs, setClubs] = useState<db.Club[]>([])
   const openCommunityIdRef = useRef<string | null>(null)
@@ -3863,6 +3866,23 @@ function CAMPUSApp() {
           <small>CAMPUS · Built for students, by students. © 2026</small>
         </footer>
       </aside>
+
+      {activeGameSession && activeNav !== 'Campus Games' && status === 'member' && !authMode && !composer && (
+        <button
+          type="button"
+          className="campus-game-rejoin-dock"
+          onClick={() => navigate('Campus Games')}
+          aria-label={`Resume ${activeGameSession.matchId ? 'live match' : 'game lobby'} in ${activeGameSession.roomName}`}
+        >
+          <span className="campus-game-rejoin-pulse" aria-hidden="true" />
+          <Gamepad2 size={16} aria-hidden="true" />
+          <span className="campus-game-rejoin-copy">
+            <b>{activeGameSession.matchId ? 'Live Manhunt Active' : 'Game Lobby Active'}</b>
+            <small>{activeGameSession.roomName} · Tap to resume</small>
+          </span>
+          <span className="campus-game-rejoin-cta">Resume →</span>
+        </button>
+      )}
 
       {!(dmThread && isMobileViewport()) && (
         <nav className="mobile-bottom-nav">

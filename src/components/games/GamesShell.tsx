@@ -16,6 +16,7 @@ import {
   normalizeRoomCode,
   xpProgressInLevel,
 } from '../../lib/games/registry'
+import { clearActiveGameSession } from '../../lib/games/sessionStore'
 import type {
   GameArena,
   GameLeaderboardScope,
@@ -111,6 +112,7 @@ export default function GamesShell({
   const actionMutexRef = useRef(false)
   const gpsCheckMutexRef = useRef(false)
   const pendingDeepLinkRef = useRef<string | null>(null)
+  const minimizedRef = useRef(false)
 
   const ensureCompulsoryGps = useCallback(async (onPass: () => void) => {
     if (gpsCheckMutexRef.current) return
@@ -143,7 +145,7 @@ export default function GamesShell({
       const res = await db.fetchGamesHome()
       if (res.error) throw new Error(res.error)
       setSummary(res)
-      if (res.currentRoom) {
+      if (res.currentRoom && !minimizedRef.current) {
         const roomToResume = res.currentRoom
         void ensureCompulsoryGps(() => {
           setActiveRoom(roomToResume)
@@ -152,6 +154,9 @@ export default function GamesShell({
             setActiveMatchId(roomToResume.activeMatchId)
           }
         })
+      } else if (!res.currentRoom) {
+        minimizedRef.current = false
+        clearActiveGameSession()
       }
       if (res.arenas.length > 0) {
         setSelectedArena(prev => prev ?? res.arenas[0])
@@ -397,7 +402,7 @@ export default function GamesShell({
   }
 
   return (
-    <div className="games-page">
+    <div className="games-page" data-no-page-swipe="true">
       {/* Arena Header */}
       <header className="games-head">
         <div className="games-head-brand">
@@ -494,7 +499,16 @@ export default function GamesShell({
           currentUserId={identity.id}
           isHost={activeRoom?.hostId === identity.id}
           notify={notify}
+          onMinimizeMatch={() => {
+            minimizedRef.current = true
+            setActiveMatchId(null)
+            setActiveRoom(null)
+            notify('Match still active — tap Resume anytime.')
+            void loadHome()
+          }}
           onFinishedExit={() => {
+            minimizedRef.current = false
+            clearActiveGameSession()
             setActiveMatchId(null)
             setInitialMatchSnapshot(null)
             setActiveRoom(null)
@@ -508,13 +522,19 @@ export default function GamesShell({
           notify={notify}
           onRoomUpdated={next => {
             setActiveRoom(next)
-            if (!next) void loadHome()
+            if (!next) {
+              minimizedRef.current = false
+              clearActiveGameSession()
+              void loadHome()
+            }
           }}
           onMatchStarted={(matchId, initial) => {
+            minimizedRef.current = false
             setInitialMatchSnapshot(initial ?? null)
             setActiveMatchId(matchId)
           }}
           onBackHome={() => {
+            minimizedRef.current = true
             setActiveRoom(null)
             void loadHome()
           }}
@@ -780,6 +800,7 @@ export default function GamesShell({
                 onClick={() => {
                   const room = summary.currentRoom
                   if (!room) return
+                  minimizedRef.current = false
                   void ensureCompulsoryGps(() => {
                     setActiveRoom(room)
                     setSelectedGameKey(room.gameKey || 'manhunt')

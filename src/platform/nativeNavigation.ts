@@ -20,6 +20,12 @@ import { isNativeApp, publicWebOrigin } from './platform'
  */
 let installed = false
 let lastBackPress = 0
+let activeGameBackGuard: (() => boolean) | null = null
+
+/** Allows active multiplayer game screens to intercept hardware Back safely. */
+export function setGameBackGuard(guard: (() => boolean) | null): void {
+  activeGameBackGuard = guard
+}
 
 export function initNativeNavigation(
   onExitHint: (message: string) => void,
@@ -29,6 +35,7 @@ export function initNativeNavigation(
   installed = true
 
   void CapacitorApp.addListener('backButton', () => {
+    if (activeGameBackGuard?.()) return
     const beforeOverlay = navHistory.decodeState(window.history.state)
     if (navHistory.closeTopOverlay()) {
       if (beforeOverlay?.overlay && beforeOverlay.d > 0) window.history.back()

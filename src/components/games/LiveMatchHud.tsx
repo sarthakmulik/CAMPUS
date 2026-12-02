@@ -3,7 +3,7 @@ import { Capacitor } from '@capacitor/core'
 import { App } from '@capacitor/app'
 import {
   AlertTriangle, Compass, Crosshair, EyeOff, Flag, Footprints, LogOut,
-  Navigation, Radio, Shield, ShieldAlert, Skull, Sparkles, Timer, Trophy, Users, WifiOff, XCircle, Zap,
+  Minimize2, Navigation, Radio, Shield, ShieldAlert, Skull, Sparkles, Timer, Trophy, Users, WifiOff, XCircle, Zap,
 } from 'lucide-react'
 import * as db from '../../lib/db'
 import { computeTargetVector, formatDistanceMeters } from '../../lib/games/geo'
@@ -21,8 +21,10 @@ import {
   RUNNER_ABILITIES,
   turnDirectionLabel,
 } from '../../lib/games/registry'
+import { clearActiveGameSession, saveActiveGameSession } from '../../lib/games/sessionStore'
 import { predictPlayerPosition, shouldPublishGpsFix } from '../../lib/games/telemetryEngine'
 import type { GameAbilityKey, GameMatchState } from '../../lib/games/types'
+import { setGameBackGuard } from '../../platform/nativeNavigation'
 import GpsRequiredGate from './GpsRequiredGate'
 import type { MapClueMarker, MapObjectiveMarker, MapPlayerMarker } from './TacticalMap3D'
 
@@ -34,6 +36,7 @@ type Props = {
   currentUserId: string
   isHost: boolean
   notify: (msg: string) => void
+  onMinimizeMatch?: () => void
   onFinishedExit: () => void
 }
 
@@ -54,6 +57,7 @@ export default function LiveMatchHud({
   currentUserId,
   isHost,
   notify,
+  onMinimizeMatch,
   onFinishedExit,
 }: Props) {
   const [match, setMatch] = useState<GameMatchState | null>(initialMatch)
@@ -74,6 +78,7 @@ export default function LiveMatchHud({
   const [queuedFixesCount, setQueuedFixesCount] = useState<number>(0)
   const [busyKey, setBusyKey] = useState<string | null>(null)
   const [confirmExitOpen, setConfirmExitOpen] = useState(false)
+  const [backGuardSheetOpen, setBackGuardSheetOpen] = useState(false)
 
   // Concurrency / Race Condition Guards (single-flight & monotonic sequence stamps)
   const mountedRef = useRef(true)
@@ -239,6 +244,69 @@ export default function LiveMatchHud({
       if (appSub) void appSub.then(h => h.remove())
     }
   }, [matchId, pullMatchState, scheduleDebouncedPull, dispatchGpsFix, runCompulsoryGpsAudit, realtimeStatus])
+
+  // Persist active match for 1-tap instant rejoin anywhere in CAMPUS + shield Android hardware Back
+  const isMatchLive = !match || (match.phase !== 'ended' && match.phase !== 'cancelled')
+  useEffect(() => {
+    if (!match) return
+    if (match.phase === 'ended' || match.phase === 'cancelled') {
+      clearActiveGameSession()
+      return
+    }
+    saveActiveGameSession({
+      userId: currentUserId,
+      roomId: match.roomId,
+      roomCode: 'LIVE',
+      roomName: match.arenaName || 'Real-World Manhunt',
+      matchId: match.id,
+    })
+  }, [match?.id, match?.roomId, match?.arenaName, match?.phase, currentUserId])
+
+  useEffect(() => {
+    if (!isMatchLive) {
+      setGameBackGuard(null)
+      return
+    }
+    setGameBackGuard(() => {
+      setBackGuardSheetOpen(true)
+      return true
+    })
+    return () => setGameBackGuard(null)
+  }, [isMatchLive])
+
+  // Keep screen awake during active match so Android/mobile pocket & idle screen-off doesn't pause GPS
+  useEffect(() => {
+    if (!isMatchLive || typeof navigator === 'undefined') return
+    type WakeSentinelLike = { release: () => Promise<void> }
+    const navWithWakeLock = navigator as Navigator & {
+      wakeLock?: { request: (type: 'screen') => Promise<WakeSentinelLike> }
+    }
+    if (!navWithWakeLock.wakeLock) return
+    let active = true
+    let sentinel: WakeSentinelLike | null = null
+    const acquire = async () => {
+      try {
+        const next = await navWithWakeLock.wakeLock?.request('screen')
+        if (!active) {
+          void next?.release().catch(() => undefined)
+          return
+        }
+        sentinel = next ?? null
+      } catch {
+        // Wake lock unsupported or battery saver declined — GPS watch still works normally
+      }
+    }
+    void acquire()
+    const onVis = () => {
+      if (document.visibilityState === 'visible') void acquire()
+    }
+    document.addEventListener('visibilitychange', onVis)
+    return () => {
+      active = false
+      document.removeEventListener('visibilitychange', onVis)
+      void sentinel?.release().catch(() => undefined)
+    }
+  }, [isMatchLive])
 
   // Real-time GPS watch stream gated through Uber-style adaptive delta uploader
   useEffect(() => {
@@ -487,6 +555,8 @@ export default function LiveMatchHud({
       if (!match) return
       try {
         await db.emergencyExitMatch(match.id)
+        clearActiveGameSession()
+        setBackGuardSheetOpen(false)
         notify('Exited match safely — GPS sharing stopped.')
         onFinishedExit()
       } catch (err) {
@@ -499,6 +569,8 @@ export default function LiveMatchHud({
       if (!match) return
       try {
         const next = await db.cancelMatchAsHost(match.id)
+        clearActiveGameSession()
+        setBackGuardSheetOpen(false)
         applySnapshot(next, undefined, ++pullSeqRef.current)
         notify('Match cancelled for all players.')
       } catch (err) {
@@ -613,7 +685,14 @@ export default function LiveMatchHud({
           </ul>
         </section>
 
-        <button type="button" className="games-cta-primary" onClick={onFinishedExit}>
+        <button
+          type="button"
+          className="games-cta-primary"
+          onClick={() => {
+            clearActiveGameSession()
+            onFinishedExit()
+          }}
+        >
           Return to CAMPUS Games
         </button>
       </div>
@@ -673,9 +752,23 @@ export default function LiveMatchHud({
                 : `${activeRunners.length} runner${activeRunners.length === 1 ? '' : 's'} remaining`}
           </small>
         </div>
-        <div className="games-match-clock">
-          <small>{match.phase === 'head_start' ? 'HUNT IN' : 'TIME LEFT'}</small>
-          <strong><Timer size={14} /> {formatCountdownClock(countdownSec)}</strong>
+        <div className="games-match-banner-right">
+          <div className="games-match-clock">
+            <small>{match.phase === 'head_start' ? 'HUNT IN' : 'TIME LEFT'}</small>
+            <strong><Timer size={14} /> {formatCountdownClock(countdownSec)}</strong>
+          </div>
+          {onMinimizeMatch && (
+            <button
+              type="button"
+              className="games-minimize-btn"
+              onClick={onMinimizeMatch}
+              title="Minimize match HUD (stay active in background)"
+              aria-label="Minimize match HUD"
+            >
+              <Minimize2 size={14} />
+              <span>Minimize</span>
+            </button>
+          )}
         </div>
       </section>
 
@@ -945,6 +1038,82 @@ export default function LiveMatchHud({
           )}
         </div>
       </section>
+
+      {backGuardSheetOpen && (
+        <div
+          className="games-back-sheet-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Match protection controls"
+          onClick={() => setBackGuardSheetOpen(false)}
+        >
+          <section
+            className="games-back-sheet"
+            onClick={e => e.stopPropagation()}
+          >
+            <div className="games-back-sheet-handle" aria-hidden="true" />
+            <div className="games-back-sheet-head">
+              <span className="games-eyebrow">MATCH ACTIVE · ANTI-EXIT SHIELD</span>
+              <h3>Stay in your live Manhunt?</h3>
+              <p>
+                Hardware back presses are shielded during gameplay so pocket taps or accidental swipes never disconnect you.
+              </p>
+            </div>
+
+            <div className="games-back-sheet-actions">
+              <button
+                type="button"
+                className="games-cta-primary"
+                onClick={() => setBackGuardSheetOpen(false)}
+              >
+                <Shield size={16} /> Keep Playing
+              </button>
+              {onMinimizeMatch && (
+                <button
+                  type="button"
+                  className="games-cta-secondary"
+                  onClick={() => {
+                    setBackGuardSheetOpen(false)
+                    onMinimizeMatch()
+                  }}
+                >
+                  <Minimize2 size={15} /> Minimize HUD (Stay in Match)
+                </button>
+              )}
+              {!confirmExitOpen ? (
+                <button
+                  type="button"
+                  className="games-cta-secondary games-sheet-exit-trigger"
+                  onClick={() => setConfirmExitOpen(true)}
+                >
+                  <ShieldAlert size={15} /> Need to Leave or Cancel Match…
+                </button>
+              ) : (
+                <div className="games-back-sheet-danger-group">
+                  <button
+                    type="button"
+                    className="games-cta-secondary games-danger-btn"
+                    disabled={busyKey === 'exit'}
+                    onClick={handleEmergencyExit}
+                  >
+                    <LogOut size={15} /> Confirm: Leave Match Safely
+                  </button>
+                  {isHost && (
+                    <button
+                      type="button"
+                      className="games-cta-secondary games-danger-btn"
+                      disabled={busyKey === 'cancel'}
+                      onClick={handleHostCancel}
+                    >
+                      <XCircle size={15} /> Confirm: Cancel Match for All
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          </section>
+        </div>
+      )}
     </div>
   )
 }
