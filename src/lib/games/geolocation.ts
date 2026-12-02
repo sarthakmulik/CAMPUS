@@ -1,12 +1,15 @@
 /**
- * Cross-platform Compulsory GPS helper for CAMPUS Games.
- * - Requires Precise location (`ACCESS_FINE_LOCATION` on Android/iOS, high accuracy on Web).
- * - Verifies BOTH OS permission AND active hardware location services before allowing play.
- * - Applies Uber-style outlier noise filtering & speed/heading derivation inside watch streams.
+ * Cross-platform Compulsory GPS & Native Satellite Sensor Bridge for CAMPUS Games.
+ * - Direct hardware Android LocationManager (`CampusGpsBridge`) streams pure L1/L5 satellites
+ *   at 500ms + GnssStatus satellite count & SNR (`cn0DbHz`), avoiding 500m cell-tower locks!
+ * - Multi-fix precision warm-up (`getCurrentGpsFix`) waits up to 2.2s when initial fix is coarse (>28m)
+ *   so lobby zones and initial pins lock directly onto true satellite coordinates.
  */
 import { Capacitor } from '@capacitor/core'
 import { Geolocation } from '@capacitor/geolocation'
 import { createGpsKalmanFilter, stepGpsKalmanFilter } from './telemetryEngine'
+
+export type GpsProviderTag = 'gps' | 'fused' | 'network' | 'web'
 
 export type GpsFix = {
   lat: number
@@ -15,6 +18,12 @@ export type GpsFix = {
   headingDeg: number | null
   speedMps: number | null
   timestamp: number
+  provider?: GpsProviderTag
+  altitudeM?: number | null
+  verticalAccuracyM?: number | null
+  usedSatellites?: number | null
+  totalSatellites?: number | null
+  avgCn0DbHz?: number | null
 }
 
 export type GpsPermissionState = 'granted' | 'prompt' | 'denied' | 'coarse_only'
@@ -24,6 +33,34 @@ export type CompulsoryGpsCheck = {
   state: GpsPermissionState
   reason?: string
   fix?: GpsFix
+}
+
+type CampusGpsBridgeApi = {
+  isSupported?: () => boolean
+  start?: () => void
+  stop?: () => void
+}
+
+type NativeCoords = {
+  latitude: number
+  longitude: number
+  accuracy?: number | null
+  altitude?: number | null
+  altitudeAccuracy?: number | null
+  heading?: number | null
+  trueHeading?: number | null
+  magneticHeading?: number | null
+  speed?: number | null
+}
+
+function resolveHeading(coords: NativeCoords): number | null {
+  const candidates = [coords.trueHeading, coords.magneticHeading, coords.heading]
+  for (const val of candidates) {
+    if (typeof val === 'number' && Number.isFinite(val) && val >= 0) {
+      return val
+    }
+  }
+  return null
 }
 
 export async function checkGpsPermission(): Promise<GpsPermissionState> {
@@ -60,10 +97,6 @@ export async function requestGpsPermission(): Promise<GpsPermissionState> {
   }
 }
 
-/**
- * Mandatory pre-play verification for Android APK and Web:
- * Never permits entry unless Precise location permission is granted AND hardware GPS locks.
- */
 export async function verifyCompulsoryGps(): Promise<CompulsoryGpsCheck> {
   let state = await checkGpsPermission()
   if (state === 'prompt') {
@@ -98,27 +131,7 @@ export async function verifyCompulsoryGps(): Promise<CompulsoryGpsCheck> {
   }
 }
 
-type NativeCoords = {
-  latitude: number
-  longitude: number
-  accuracy?: number | null
-  heading?: number | null
-  trueHeading?: number | null
-  magneticHeading?: number | null
-  speed?: number | null
-}
-
-function resolveHeading(coords: NativeCoords): number | null {
-  const candidates = [coords.trueHeading, coords.magneticHeading, coords.heading]
-  for (const val of candidates) {
-    if (typeof val === 'number' && Number.isFinite(val) && val >= 0) {
-      return val
-    }
-  }
-  return null
-}
-
-export async function getCurrentGpsFix(timeoutMs = 10000): Promise<GpsFix> {
+async function singleGpsProbe(timeoutMs: number): Promise<GpsFix> {
   if (Capacitor.isNativePlatform()) {
     const pos = await Geolocation.getCurrentPosition({
       enableHighAccuracy: true,
@@ -126,12 +139,16 @@ export async function getCurrentGpsFix(timeoutMs = 10000): Promise<GpsFix> {
       maximumAge: 0,
     })
     const c = pos.coords as NativeCoords
+    const acc = c.accuracy ?? 25
     return {
       lat: c.latitude,
       lng: c.longitude,
-      accuracyM: c.accuracy ?? 25,
+      accuracyM: acc,
+      altitudeM: c.altitude ?? null,
+      verticalAccuracyM: c.altitudeAccuracy ?? null,
       headingDeg: resolveHeading(c),
       speedMps: c.speed ?? null,
+      provider: acc <= 20 ? 'fused' : 'network',
       timestamp: pos.timestamp || Date.now(),
     }
   }
@@ -145,15 +162,50 @@ export async function getCurrentGpsFix(timeoutMs = 10000): Promise<GpsFix> {
           lat: pos.coords.latitude,
           lng: pos.coords.longitude,
           accuracyM: pos.coords.accuracy ?? 25,
+          altitudeM: pos.coords.altitude ?? null,
+          verticalAccuracyM: pos.coords.altitudeAccuracy ?? null,
           headingDeg:
             pos.coords.heading !== null && Number.isFinite(pos.coords.heading)
               ? pos.coords.heading
               : null,
           speedMps: pos.coords.speed ?? null,
+          provider: 'web',
           timestamp: pos.timestamp || Date.now(),
         }),
       err => reject(new Error(err.message || 'Location permission denied.')),
       { enableHighAccuracy: true, timeout: timeoutMs, maximumAge: 0 },
+    )
+  })
+}
+
+/**
+ * Acquires the sharpest possible GPS coordinate:
+ * If first fix is coarse (> 28m, e.g. cached cell/Wi-Fi), briefly warms up real satellite
+ * hardware (up to ~2.4s) to pick the lowest-error satellite lock cleanly.
+ */
+export async function getCurrentGpsFix(timeoutMs = 10000): Promise<GpsFix> {
+  const first = await singleGpsProbe(timeoutMs)
+  if (first.accuracyM <= 22) return first
+
+  return await new Promise<GpsFix>(resolve => {
+    let best = first
+    const deadline = window.setTimeout(() => {
+      stop()
+      resolve(best)
+    }, Math.min(2600, Math.max(1200, Math.round(timeoutMs * 0.3))))
+
+    const stop = watchGpsPosition(
+      fix => {
+        if (fix.accuracyM < best.accuracyM || (fix.provider === 'gps' && best.provider !== 'gps')) {
+          best = fix
+        }
+        if (best.provider === 'gps' && best.accuracyM <= 15) {
+          window.clearTimeout(deadline)
+          stop()
+          resolve(best)
+        }
+      },
+      () => undefined,
     )
   })
 }
@@ -165,6 +217,7 @@ export function watchGpsPosition(
   let active = true
   let nativeWatchId: string | null = null
   let webWatchId: number | null = null
+  let nativeBridgeRunning = false
   const kalman = createGpsKalmanFilter()
 
   const ingest = (raw: GpsFix) => {
@@ -176,6 +229,38 @@ export function watchGpsPosition(
   }
 
   if (Capacitor.isNativePlatform()) {
+    const gpsBridge = (window as unknown as { CampusGpsBridge?: CampusGpsBridgeApi }).CampusGpsBridge
+    const onNativeGpsEvent = (ev: Event) => {
+      const d = (ev as CustomEvent<Partial<GpsFix>>).detail
+      if (!d || typeof d.lat !== 'number' || typeof d.lng !== 'number') return
+      ingest({
+        lat: d.lat,
+        lng: d.lng,
+        accuracyM: typeof d.accuracyM === 'number' ? d.accuracyM : 25,
+        altitudeM: typeof d.altitudeM === 'number' ? d.altitudeM : null,
+        verticalAccuracyM: typeof d.verticalAccuracyM === 'number' ? d.verticalAccuracyM : null,
+        speedMps: typeof d.speedMps === 'number' ? d.speedMps : null,
+        headingDeg: typeof d.headingDeg === 'number' ? d.headingDeg : null,
+        provider: d.provider === 'gps' || d.provider === 'fused' || d.provider === 'network' ? d.provider : 'gps',
+        usedSatellites: typeof d.usedSatellites === 'number' ? d.usedSatellites : null,
+        totalSatellites: typeof d.totalSatellites === 'number' ? d.totalSatellites : null,
+        avgCn0DbHz: typeof d.avgCn0DbHz === 'number' ? d.avgCn0DbHz : null,
+        timestamp: typeof d.timestamp === 'number' ? d.timestamp : Date.now(),
+      })
+    }
+
+    if (gpsBridge?.start && gpsBridge.isSupported?.()) {
+      nativeBridgeRunning = true
+      window.addEventListener('campus:native-gps', onNativeGpsEvent)
+      try {
+        gpsBridge.start()
+      } catch {
+        nativeBridgeRunning = false
+      }
+    }
+
+    // Run Capacitor FusedLocationProvider alongside direct GNSS as cold-start backup;
+    // stepGpsKalmanFilter automatically prioritizes direct hardware "gps" once satellites lock!
     void Geolocation.watchPosition(
       {
         enableHighAccuracy: true,
@@ -188,17 +273,23 @@ export function watchGpsPosition(
       (pos, err) => {
         if (!active) return
         if (err) {
-          onError(err.message || 'GPS signal lost — keep device Location ON.')
+          if (!nativeBridgeRunning) {
+            onError(err.message || 'GPS signal lost — keep device Location ON.')
+          }
           return
         }
         if (!pos) return
         const c = pos.coords as NativeCoords
+        const acc = c.accuracy ?? 25
         ingest({
           lat: c.latitude,
           lng: c.longitude,
-          accuracyM: c.accuracy ?? 25,
+          accuracyM: acc,
+          altitudeM: c.altitude ?? null,
+          verticalAccuracyM: c.altitudeAccuracy ?? null,
           headingDeg: resolveHeading(c),
           speedMps: c.speed ?? null,
+          provider: acc <= 18 ? 'fused' : 'network',
           timestamp: pos.timestamp || Date.now(),
         })
       },
@@ -211,11 +302,17 @@ export function watchGpsPosition(
         }
       })
       .catch(err => {
-        if (active) onError(err instanceof Error ? err.message : 'GPS watch failed.')
+        if (active && !nativeBridgeRunning) {
+          onError(err instanceof Error ? err.message : 'GPS watch failed.')
+        }
       })
 
     return () => {
       active = false
+      if (nativeBridgeRunning) {
+        window.removeEventListener('campus:native-gps', onNativeGpsEvent)
+        try { gpsBridge?.stop?.() } catch { /* ignore */ }
+      }
       if (nativeWatchId) void Geolocation.clearWatch({ id: nativeWatchId })
     }
   }
@@ -227,8 +324,11 @@ export function watchGpsPosition(
           lat: pos.coords.latitude,
           lng: pos.coords.longitude,
           accuracyM: pos.coords.accuracy ?? 25,
+          altitudeM: pos.coords.altitude ?? null,
+          verticalAccuracyM: pos.coords.altitudeAccuracy ?? null,
           headingDeg: pos.coords.heading ?? null,
           speedMps: pos.coords.speed ?? null,
+          provider: 'web',
           timestamp: pos.timestamp || Date.now(),
         })
       },

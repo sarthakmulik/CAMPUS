@@ -1,20 +1,24 @@
 /**
- * Hybrid Inertial Pedestrian Dead-Reckoning (PDR) + 60Hz Magnetometer Heading Fusion.
+ * Hybrid Inertial Pedestrian Dead-Reckoning (PDR) + Multi-Sensor Environment Fusion.
  *
- * Bridges the physical 1s gap between 1Hz GNSS satellite fixes:
- *  - On Android APK: consumes zero-permission `CampusMotionBridge` (RotationVector + LinearAccel)
- *  - On Mobile/Desktop Web: consumes `deviceorientationabsolute` / `deviceorientation` + `devicemotion`
- *  - Advances local cursor instantaneously by calibrated walking stride (`~0.72m`) along fused
- *    compass heading, bounded within max drift (`<= 5.5m`), and snaps cleanly whenever a fresh
- *    1Hz Kalman-filtered GNSS fix arrives.
+ * Bridges the physical gap between GNSS satellite fixes and detects indoor buildings / floors:
+ *  - On Android APK: consumes zero-permission `CampusMotionBridge` (RotationVector + LinearAccel
+ *    + Barometer Pressure Altitude + Ambient Light + Proximity)
+ *  - On Web: consumes `deviceorientationabsolute` / `deviceorientation` + `devicemotion`
+ *  - `classifyPlayerEnvironment`: uses live satellites, C/N0 SNR, barometric floor delta, light,
+ *    and accuracy to tell if a player is outdoors, inside a building, or on a coarse Wi-Fi est.
  */
 import { projectPointMeters } from './geo'
-import type { GpsFix } from './geolocation'
+import type { GpsFix, GpsProviderTag } from './geolocation'
 
 export type ImuReading = {
   headingDeg: number | null
   stepCount: number
   step: boolean
+  baroAltitudeM?: number | null
+  elevationDeltaM?: number | null
+  lightLux?: number | null
+  inPocket?: boolean
   ts: number
 }
 
@@ -27,8 +31,72 @@ export type InertialCursorState = {
   lastStepTs: number
 }
 
+export type PlayerEnvironment = {
+  mode: 'outdoor_clear' | 'urban_cover' | 'indoor_building' | 'coarse_wifi'
+  label: string
+  floorDelta: number
+  isPoorSignal: boolean
+}
+
 const DEFAULT_STRIDE_M = 0.72
-const MAX_UNCORRECTED_STEPS = 7 // Cap max PDR projection to ~5m until next GNSS satellite fix
+const MAX_UNCORRECTED_STEPS = 7
+
+export function classifyPlayerEnvironment(input: {
+  accuracyM: number
+  provider?: GpsProviderTag
+  usedSatellites?: number | null
+  avgCn0DbHz?: number | null
+  elevationDeltaM?: number | null
+  lightLux?: number | null
+  inPocket?: boolean
+}): PlayerEnvironment {
+  const elev = input.elevationDeltaM ?? 0
+  const floorDelta = Math.abs(elev) >= 2.8 ? Math.round(elev / 3.2) : 0
+  const floorTag = floorDelta !== 0 ? ` · ${floorDelta > 0 ? '+' : ''}${floorDelta} flr` : ''
+
+  if (input.provider === 'network' || input.accuracyM > 75) {
+    return {
+      mode: 'coarse_wifi',
+      label: `Network Est ±${Math.round(input.accuracyM)}m${floorTag}`,
+      floorDelta,
+      isPoorSignal: true,
+    }
+  }
+
+  const weakSats = input.usedSatellites !== null && input.usedSatellites !== undefined && input.usedSatellites < 5
+  const weakSnr = input.avgCn0DbHz !== null && input.avgCn0DbHz !== undefined && input.avgCn0DbHz > 0 && input.avgCn0DbHz < 19
+  const dimIndoors =
+    input.lightLux !== null &&
+    input.lightLux !== undefined &&
+    !input.inPocket &&
+    input.lightLux < 350
+
+  if (weakSats || (weakSnr && dimIndoors) || (floorDelta !== 0 && input.accuracyM > 14)) {
+    const satInfo = input.usedSatellites ? ` · ${input.usedSatellites} sats` : ''
+    return {
+      mode: 'indoor_building',
+      label: `Indoors${floorTag}${satInfo}`,
+      floorDelta,
+      isPoorSignal: true,
+    }
+  }
+
+  if ((input.usedSatellites ?? 0) >= 6 && input.accuracyM <= 14) {
+    return {
+      mode: 'outdoor_clear',
+      label: `±${Math.round(input.accuracyM)}m · ${input.usedSatellites} sats${floorTag}`,
+      floorDelta,
+      isPoorSignal: false,
+    }
+  }
+
+  return {
+    mode: 'urban_cover',
+    label: `±${Math.round(input.accuracyM)}m${input.usedSatellites ? ` · ${input.usedSatellites} sats` : ''}${floorTag}`,
+    floorDelta,
+    isPoorSignal: input.accuracyM > 28,
+  }
+}
 
 export function applyGpsAnchorToCursor(
   prev: InertialCursorState | null,
@@ -81,7 +149,7 @@ type CampusMotionBridgeApi = {
   stop?: () => void
 }
 
-/** Subscribes to native Android IMU sensors or Web DeviceOrientation/Motion with auto cleanup. */
+/** Subscribes to native Android IMU + environmental sensors or Web fallback with clean cleanup. */
 export function watchInertialSensors(onReading: (reading: ImuReading) => void): () => void {
   if (typeof window === 'undefined') return () => undefined
 
@@ -101,6 +169,10 @@ export function watchInertialSensors(onReading: (reading: ImuReading) => void): 
         headingDeg: typeof d.headingDeg === 'number' && Number.isFinite(d.headingDeg) ? d.headingDeg : lastHeading,
         stepCount: typeof d.stepCount === 'number' ? d.stepCount : stepCount,
         step: Boolean(d.step),
+        baroAltitudeM: typeof d.baroAltitudeM === 'number' ? d.baroAltitudeM : null,
+        elevationDeltaM: typeof d.elevationDeltaM === 'number' ? d.elevationDeltaM : null,
+        lightLux: typeof d.lightLux === 'number' ? d.lightLux : null,
+        inPocket: Boolean(d.inPocket),
         ts: typeof d.ts === 'number' ? d.ts : Date.now(),
       })
       if (typeof d.headingDeg === 'number' && Number.isFinite(d.headingDeg)) {
@@ -124,7 +196,6 @@ export function watchInertialSensors(onReading: (reading: ImuReading) => void): 
     }
   }
 
-  // Browser Web fallback: DeviceOrientation (compass heading) + DeviceMotion (step peak impulse)
   let lastEmitMs = 0
   const onOrientation = (ev: DeviceOrientationEvent) => {
     if (!active) return

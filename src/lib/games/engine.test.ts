@@ -32,7 +32,7 @@ import {
   shouldPublishGpsFix,
   stepGpsKalmanFilter,
 } from './telemetryEngine'
-import { applyGpsAnchorToCursor, stepInertialCursor } from './inertialPdr'
+import { applyGpsAnchorToCursor, classifyPlayerEnvironment, stepInertialCursor } from './inertialPdr'
 
 test('XP progression computes deterministic levels without overflow', () => {
   assert.equal(levelFromXp(-50), 1)
@@ -286,4 +286,54 @@ test('Inertial PDR updates heading at 60Hz and caps uncorrected stride projectio
     cursor = stepInertialCursor(cursor, { headingDeg: 90, stepCount: i, step: true, ts: baseTs + i * 400 })!
   }
   assert.equal(cursor.stepsSinceGps, 7)
+})
+
+test('Cold-start 500-600m cell-tower fix snaps immediately to hardware GPS lock & classifier detects indoor floor', () => {
+  const kf = createGpsKalmanFilter()
+  const baseTs = 1_700_000_000_000
+
+  // Step 1: Cold-start cell-tower fix 560m north of true position
+  const coarse = stepGpsKalmanFilter(kf.state, {
+    lat: 18.5580,
+    lng: 73.8245,
+    accuracyM: 480,
+    provider: 'network',
+    headingDeg: null,
+    speedMps: null,
+    timestamp: baseTs,
+  })
+  assert.equal(coarse.emitted, true)
+
+  // Step 2: 2 seconds later, true hardware GPS satellite lock arrives 560m south — must SNAP, NEVER reject!
+  const realGps = stepGpsKalmanFilter(coarse.state, {
+    lat: 18.5529,
+    lng: 73.8245,
+    accuracyM: 5,
+    provider: 'gps',
+    usedSatellites: 11,
+    headingDeg: 180,
+    speedMps: 0.4,
+    timestamp: baseTs + 2000,
+  })
+  assert.equal(realGps.emitted, true)
+  assert.equal(realGps.reason, 'gnss_upgrade_snap')
+  assert.equal(realGps.fix.lat, 18.5529)
+
+  // Environment classifier distinguishes clear outdoor GNSS vs multi-floor indoor building
+  const outdoor = classifyPlayerEnvironment({ accuracyM: 5, provider: 'gps', usedSatellites: 11, avgCn0DbHz: 31 })
+  assert.equal(outdoor.mode, 'outdoor_clear')
+  assert.equal(outdoor.isPoorSignal, false)
+
+  const indoor = classifyPlayerEnvironment({
+    accuracyM: 18,
+    provider: 'gps',
+    usedSatellites: 3,
+    avgCn0DbHz: 15,
+    elevationDeltaM: 6.5,
+    lightLux: 120,
+    inPocket: false,
+  })
+  assert.equal(indoor.mode, 'indoor_building')
+  assert.equal(indoor.floorDelta, 2)
+  assert.equal(indoor.isPoorSignal, true)
 })

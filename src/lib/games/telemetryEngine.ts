@@ -1,17 +1,17 @@
 /**
- * Precision Sensor-Fusion GPS Telemetry Engine for CAMPUS Games:
+ * Precision Multi-Sensor Positioning & Telemetry Engine for CAMPUS Games:
  *  1. 2D Bayesian Kalman Filter + Zero-Velocity Stationary Lock (`stepGpsKalmanFilter`)
- *     — anchors completely still users cleanly with zero 3–4s false bounce drift,
- *       while tracking every genuine walking/running turn at ~1–2m resolution.
- *  2. Outlier / Multipath Spike Filter (`filterGpsSample`)
- *  3. Kinematic Speed & Heading Derivation (`deriveMotionFromFixes`)
- *  4. Adaptive Distance / Corner / Velocity Upload Gate (`shouldPublishGpsFix`)
- *     — slashes backend RPC load by 70–85% across concurrent rooms
+ *     — rejects coarse cell-tower jumps once satellite GPS locks in,
+ *     — NEVER traps a cold-start coarse/network fix via teleport rejection when true
+ *       hardware GNSS ("gps" / improved precision) arrives 500-600m away!
+ *  2. Multi-Fix Teleport Recovery (2 coherent fixes at a new spot cleanly recover)
+ *  3. Outlier / Multipath Spike Filter (`filterGpsSample`)
+ *  4. Adaptive Uber/Zomato/Blinkit Distance & Corner Upload Gate (`shouldPublishGpsFix`)
  *  5. Damped Dead-Reckoning Predictor (`predictPlayerPosition`)
  */
 import { projectPointMeters } from './geo'
 import { bearingDegrees, haversineMeters } from './registry'
-import type { GpsFix } from './geolocation'
+import type { GpsFix, GpsProviderTag } from './geolocation'
 
 const MAX_PLAUSIBLE_SPEED_MPS = 42
 const STATIONARY_NOISE_M = 4.5
@@ -33,20 +33,23 @@ export type GpsKalmanFilterState = {
   speedMps: number | null
   stationaryLocked: boolean
   coherentMoveStreak: number
+  provider: GpsProviderTag | undefined
+  usedSatellites: number | null
+  sampleCount: number
+  teleportCandidateLat: number | null
+  teleportCandidateLng: number | null
+  teleportStreak: number
 }
 
 export function createGpsKalmanFilter(): { state: GpsKalmanFilterState | null } {
   return { state: null }
 }
 
-function metersToLatDeg(meters: number): number {
-  return meters / 111_320
-}
-
 /**
- * Bayesian 2D Kalman + ZUPT (Zero-Velocity Update) filter:
- * - Eliminates phantom 3-10m GPS drift while standing still in one place
- * - Sharpens minor-to-minor turns immediately once real motion exceeds noise envelope
+ * Bayesian 2D Kalman + ZUPT (Zero-Velocity Update) + GNSS Upgrade Snap filter:
+ * - Cold-start cell/Wi-Fi fixes (e.g. 500-600m off) are IMMEDIATELY replaced as soon as
+ *   true satellite "gps" or significantly higher-accuracy fixes arrive!
+ * - Eliminates phantom 3-10m GPS drift while standing completely still.
  */
 export function stepGpsKalmanFilter(
   prevState: GpsKalmanFilterState | null,
@@ -56,7 +59,8 @@ export function stepGpsKalmanFilter(
     return { state: prevState, fix: raw, emitted: false, reason: 'invalid_coords' }
   }
 
-  const clampedAcc = Math.max(3, Math.min(250, Number.isFinite(raw.accuracyM) ? raw.accuracyM : 25))
+  const clampedAcc = Math.max(2, Math.min(1500, Number.isFinite(raw.accuracyM) ? raw.accuracyM : 25))
+  const rawSats = raw.usedSatellites ?? null
 
   if (!prevState) {
     const initial: GpsKalmanFilterState = {
@@ -69,6 +73,12 @@ export function stepGpsKalmanFilter(
       speedMps: raw.speedMps ?? 0,
       stationaryLocked: true,
       coherentMoveStreak: 0,
+      provider: raw.provider,
+      usedSatellites: rawSats,
+      sampleCount: 1,
+      teleportCandidateLat: null,
+      teleportCandidateLng: null,
+      teleportStreak: 0,
     }
     return {
       state: initial,
@@ -78,27 +88,100 @@ export function stepGpsKalmanFilter(
     }
   }
 
-  const dtSec = Math.max(0.25, (raw.timestamp - prevState.timestamp) / 1000)
+  const dtSec = Math.max(0.2, (raw.timestamp - prevState.timestamp) / 1000)
 
-  // Drop severe multipath bounce when we already hold a clean satellite lock
-  if (prevState.bestAccuracyM <= 22 && clampedAcc > 85 && dtSec < 25) {
+  // Drop low-precision network/cell bounce completely once we hold a clean satellite fix
+  if (prevState.bestAccuracyM <= 25 && (raw.provider === 'network' || clampedAcc > 85) && dtSec < 45) {
     return { state: prevState, fix: raw, emitted: false, reason: 'inaccurate_spike' }
   }
 
   const movedFromAnchorM = haversineMeters(prevState.lat, prevState.lng, raw.lat, raw.lng)
 
-  // Reject physically impossible teleport spikes (> 42 m/s)
-  if (dtSec >= 1.0 && movedFromAnchorM / dtSec > MAX_PLAUSIBLE_SPEED_MPS) {
-    return { state: prevState, fix: raw, emitted: false, reason: 'teleport_spike' }
+  // Critical GNSS Upgrade Snap:
+  // If we previously only had a coarse/network/fused warmup fix and now a hardware "gps" satellite
+  // fix OR dramatically tighter accuracy arrives (even 500-600m away!), SNAP IMMEDIATELY!
+  const upgradedToSatellite = raw.provider === 'gps' && prevState.provider !== 'gps'
+  const upgradedPrecision =
+    (prevState.bestAccuracyM > 30 && clampedAcc <= 25) ||
+    (clampedAcc <= prevState.bestAccuracyM * 0.55 && clampedAcc <= 35)
+  const gainedSatellites = rawSats !== null && rawSats >= 5 && (prevState.usedSatellites ?? 0) < 4
+
+  if ((upgradedToSatellite || upgradedPrecision || gainedSatellites) && movedFromAnchorM > 12) {
+    const snapped: GpsKalmanFilterState = {
+      lat: raw.lat,
+      lng: raw.lng,
+      varianceM2: clampedAcc * clampedAcc,
+      bestAccuracyM: clampedAcc,
+      timestamp: raw.timestamp,
+      headingDeg: raw.headingDeg ?? prevState.headingDeg,
+      speedMps: raw.speedMps ?? 0,
+      stationaryLocked: true,
+      coherentMoveStreak: 0,
+      provider: raw.provider ?? prevState.provider,
+      usedSatellites: rawSats ?? prevState.usedSatellites,
+      sampleCount: prevState.sampleCount + 1,
+      teleportCandidateLat: null,
+      teleportCandidateLng: null,
+      teleportStreak: 0,
+    }
+    return {
+      state: snapped,
+      fix: { ...raw, accuracyM: clampedAcc },
+      emitted: true,
+      reason: 'gnss_upgrade_snap',
+    }
   }
 
-  // Adaptive ZUPT lock radius scales cleanly with satellite accuracy (4.5m outdoors .. 13m under trees/buildings)
-  const zuptEnvelopeM = Math.max(4.5, Math.min(13.0, clampedAcc * 0.62))
+  // Teleport / tunnel-exit protection:
+  // Only block single wild glitches when already holding a confirmed tight lock (>= 3 samples).
+  // Even then, 2 consecutive coherent fixes in the new spot force an immediate recovery snap!
+  if (dtSec >= 0.8 && movedFromAnchorM / dtSec > MAX_PLAUSIBLE_SPEED_MPS && prevState.sampleCount >= 3 && prevState.bestAccuracyM <= 25) {
+    const nearCandidate =
+      prevState.teleportCandidateLat !== null &&
+      prevState.teleportCandidateLng !== null &&
+      haversineMeters(prevState.teleportCandidateLat, prevState.teleportCandidateLng, raw.lat, raw.lng) <= 65
+
+    const nextStreak = nearCandidate ? prevState.teleportStreak + 1 : 1
+    if (nextStreak >= 2 && clampedAcc <= 45) {
+      const recovered: GpsKalmanFilterState = {
+        lat: raw.lat,
+        lng: raw.lng,
+        varianceM2: clampedAcc * clampedAcc,
+        bestAccuracyM: clampedAcc,
+        timestamp: raw.timestamp,
+        headingDeg: raw.headingDeg ?? prevState.headingDeg,
+        speedMps: raw.speedMps ?? 0,
+        stationaryLocked: false,
+        coherentMoveStreak: 2,
+        provider: raw.provider ?? prevState.provider,
+        usedSatellites: rawSats ?? prevState.usedSatellites,
+        sampleCount: prevState.sampleCount + 1,
+        teleportCandidateLat: null,
+        teleportCandidateLng: null,
+        teleportStreak: 0,
+      }
+      return { state: recovered, fix: { ...raw, accuracyM: clampedAcc }, emitted: true, reason: 'teleport_recovered' }
+    }
+
+    return {
+      state: {
+        ...prevState,
+        teleportCandidateLat: raw.lat,
+        teleportCandidateLng: raw.lng,
+        teleportStreak: nextStreak,
+      },
+      fix: raw,
+      emitted: false,
+      reason: 'teleport_spike',
+    }
+  }
+
+  // Adaptive ZUPT lock radius scales cleanly with satellite accuracy (4.2m outdoors .. 13m under trees)
+  const zuptEnvelopeM = Math.max(4.2, Math.min(13.0, clampedAcc * 0.62))
   const hardwareMoving = raw.speedMps !== null && Number.isFinite(raw.speedMps) && raw.speedMps >= 0.9
-  const significantlyClearer = clampedAcc <= prevState.bestAccuracyM * 0.65 && clampedAcc <= 14
+  const significantlyClearer = clampedAcc <= prevState.bestAccuracyM * 0.7 && clampedAcc <= 14
 
   if (movedFromAnchorM < zuptEnvelopeM && !hardwareMoving) {
-    // User is stationary! Keep displayed anchor rock-steady unless precision genuinely improved.
     if (!significantlyClearer) {
       return {
         state: {
@@ -107,8 +190,13 @@ export function stepGpsKalmanFilter(
           speedMps: 0,
           stationaryLocked: true,
           coherentMoveStreak: 0,
+          usedSatellites: rawSats ?? prevState.usedSatellites,
+          provider: raw.provider ?? prevState.provider,
+          teleportCandidateLat: null,
+          teleportStreak: 0,
         },
         fix: {
+          ...raw,
           lat: prevState.lat,
           lng: prevState.lng,
           accuracyM: Math.round(Math.sqrt(prevState.varianceM2)),
@@ -121,12 +209,11 @@ export function stepGpsKalmanFilter(
       }
     }
 
-    // Precision sharpened significantly: gently tighten anchor via bounded Kalman gain (max <= 2.5m nudge)
     const sigmaRaw2 = clampedAcc * clampedAcc
     const gain = Math.min(0.45, prevState.varianceM2 / (prevState.varianceM2 + sigmaRaw2))
     const nextLat = prevState.lat + gain * (raw.lat - prevState.lat)
     const nextLng = prevState.lng + gain * (raw.lng - prevState.lng)
-    const nextVar = Math.max(9, (1 - gain) * prevState.varianceM2)
+    const nextVar = Math.max(4, (1 - gain) * prevState.varianceM2)
     const refinedAcc = Math.round(Math.sqrt(nextVar))
     const shiftM = haversineMeters(prevState.lat, prevState.lng, nextLat, nextLng)
 
@@ -140,10 +227,17 @@ export function stepGpsKalmanFilter(
       speedMps: 0,
       stationaryLocked: true,
       coherentMoveStreak: 0,
+      provider: raw.provider ?? prevState.provider,
+      usedSatellites: rawSats ?? prevState.usedSatellites,
+      sampleCount: prevState.sampleCount + 1,
+      teleportCandidateLat: null,
+      teleportCandidateLng: null,
+      teleportStreak: 0,
     }
     return {
       state: nextState,
       fix: {
+        ...raw,
         lat: nextLat,
         lng: nextLng,
         accuracyM: refinedAcc,
@@ -156,8 +250,7 @@ export function stepGpsKalmanFilter(
     }
   }
 
-  // Genuine movement outside stationary envelope (or strong hardware velocity):
-  // Require low-accuracy bounces (>28m) to confirm across 2 coherent samples before breaking lock cleanly
+  // Require low-accuracy bounces (>20m) to confirm across 2 samples before breaking lock
   const isFirstWeakExcursion =
     prevState.stationaryLocked &&
     !hardwareMoving &&
@@ -173,6 +266,7 @@ export function stepGpsKalmanFilter(
         coherentMoveStreak: 1,
       },
       fix: {
+        ...raw,
         lat: prevState.lat,
         lng: prevState.lng,
         accuracyM: Math.round(Math.sqrt(prevState.varianceM2)),
@@ -188,16 +282,16 @@ export function stepGpsKalmanFilter(
   // 2D Kalman motion update
   const propagatedVar = prevState.varianceM2 + dtSec * KALMAN_PROCESS_NOISE_M2_PER_SEC
   const sigmaRaw2 = clampedAcc * clampedAcc
-  const kGain = Math.max(0.18, Math.min(0.92, propagatedVar / (propagatedVar + sigmaRaw2)))
+  const kGain = Math.max(0.22, Math.min(0.94, propagatedVar / (propagatedVar + sigmaRaw2)))
 
   const nextLat = prevState.lat + kGain * (raw.lat - prevState.lat)
   const nextLng = prevState.lng + kGain * (raw.lng - prevState.lng)
-  const nextVar = Math.max(9, (1 - kGain) * propagatedVar)
+  const nextVar = Math.max(4, (1 - kGain) * propagatedVar)
 
   const filteredStepM = haversineMeters(prevState.lat, prevState.lng, nextLat, nextLng)
-  const derivedSpeed = filteredStepM >= 0.8 ? Number((filteredStepM / dtSec).toFixed(2)) : 0
+  const derivedSpeed = filteredStepM >= 0.75 ? Number((filteredStepM / dtSec).toFixed(2)) : 0
   const derivedHeading =
-    filteredStepM >= 1.4
+    filteredStepM >= 1.2
       ? bearingDegrees(prevState.lat, prevState.lng, nextLat, nextLng)
       : prevState.headingDeg
 
@@ -206,8 +300,7 @@ export function stepGpsKalmanFilter(
   const finalHeading =
     raw.headingDeg !== null && Number.isFinite(raw.headingDeg) ? raw.headingDeg : derivedHeading
 
-  // Keep minimal degree floor safe so tiny numerical jitter under 0.9m does not trigger DOM churn
-  const significantMove = filteredStepM >= Math.max(0.9, metersToLatDeg(1) * 111_000 * 0.9)
+  const significantMove = filteredStepM >= 0.85
 
   const nextState: GpsKalmanFilterState = {
     lat: nextLat,
@@ -219,11 +312,18 @@ export function stepGpsKalmanFilter(
     speedMps: finalSpeed,
     stationaryLocked: false,
     coherentMoveStreak: prevState.coherentMoveStreak + 1,
+    provider: raw.provider ?? prevState.provider,
+    usedSatellites: rawSats ?? prevState.usedSatellites,
+    sampleCount: prevState.sampleCount + 1,
+    teleportCandidateLat: null,
+    teleportCandidateLng: null,
+    teleportStreak: 0,
   }
 
   return {
     state: nextState,
     fix: {
+      ...raw,
       lat: nextLat,
       lng: nextLng,
       accuracyM: Math.round(Math.sqrt(nextVar)),
@@ -270,19 +370,17 @@ export function filterGpsSample(prev: GpsFix | null, raw: GpsFix): FilterSampleR
   const dtSec = Math.max(0.25, (raw.timestamp - prev.timestamp) / 1000)
   const agePrevSec = dtSec
 
-  // Reject noisy indoor cell/Wi-Fi bounce if we recently had a crisp satellite fix
   if (prev.accuracyM <= 25 && raw.accuracyM > 95 && agePrevSec < 25) {
     return { accepted: false, reason: 'inaccurate_spike' }
   }
 
   const movedM = haversineMeters(prev.lat, prev.lng, raw.lat, raw.lng)
+  const isPrecisionUpgrade = raw.accuracyM <= 22 && raw.accuracyM < prev.accuracyM * 0.65
 
-  // Reject impossible teleport jump across plausible ground travel speeds
-  if (dtSec >= 1.2 && movedM / dtSec > MAX_PLAUSIBLE_SPEED_MPS) {
+  if (dtSec >= 1.2 && movedM / dtSec > MAX_PLAUSIBLE_SPEED_MPS && !isPrecisionUpgrade) {
     return { accepted: false, reason: 'teleport_spike' }
   }
 
-  // Smooth tiny stationary GPS drift unconditionally when standing within error radius
   const lockEnvelope = Math.max(STATIONARY_NOISE_M, Math.min(12, raw.accuracyM * 0.6))
   if (movedM < lockEnvelope && raw.accuracyM >= prev.accuracyM * 0.65) {
     return { accepted: false, reason: 'stationary_jitter' }
@@ -296,15 +394,6 @@ export function angularDiffDegrees(a: number, b: number): number {
   return diff
 }
 
-/**
- * Adaptive Uber-style upload decision:
- *  - Minimum rate floor: 2.5s (never flood Postgres)
- *  - Stationary (< 4m moved): heartbeat stretches to 14s
- *  - Walking (< 2.2 m/s): 6s or >= 10m displaced
- *  - Brisk jog/sprint (>= 2.2 m/s): 4s or >= 8m displaced
- *  - Sharp cornering (>= 28 deg heading delta while moving >= 0.8 m/s): immediate (after 2.5s floor)
- *  - Near safe-zone edge (within 18m): high-precision 3.5s cadence
- */
 export function shouldPublishGpsFix(
   lastUploaded: GpsFix | null,
   current: GpsFix,
@@ -322,6 +411,11 @@ export function shouldPublishGpsFix(
 
   const movedM = haversineMeters(lastUploaded.lat, lastUploaded.lng, current.lat, current.lng)
   const speed = current.speedMps ?? 0
+
+  // Always publish immediately past cooldown if GNSS snapped onto a much tighter fix
+  if (movedM >= 25 && current.accuracyM < lastUploaded.accuracyM * 0.7) {
+    return { shouldSend: true, reason: 'gnss_precision_snap' }
+  }
 
   if (options?.nearZoneBoundary && elapsedMs >= 3500 && movedM >= 3) {
     return { shouldSend: true, reason: 'zone_edge_precision' }
@@ -354,11 +448,6 @@ export function shouldPublishGpsFix(
   return { shouldSend: false, reason: 'idle_saved' }
 }
 
-/**
- * Smooth dead-reckoning predictor for live player markers between server pings.
- * Caps horizon at 4.5s with exponential damping so targets never shoot indefinitely
- * when a runner stops behind cover.
- */
 export function predictPlayerPosition(
   base: {
     lat: number

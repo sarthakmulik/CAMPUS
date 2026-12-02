@@ -17,8 +17,10 @@ import {
 } from '../../lib/games/geolocation'
 import {
   applyGpsAnchorToCursor,
+  classifyPlayerEnvironment,
   stepInertialCursor,
   watchInertialSensors,
+  type ImuReading,
   type InertialCursorState,
 } from '../../lib/games/inertialPdr'
 import {
@@ -101,6 +103,7 @@ export default function LiveMatchHud({
   const [sfxMuted, setSfxMuted] = useState<boolean>(() => isGameSfxMuted())
   const [sonarSeq, setSonarSeq] = useState<number>(0)
   const [livePdrFix, setLivePdrFix] = useState<GpsFix | null>(null)
+  const [imuMeta, setImuMeta] = useState<Pick<ImuReading, 'elevationDeltaM' | 'lightLux' | 'inPocket'>>({})
 
   // Concurrency / Race Condition Guards (single-flight & monotonic sequence stamps)
   const mountedRef = useRef(true)
@@ -386,6 +389,22 @@ export default function LiveMatchHud({
       },
     )
     const stopInertial = watchInertialSensors(reading => {
+      if (reading.elevationDeltaM !== undefined || reading.lightLux !== undefined) {
+        setImuMeta(prev => {
+          if (
+            prev.elevationDeltaM === reading.elevationDeltaM &&
+            prev.lightLux === reading.lightLux &&
+            prev.inPocket === reading.inPocket
+          ) {
+            return prev
+          }
+          return {
+            elevationDeltaM: reading.elevationDeltaM,
+            lightLux: reading.lightLux,
+            inPocket: reading.inPocket,
+          }
+        })
+      }
       const nextCursor = stepInertialCursor(inertialCursorRef.current, reading)
       if (!nextCursor) return
       inertialCursorRef.current = nextCursor
@@ -904,6 +923,17 @@ export default function LiveMatchHud({
 
   const activeObjectivesCount = match.objectives.filter(o => o.status === 'active').length
   const visualSelfFix = livePdrFix ?? selfFix
+  const envStatus = selfFix
+    ? classifyPlayerEnvironment({
+        accuracyM: selfFix.accuracyM,
+        provider: selfFix.provider,
+        usedSatellites: selfFix.usedSatellites,
+        avgCn0DbHz: selfFix.avgCn0DbHz,
+        elevationDeltaM: imuMeta.elevationDeltaM,
+        lightLux: imuMeta.lightLux,
+        inPocket: imuMeta.inPocket,
+      })
+    : null
 
   return (
     <div
@@ -944,9 +974,9 @@ export default function LiveMatchHud({
               <span>{activeRunners.length}/{match.players.length}</span>
             </span>
 
-            <span className={`games-fs-gps-chip ${selfFix && selfFix.accuracyM <= 18 ? 'ok' : ''}`}>
+            <span className={`games-fs-gps-chip ${envStatus && !envStatus.isPoorSignal ? 'ok' : ''}`}>
               <span className="games-fs-gps-dot" aria-hidden="true" />
-              {selfFix ? `±${Math.round(selfFix.accuracyM)}m` : 'GPS…'}
+              {envStatus ? envStatus.label : 'GNSS…'}
             </span>
           </div>
 
