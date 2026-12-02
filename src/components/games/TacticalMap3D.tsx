@@ -1,6 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import * as maplibregl from 'maplibre-gl'
+import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url'
 import 'maplibre-gl/dist/maplibre-gl.css'
+
+if (maplibreWorkerUrl && typeof window !== 'undefined') {
+  maplibregl.setWorkerUrl(maplibreWorkerUrl)
+}
 import { Box, Compass, Crosshair, Layers, LocateFixed } from 'lucide-react'
 import { buildZoneOverlayGeoJson, circleRingCoords } from '../../lib/games/geo'
 import { getCurrentGpsFix } from '../../lib/games/geolocation'
@@ -341,10 +346,16 @@ export default function TacticalMap3D({
     })
 
     map.on('error', (e: unknown) => {
-      const status = (e as { error?: { status?: number } })?.error?.status
-      if (!switchedFallbackRef.current && (!status || status >= 400 || !styleReadyRef.current)) {
+      const errObj = (e as { error?: { status?: number; message?: string } })?.error
+      const status = errObj?.status
+      const message = errObj?.message ?? ''
+      if (message.toLowerCase().includes('worker')) {
+        setWebglError('Map engine worker blocked — reload or switch connection.')
+        return
+      }
+      if (!switchedFallbackRef.current && !styleReadyRef.current && (!status || status >= 400)) {
         switchedFallbackRef.current = true
-        map?.setStyle(OSM_RASTER_FALLBACK_STYLE)
+        map?.setStyle(OSM_RASTER_FALLBACK_STYLE, { diff: false })
       }
     })
 
@@ -371,7 +382,7 @@ export default function TacticalMap3D({
   // Update vector sources whenever boundary, safe zone, clues, or turn vector updates
   useEffect(() => {
     const map = mapRef.current
-    if (!map || !styleReadyRef.current) return
+    if (!map || !styleReadyRef.current || !map.isStyleLoaded()) return
     syncVectorLayers(map)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [zoneGeoJson, exclusionGeoJson, clueRingGeoJson, guideGeoJson])

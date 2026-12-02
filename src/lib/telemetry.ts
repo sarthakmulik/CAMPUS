@@ -237,6 +237,10 @@ async function refreshConsentFromServer(
     return { state: local ?? defaultConsent(), confirmedUnprompted: false }
   }
   try {
+    const { data: sess } = await supabase.auth.getSession()
+    if (!sess?.session?.access_token) {
+      return { state: local ?? peekConsentState(scope), confirmedUnprompted: false }
+    }
     const { data, error } = await supabase.rpc('get_data_consent')
     if (error || !data || typeof data !== 'object') {
       // Transient boot/network error — preserve local state and do NOT claim server confirmed unprompted.

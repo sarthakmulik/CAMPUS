@@ -14,6 +14,9 @@ export default defineConfig({
   define: {
     __CAMPUS_PUSH_ANDROID__: JSON.stringify(pushAndroid),
   },
+  worker: {
+    format: 'es',
+  },
   build: {
     // The APK serves these chunks from local disk, so splitting is about parse
     // time and update granularity, not download size: the home path only pays
