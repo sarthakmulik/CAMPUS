@@ -114,6 +114,8 @@ export default function LiveMatchHud({
   const mountedRef = useRef(true)
   const pullSeqRef = useRef(0)
   const appliedPullSeqRef = useRef(0)
+  const gpsUploadSeqRef = useRef(0)
+  const realtimeStatusRef = useRef<string>('CONNECTING')
   const pullDebounceRef = useRef<number | null>(null)
   const gpsInFlightRef = useRef(false)
   const pendingQueuedFixRef = useRef<GpsFix | null>(null)
@@ -122,6 +124,23 @@ export default function LiveMatchHud({
   const inertialCursorRef = useRef<InertialCursorState | null>(null)
   const prevInsideZoneRef = useRef<boolean>(true)
   const lastTickSecRef = useRef<number>(-1)
+  const [syncTelemetry, setSyncTelemetry] = useState<{
+    lastSeq: number
+    lastSentAt: number | null
+    lastAckAt: number | null
+    lastLatencyMs: number | null
+    lastWarning: string | null
+    lastError: string | null
+    uploadedCount: number
+  }>({
+    lastSeq: 0,
+    lastSentAt: null,
+    lastAckAt: null,
+    lastLatencyMs: null,
+    lastWarning: null,
+    lastError: null,
+    uploadedCount: 0,
+  })
 
   const applySnapshot = useCallback(
     (next: GameMatchState, nextCooldowns?: Record<string, string>, seq = 0) => {
@@ -175,14 +194,50 @@ export default function LiveMatchHud({
       }
 
       gpsInFlightRef.current = true
+      const seq = ++gpsUploadSeqRef.current
+      const sentAt = Date.now()
       try {
-        const res = await db.updateMatchGps(matchId, fix)
+        const res = await db.updateMatchGps(matchId, {
+          lat: fix.lat,
+          lng: fix.lng,
+          accuracyM: fix.accuracyM,
+          headingDeg: fix.headingDeg,
+          speedMps: fix.speedMps,
+          timestamp: fix.timestamp,
+          source: fix.source ?? 'FUSED',
+          provider: fix.provider,
+          quality: fix.quality ?? 'FAIR',
+          altitudeM: fix.altitudeM ?? null,
+          usedSatellites: fix.usedSatellites ?? null,
+          avgCn0DbHz: fix.avgCn0DbHz ?? null,
+          isMock: Boolean(fix.isMock),
+          isEstimated: Boolean(fix.isEstimated),
+          seq,
+        })
         if (!mountedRef.current) return
+        const ackAt = Date.now()
         lastUploadedFixRef.current = fix
+        setSyncTelemetry(prev => ({
+          lastSeq: seq,
+          lastSentAt: sentAt,
+          lastAckAt: ackAt,
+          lastLatencyMs: ackAt - sentAt,
+          lastWarning: res.warning ?? null,
+          lastError: null,
+          uploadedCount: prev.uploadedCount + 1,
+        }))
         if (typeof res.insideSafeZone === 'boolean') setInsideZone(res.insideSafeZone)
         if (res.warning) notify(res.warning)
         applySnapshot(res.match, undefined, ++pullSeqRef.current)
-      } catch {
+      } catch (err) {
+        if (mountedRef.current) {
+          setSyncTelemetry(prev => ({
+            ...prev,
+            lastSeq: seq,
+            lastSentAt: sentAt,
+            lastError: err instanceof Error ? err.message : 'GPS sync failed',
+          }))
+        }
         // Unstable network: keep latest position armed to flush immediately on reconnect
         pendingQueuedFixRef.current = fix
         setQueuedFixesCount(1)
@@ -229,19 +284,24 @@ export default function LiveMatchHud({
     const unsub = db.subscribeGameMatch(
       matchId,
       () => scheduleDebouncedPull(),
-      status => setRealtimeStatus(status),
+      status => {
+        realtimeStatusRef.current = status
+        setRealtimeStatus(status)
+      },
     )
 
     const heartbeat = window.setInterval(() => {
       setNowMs(Date.now())
     }, 1000)
 
-    // Traffic optimization: only run background poll when WebSocket Realtime is not SUBSCRIBED
+    // Safety fallback sync: 7s heartbeat when SUBSCRIBED, 4s fast recovery if disconnected
+    let tickCounter = 0
     const fallbackSync = window.setInterval(() => {
-      if (realtimeStatus !== 'SUBSCRIBED') {
+      tickCounter += 1
+      if (realtimeStatusRef.current !== 'SUBSCRIBED' || tickCounter % 2 === 0) {
         void pullMatchState()
       }
-    }, 12000)
+    }, 3500)
 
     const handleOnline = () => {
       setIsOnline(true)

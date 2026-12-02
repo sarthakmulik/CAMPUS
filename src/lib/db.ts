@@ -5506,6 +5506,8 @@ export async function fetchGameMatchState(matchId: string): Promise<{
   return { match: res.match, cooldowns: res.cooldowns ?? {} }
 }
 
+const lastPositionBroadcastAt = new Map<string, number>()
+
 export async function updateMatchGps(
   matchId: string,
   fix: {
@@ -5515,10 +5517,19 @@ export async function updateMatchGps(
     headingDeg: number | null
     speedMps: number | null
     timestamp?: number
+    source?: string
+    provider?: string
+    quality?: string
+    altitudeM?: number | null
+    usedSatellites?: number | null
+    avgCn0DbHz?: number | null
+    isMock?: boolean
+    isEstimated?: boolean
+    seq?: number
   },
 ) {
   if (!supabase) throw new Error('CAMPUS is not connected.')
-  const { data, error } = await supabase.rpc('game_update_gps', {
+  const basePayload = {
     p_match_id: matchId,
     p_lat: fix.lat,
     p_lng: fix.lng,
@@ -5526,9 +5537,37 @@ export async function updateMatchGps(
     p_heading_deg: fix.headingDeg,
     p_speed_mps: fix.speedMps,
     p_client_ts: fix.timestamp ? new Date(fix.timestamp).toISOString() : new Date().toISOString(),
+  }
+  let { data, error } = await supabase.rpc('game_update_gps', {
+    ...basePayload,
+    p_source: fix.source ?? 'FUSED',
+    p_provider: fix.provider ?? null,
+    p_quality: fix.quality ?? 'FAIR',
+    p_altitude_m: fix.altitudeM ?? null,
+    p_satellites_used: fix.usedSatellites ?? null,
+    p_cn0_avg: fix.avgCn0DbHz ?? null,
+    p_seq: fix.seq ?? 0,
+    p_is_mock: Boolean(fix.isMock),
+    p_is_estimated: Boolean(fix.isEstimated),
   })
+  // Graceful fallback if remote Supabase is briefly still on migration 0092 before 0096 is applied
+  if (error?.code === 'PGRST202') {
+    const legacy = await supabase.rpc('game_update_gps', basePayload)
+    data = legacy.data
+    error = legacy.error
+  }
   if (error) throw new Error(gamesErrorMessage(error))
-  return unwrapMatchResponse(data, 'GPS sync failed.')
+  const res = unwrapMatchResponse(data, 'GPS sync failed.')
+  const rawMeta = (data ?? {}) as { staleIgnored?: boolean }
+  if (!rawMeta.staleIgnored && !res.warning) {
+    const now = Date.now()
+    const prevBroadcast = lastPositionBroadcastAt.get(matchId) ?? 0
+    if (now - prevBroadcast >= 2000) {
+      lastPositionBroadcastAt.set(matchId, now)
+      broadcastMatchPulse(matchId)
+    }
+  }
+  return res
 }
 
 export async function attemptMatchCapture(matchId: string, targetUserId: string): Promise<GameMatchState> {

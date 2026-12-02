@@ -265,6 +265,11 @@ export type GameMatchPlayer = {
   headingDeg: number | null
   speedMps?: number | null
   accuracyM: number | null
+  source?: string | null
+  quality?: string | null
+  altitudeM?: number | null
+  satellitesUsed?: number | null
+  isEstimated?: boolean
   positionUpdatedAt: string | null
 }
 
