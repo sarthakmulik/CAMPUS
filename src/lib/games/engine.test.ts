@@ -32,6 +32,7 @@ import {
   shouldPublishGpsFix,
   stepGpsKalmanFilter,
 } from './telemetryEngine'
+import { applyGpsAnchorToCursor, stepInertialCursor } from './inertialPdr'
 
 test('XP progression computes deterministic levels without overflow', () => {
   assert.equal(levelFromXp(-50), 1)
@@ -257,4 +258,32 @@ test('2D Kalman + ZUPT locks stationary device against 3-4s GPS drift and tracks
   assert.equal(walk.emitted, true)
   assert.ok(walk.fix.lat > 18.55295)
   assert.ok(walk.fix.accuracyM < 12)
+})
+
+test('Inertial PDR updates heading at 60Hz and caps uncorrected stride projection cleanly', () => {
+  const baseTs = 1_700_000_000_000
+  let cursor = applyGpsAnchorToCursor(null, {
+    lat: 18.5529,
+    lng: 73.8245,
+    accuracyM: 6,
+    headingDeg: null,
+    speedMps: 0,
+    timestamp: baseTs,
+  })
+
+  // Compass rotation updates heading instantaneously even with zero steps
+  cursor = stepInertialCursor(cursor, { headingDeg: 90, stepCount: 0, step: false, ts: baseTs + 100 })!
+  assert.equal(cursor.headingDeg, 90)
+  assert.equal(cursor.lng, 73.8245)
+
+  // Real footstep advances east smoothly (~0.72m)
+  cursor = stepInertialCursor(cursor, { headingDeg: 90, stepCount: 1, step: true, ts: baseTs + 500 })!
+  assert.ok(cursor.lng > 73.8245)
+  assert.equal(cursor.stepsSinceGps, 1)
+
+  // Bounding guard prevents runaway projection past 7 steps without GNSS re-anchor
+  for (let i = 2; i <= 12; i++) {
+    cursor = stepInertialCursor(cursor, { headingDeg: 90, stepCount: i, step: true, ts: baseTs + i * 400 })!
+  }
+  assert.equal(cursor.stepsSinceGps, 7)
 })

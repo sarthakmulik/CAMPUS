@@ -4,7 +4,7 @@ import { Capacitor } from '@capacitor/core'
 import { App } from '@capacitor/app'
 import {
   AlertTriangle, Compass, Crosshair, EyeOff, Flag, Footprints, LogOut,
-  Minimize2, Navigation, Radio, Shield, ShieldAlert, Skull, Sparkles, Timer, Trophy, Users, WifiOff, X, XCircle, Zap,
+  Minimize2, Navigation, Radio, Shield, ShieldAlert, Skull, Sparkles, Timer, Trophy, Users, Volume2, VolumeX, WifiOff, X, XCircle, Zap,
 } from 'lucide-react'
 import * as db from '../../lib/db'
 import { computeTargetVector, formatDistanceMeters } from '../../lib/games/geo'
@@ -16,6 +16,12 @@ import {
   type GpsPermissionState,
 } from '../../lib/games/geolocation'
 import {
+  applyGpsAnchorToCursor,
+  stepInertialCursor,
+  watchInertialSensors,
+  type InertialCursorState,
+} from '../../lib/games/inertialPdr'
+import {
   cooldownSecondsRemaining,
   formatCountdownClock,
   HUNTER_ABILITIES,
@@ -23,8 +29,18 @@ import {
   turnDirectionLabel,
 } from '../../lib/games/registry'
 import { clearActiveGameSession, saveActiveGameSession } from '../../lib/games/sessionStore'
+import {
+  isGameSfxMuted,
+  playAbilitySfx,
+  playCaptureSfx,
+  playCountdownTick,
+  playObjectiveSfx,
+  playZoneWarningSfx,
+  setGameSfxMuted,
+} from '../../lib/games/soundEngine'
 import { predictPlayerPosition, shouldPublishGpsFix } from '../../lib/games/telemetryEngine'
 import type { GameAbilityKey, GameMatchState } from '../../lib/games/types'
+import { gameHaptic } from '../../platform/haptics'
 import { setGameBackGuard } from '../../platform/nativeNavigation'
 import GpsRequiredGate from './GpsRequiredGate'
 import type { MapClueMarker, MapObjectiveMarker, MapPlayerMarker } from './TacticalMap3D'
@@ -82,6 +98,9 @@ export default function LiveMatchHud({
   const [backGuardSheetOpen, setBackGuardSheetOpen] = useState(false)
   const [drawerTab, setDrawerTab] = useState<'targets' | 'objectives' | 'log' | null>(null)
   const [showLegend, setShowLegend] = useState(false)
+  const [sfxMuted, setSfxMuted] = useState<boolean>(() => isGameSfxMuted())
+  const [sonarSeq, setSonarSeq] = useState<number>(0)
+  const [livePdrFix, setLivePdrFix] = useState<GpsFix | null>(null)
 
   // Concurrency / Race Condition Guards (single-flight & monotonic sequence stamps)
   const mountedRef = useRef(true)
@@ -92,6 +111,9 @@ export default function LiveMatchHud({
   const pendingQueuedFixRef = useRef<GpsFix | null>(null)
   const lastUploadedFixRef = useRef<GpsFix | null>(null)
   const actionMutexRef = useRef<boolean>(false)
+  const inertialCursorRef = useRef<InertialCursorState | null>(null)
+  const prevInsideZoneRef = useRef<boolean>(true)
+  const lastTickSecRef = useRef<number>(-1)
 
   const applySnapshot = useCallback(
     (next: GameMatchState, nextCooldowns?: Record<string, string>, seq = 0) => {
@@ -318,27 +340,40 @@ export default function LiveMatchHud({
     }
     const stopWatch = watchGpsPosition(
       fix => {
-        setSelfFix(fix)
+        const nextCursor = applyGpsAnchorToCursor(inertialCursorRef.current, fix)
+        inertialCursorRef.current = nextCursor
+        const fusedFix: GpsFix = {
+          ...fix,
+          headingDeg: nextCursor.headingDeg,
+        }
+        setSelfFix(fusedFix)
+        setLivePdrFix(fusedFix)
         setGpsError(null)
         setGpsLockedOut(false)
 
         const distCenter = computeTargetVector(
-          fix.lat,
-          fix.lng,
+          fusedFix.lat,
+          fusedFix.lng,
           match.centerLat,
           match.centerLng,
         ).distanceM
         const nearZoneBoundary = Math.abs(match.currentSafeRadiusM - distCenter) <= 18
         if (match.myRole === 'runner') {
-          setInsideZone(distCenter <= Math.max(match.currentSafeRadiusM, 40))
+          const nextInside = distCenter <= Math.max(match.currentSafeRadiusM, 40)
+          if (prevInsideZoneRef.current && !nextInside) {
+            playZoneWarningSfx()
+            gameHaptic('alert')
+          }
+          prevInsideZoneRef.current = nextInside
+          setInsideZone(nextInside)
         }
 
-        const gate = shouldPublishGpsFix(lastUploadedFixRef.current, fix, {
+        const gate = shouldPublishGpsFix(lastUploadedFixRef.current, fusedFix, {
           nearZoneBoundary,
           nowMs: Date.now(),
         })
         if (gate.shouldSend) {
-          void dispatchGpsFix(fix)
+          void dispatchGpsFix(fusedFix)
         }
       },
       errMsg => {
@@ -350,7 +385,32 @@ export default function LiveMatchHud({
         })
       },
     )
-    return () => stopWatch()
+    const stopInertial = watchInertialSensors(reading => {
+      const nextCursor = stepInertialCursor(inertialCursorRef.current, reading)
+      if (!nextCursor) return
+      inertialCursorRef.current = nextCursor
+      setLivePdrFix(prev => {
+        const base = prev ?? nextCursor.baseGps
+        if (
+          base.lat === nextCursor.lat &&
+          base.lng === nextCursor.lng &&
+          base.headingDeg === nextCursor.headingDeg
+        ) {
+          return prev
+        }
+        return {
+          ...base,
+          lat: nextCursor.lat,
+          lng: nextCursor.lng,
+          headingDeg: nextCursor.headingDeg,
+          timestamp: reading.ts,
+        }
+      })
+    })
+    return () => {
+      stopWatch()
+      stopInertial()
+    }
   }, [
     match?.phase,
     match?.myStatus,
@@ -370,6 +430,19 @@ export default function LiveMatchHud({
     }
     return Math.max(0, Math.ceil((Date.parse(match.endsAt) - alignedNowMs) / 1000))
   }, [match, alignedNowMs])
+
+  useEffect(() => {
+    if (!match || match.phase === 'ended' || match.phase === 'cancelled') return
+    if (countdownSec > 0 && countdownSec <= 5 && countdownSec !== lastTickSecRef.current) {
+      lastTickSecRef.current = countdownSec
+      playCountdownTick(false)
+      gameHaptic('tick')
+    } else if (countdownSec === 0 && match.phase === 'head_start' && lastTickSecRef.current !== 0) {
+      lastTickSecRef.current = 0
+      playCountdownTick(true)
+      gameHaptic('ability')
+    }
+  }, [countdownSec, match?.phase, match])
 
   // Smooth dead-reckoning positions computed once per 1s UI heartbeat for fluid movement between server pings
   const predictedPlayers = useMemo(() => {
@@ -516,6 +589,11 @@ export default function LiveMatchHud({
           res.cooldownUntil ? { ...cooldowns, [key]: res.cooldownUntil } : undefined,
           ++pullSeqRef.current,
         )
+        playAbilitySfx(key)
+        gameHaptic('ability')
+        if (key === 'radar_pulse' || key === 'area_scan' || key === 'footprint_scanner') {
+          setSonarSeq(s => s + 1)
+        }
         if (res.message) notify(res.message)
       } catch (err) {
         notify(db.friendlyMessage(err))
@@ -532,6 +610,8 @@ export default function LiveMatchHud({
         }
         const next = await db.attemptMatchCapture(match.id, targetUserId)
         applySnapshot(next, undefined, ++pullSeqRef.current)
+        playCaptureSfx()
+        gameHaptic('capture')
         notify('Runner captured!')
       } catch (err) {
         notify(db.friendlyMessage(err))
@@ -547,6 +627,8 @@ export default function LiveMatchHud({
         }
         const res = await db.completeMatchObjective(match.id, objectiveId)
         applySnapshot(res.match, undefined, ++pullSeqRef.current)
+        playObjectiveSfx()
+        gameHaptic('capture')
         if (res.message) notify(res.message)
       } catch (err) {
         notify(db.friendlyMessage(err))
@@ -821,9 +903,13 @@ export default function LiveMatchHud({
   ])
 
   const activeObjectivesCount = match.objectives.filter(o => o.status === 'active').length
+  const visualSelfFix = livePdrFix ?? selfFix
 
   return (
-    <div className="games-live-fullscreen" data-no-page-swipe="true">
+    <div
+      className={`games-live-fullscreen ${!insideZone && match.myStatus === 'active' ? 'zone-danger' : ''} ${ghostRemSec > 0 ? 'ghost-active' : ''}`}
+      data-no-page-swipe="true"
+    >
       {/* Edge-to-Edge 3D Live Map Canvas */}
       <div className="games-fs-map-layer">
         <Suspense fallback={<div className="games-skel games-skel-map" style={{ height: '100%' }} />}>
@@ -834,7 +920,8 @@ export default function LiveMatchHud({
             safeRadiusM={match.currentSafeRadiusM}
             height="100%"
             followSelf
-            selfFix={selfFix}
+            selfFix={visualSelfFix}
+            radarSweepKey={sonarSeq}
             markers={mapMarkers}
             objectives={mapObjectives}
             clues={mapClues}
@@ -843,6 +930,7 @@ export default function LiveMatchHud({
           />
         </Suspense>
       </div>
+      <div className="games-fs-vignette" aria-hidden="true" />
 
       {/* Top Floating Translucent Status Strip */}
       <header className="games-fs-top">
@@ -867,6 +955,15 @@ export default function LiveMatchHud({
               <Timer size={13} />
               <strong>{formatCountdownClock(countdownSec)}</strong>
             </div>
+            <button
+              type="button"
+              className={`games-fs-icon-btn ${sfxMuted ? 'muted' : ''}`}
+              onClick={() => setSfxMuted(setGameSfxMuted(!sfxMuted))}
+              title={sfxMuted ? 'Unmute tactical sound effects' : 'Mute tactical sound effects'}
+              aria-label={sfxMuted ? 'Unmute sound effects' : 'Mute sound effects'}
+            >
+              {sfxMuted ? <VolumeX size={15} /> : <Volume2 size={15} />}
+            </button>
             {onMinimizeMatch && (
               <button
                 type="button"

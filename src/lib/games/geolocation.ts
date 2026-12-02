@@ -98,19 +98,40 @@ export async function verifyCompulsoryGps(): Promise<CompulsoryGpsCheck> {
   }
 }
 
+type NativeCoords = {
+  latitude: number
+  longitude: number
+  accuracy?: number | null
+  heading?: number | null
+  trueHeading?: number | null
+  magneticHeading?: number | null
+  speed?: number | null
+}
+
+function resolveHeading(coords: NativeCoords): number | null {
+  const candidates = [coords.trueHeading, coords.magneticHeading, coords.heading]
+  for (const val of candidates) {
+    if (typeof val === 'number' && Number.isFinite(val) && val >= 0) {
+      return val
+    }
+  }
+  return null
+}
+
 export async function getCurrentGpsFix(timeoutMs = 10000): Promise<GpsFix> {
   if (Capacitor.isNativePlatform()) {
     const pos = await Geolocation.getCurrentPosition({
       enableHighAccuracy: true,
       timeout: timeoutMs,
-      maximumAge: 2500,
+      maximumAge: 0,
     })
+    const c = pos.coords as NativeCoords
     return {
-      lat: pos.coords.latitude,
-      lng: pos.coords.longitude,
-      accuracyM: pos.coords.accuracy ?? 25,
-      headingDeg: pos.coords.heading ?? null,
-      speedMps: pos.coords.speed ?? null,
+      lat: c.latitude,
+      lng: c.longitude,
+      accuracyM: c.accuracy ?? 25,
+      headingDeg: resolveHeading(c),
+      speedMps: c.speed ?? null,
       timestamp: pos.timestamp || Date.now(),
     }
   }
@@ -124,12 +145,15 @@ export async function getCurrentGpsFix(timeoutMs = 10000): Promise<GpsFix> {
           lat: pos.coords.latitude,
           lng: pos.coords.longitude,
           accuracyM: pos.coords.accuracy ?? 25,
-          headingDeg: pos.coords.heading ?? null,
+          headingDeg:
+            pos.coords.heading !== null && Number.isFinite(pos.coords.heading)
+              ? pos.coords.heading
+              : null,
           speedMps: pos.coords.speed ?? null,
           timestamp: pos.timestamp || Date.now(),
         }),
       err => reject(new Error(err.message || 'Location permission denied.')),
-      { enableHighAccuracy: true, timeout: timeoutMs, maximumAge: 2500 },
+      { enableHighAccuracy: true, timeout: timeoutMs, maximumAge: 0 },
     )
   })
 }
@@ -153,7 +177,14 @@ export function watchGpsPosition(
 
   if (Capacitor.isNativePlatform()) {
     void Geolocation.watchPosition(
-      { enableHighAccuracy: true, timeout: 12000, maximumAge: 1500 },
+      {
+        enableHighAccuracy: true,
+        timeout: 10000,
+        maximumAge: 0,
+        interval: 1000,
+        minimumUpdateInterval: 500,
+        enableLocationFallback: true,
+      },
       (pos, err) => {
         if (!active) return
         if (err) {
@@ -161,12 +192,13 @@ export function watchGpsPosition(
           return
         }
         if (!pos) return
+        const c = pos.coords as NativeCoords
         ingest({
-          lat: pos.coords.latitude,
-          lng: pos.coords.longitude,
-          accuracyM: pos.coords.accuracy ?? 25,
-          headingDeg: pos.coords.heading ?? null,
-          speedMps: pos.coords.speed ?? null,
+          lat: c.latitude,
+          lng: c.longitude,
+          accuracyM: c.accuracy ?? 25,
+          headingDeg: resolveHeading(c),
+          speedMps: c.speed ?? null,
           timestamp: pos.timestamp || Date.now(),
         })
       },
@@ -203,7 +235,7 @@ export function watchGpsPosition(
       err => {
         if (active) onError(err.message || 'GPS tracking interrupted.')
       },
-      { enableHighAccuracy: true, timeout: 12000, maximumAge: 1500 },
+      { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 },
     )
   } else {
     onError('GPS location is unavailable on this browser.')

@@ -54,6 +54,7 @@ type Props = {
   editableCenter?: boolean
   followSelf?: boolean
   selfFix?: { lat: number; lng: number; headingDeg?: number | null; accuracyM?: number } | null
+  radarSweepKey?: number
   markers?: MapPlayerMarker[]
   objectives?: MapObjectiveMarker[]
   clues?: MapClueMarker[]
@@ -118,6 +119,7 @@ export default function TacticalMap3D({
   editableCenter = false,
   followSelf = false,
   selfFix,
+  radarSweepKey = 0,
   markers = [],
   objectives = [],
   clues = [],
@@ -417,7 +419,7 @@ export default function TacticalMap3D({
     map.easeTo({ pitch: is3d ? 50 : 0, duration: 350 })
   }, [is3d])
 
-  // Keep camera framed cleanly when center moves (respecting manual pan gestures)
+  // Keep camera framed cleanly when position moves (respecting manual pan gestures)
   useEffect(() => {
     const map = mapRef.current
     if (!map) return
@@ -428,8 +430,7 @@ export default function TacticalMap3D({
       if (distLat > 0.000012 || distLng > 0.000012) {
         map.easeTo({
           center: [selfFix.lng, selfFix.lat],
-          bearing: selfFix.headingDeg ?? map.getBearing(),
-          duration: 500,
+          duration: 320,
         })
       }
       return
@@ -444,7 +445,7 @@ export default function TacticalMap3D({
         })
       }
     }
-  }, [centerLat, centerLng, boundaryRadiusM, editableCenter, followSelf, selfFix?.lat, selfFix?.lng, selfFix?.headingDeg])
+  }, [centerLat, centerLng, boundaryRadiusM, editableCenter, followSelf, selfFix?.lat, selfFix?.lng])
 
   // Draggable Center Pin when editableCenter is enabled
   useEffect(() => {
@@ -509,15 +510,35 @@ export default function TacticalMap3D({
     }
 
     if (selfFix) {
+      const heading =
+        selfFix.headingDeg !== null && selfFix.headingDeg !== undefined && Number.isFinite(selfFix.headingDeg)
+          ? Math.round(selfFix.headingDeg)
+          : null
+      const html =
+        '<i class="games-map-self-cone"></i>' +
+        '<i class="games-map-self-pulse"></i>' +
+        (radarSweepKey > 0 ? '<i class="games-map-self-sonar"></i>' : '') +
+        '<i class="games-map-self-core"></i>'
       upsert(
         '__self__',
         selfFix.lat,
         selfFix.lng,
         'games-map-pin-self',
-        '<i class="games-map-self-pulse"></i><i class="games-map-self-core"></i>',
-        'self',
+        html,
+        `self:${radarSweepKey}`,
         `You (±${Math.round(selfFix.accuracyM ?? 10)}m)`,
       )
+      const selfEntry = registry.get('__self__')
+      const coneEl = selfEntry?.el.querySelector('.games-map-self-cone') as HTMLElement | null
+      if (coneEl) {
+        if (heading !== null) {
+          const relativeDeg = Math.round(heading - map.getBearing())
+          coneEl.style.opacity = '1'
+          coneEl.style.transform = `rotate(${relativeDeg}deg)`
+        } else {
+          coneEl.style.opacity = '0'
+        }
+      }
     }
 
     for (const pm of markers) {
@@ -559,7 +580,7 @@ export default function TacticalMap3D({
         registry.delete(id)
       }
     }
-  }, [markers, objectives, clues, selfFix])
+  }, [markers, objectives, clues, selfFix, radarSweepKey])
 
   const recenterOnArena = () => {
     userInteractingUntilRef.current = 0

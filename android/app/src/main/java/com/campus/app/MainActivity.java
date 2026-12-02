@@ -3,6 +3,10 @@ package com.campus.app;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.hardware.Sensor;
+import android.hardware.SensorEvent;
+import android.hardware.SensorEventListener;
+import android.hardware.SensorManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -46,6 +50,7 @@ public class MainActivity extends BridgeActivity {
     private WebView ownWebView = null;
     private View decorView = null;
     private ViewTreeObserver.OnGlobalLayoutListener insetsLayoutListener = null;
+    private CampusMotionBridge motionBridge = null;
 
     /** Called by background ReplyReceiver when a reply/reaction lands so any live WebView refreshes cleanly. */
     public static void notifyWebChatUpdated(final String chatId) {
@@ -87,6 +92,8 @@ public class MainActivity extends BridgeActivity {
             web.addJavascriptInterface(new SecureScreenBridge(), "CampusSecureScreen");
             web.addJavascriptInterface(new CampusAuthBridge(), "CampusAuthBridge");
             web.addJavascriptInterface(new CampusHapticBridge(web), "CampusHapticBridge");
+            motionBridge = new CampusMotionBridge(web);
+            web.addJavascriptInterface(motionBridge, "CampusMotionBridge");
             // Read root window insets via GlobalLayoutListener instead of replacing
             // DecorView's OnApplyWindowInsetsListener, so Capacitor SystemBars keeps
             // receiving IME insets for proper soft-keyboard viewport resizing.
@@ -179,12 +186,133 @@ public class MainActivity extends BridgeActivity {
         @JavascriptInterface
         public void tick(int strengthMs) {
             runOnUiThread(() -> {
-                int flag = strengthMs >= 14
-                    ? HapticFeedbackConstants.CONTEXT_CLICK
-                    : HapticFeedbackConstants.CLOCK_TICK;
+                int flag = strengthMs >= 24
+                    ? (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                        ? HapticFeedbackConstants.CONFIRM
+                        : HapticFeedbackConstants.LONG_PRESS)
+                    : (strengthMs >= 14
+                        ? HapticFeedbackConstants.CONTEXT_CLICK
+                        : HapticFeedbackConstants.CLOCK_TICK);
                 target.performHapticFeedback(flag, HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING);
             });
         }
+    }
+
+    /** Zero-permission IMU sensor fusion (gyro + magnetometer rotation vector & linear accel step peaks)
+     *  so Live Manhunt rotates heading at ~15-30Hz and projects strides instantly between 1Hz GNSS fixes. */
+    public class CampusMotionBridge implements SensorEventListener {
+        private final WebView web;
+        private final SensorManager sensorManager;
+        private final Sensor rotSensor;
+        private final Sensor linAccelSensor;
+        private volatile boolean wantRunning = false;
+        private volatile boolean registered = false;
+        private float lastHeadingDeg = -1f;
+        private long lastDispatchMs = 0L;
+        private long lastStepMs = 0L;
+        private float smoothAccel = 0f;
+        private int stepCount = 0;
+        private final float[] rotMatrix = new float[9];
+        private final float[] orientation = new float[3];
+
+        CampusMotionBridge(WebView web) {
+            this.web = web;
+            this.sensorManager = (SensorManager) getApplicationContext().getSystemService(Context.SENSOR_SERVICE);
+            this.rotSensor = sensorManager != null ? sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR) : null;
+            this.linAccelSensor = sensorManager != null ? sensorManager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION) : null;
+        }
+
+        @JavascriptInterface
+        public boolean isSupported() {
+            return rotSensor != null || linAccelSensor != null;
+        }
+
+        @JavascriptInterface
+        public void start() {
+            wantRunning = true;
+            runOnUiThread(this::registerListeners);
+        }
+
+        @JavascriptInterface
+        public void stop() {
+            wantRunning = false;
+            runOnUiThread(this::unregisterListeners);
+        }
+
+        void resumeIfNeeded() {
+            if (wantRunning) registerListeners();
+        }
+
+        void pauseSensors() {
+            unregisterListeners();
+        }
+
+        private void registerListeners() {
+            if (registered || sensorManager == null) return;
+            registered = true;
+            if (rotSensor != null) {
+                sensorManager.registerListener(this, rotSensor, SensorManager.SENSOR_DELAY_GAME);
+            }
+            if (linAccelSensor != null) {
+                sensorManager.registerListener(this, linAccelSensor, SensorManager.SENSOR_DELAY_GAME);
+            }
+        }
+
+        private void unregisterListeners() {
+            if (!registered || sensorManager == null) return;
+            sensorManager.unregisterListener(this);
+            registered = false;
+        }
+
+        @Override
+        public void onSensorChanged(SensorEvent event) {
+            if (!registered || event == null) return;
+            long now = System.currentTimeMillis();
+            boolean stepTriggered = false;
+
+            if (event.sensor.getType() == Sensor.TYPE_ROTATION_VECTOR) {
+                SensorManager.getRotationMatrixFromVector(rotMatrix, event.values);
+                SensorManager.getOrientation(rotMatrix, orientation);
+                float deg = (float) Math.toDegrees(orientation[0]);
+                if (deg < 0f) deg += 360f;
+                if (lastHeadingDeg < 0f) {
+                    lastHeadingDeg = deg;
+                } else {
+                    float diff = ((deg - lastHeadingDeg + 540f) % 360f) - 180f;
+                    lastHeadingDeg = (lastHeadingDeg + 0.35f * diff + 360f) % 360f;
+                }
+            } else if (event.sensor.getType() == Sensor.TYPE_LINEAR_ACCELERATION) {
+                float mag = (float) Math.sqrt(
+                    event.values[0] * event.values[0]
+                    + event.values[1] * event.values[1]
+                    + event.values[2] * event.values[2]
+                );
+                smoothAccel = 0.72f * smoothAccel + 0.28f * mag;
+                if (smoothAccel > 2.25f && (now - lastStepMs) >= 340L) {
+                    lastStepMs = now;
+                    stepCount += 1;
+                    stepTriggered = true;
+                }
+            }
+
+            if (stepTriggered || (now - lastDispatchMs) >= 65L) {
+                lastDispatchMs = now;
+                final float h = lastHeadingDeg;
+                final int sc = stepCount;
+                final boolean st = stepTriggered;
+                web.post(() -> web.evaluateJavascript(
+                    "try{window.dispatchEvent(new CustomEvent('campus:imu',{detail:{headingDeg:"
+                        + (h >= 0f ? Math.round(h) : "null")
+                        + ",stepCount:" + sc
+                        + ",step:" + (st ? "true" : "false")
+                        + ",ts:" + now + "}}));}catch(e){}",
+                    null
+                ));
+            }
+        }
+
+        @Override
+        public void onAccuracyChanged(Sensor sensor, int accuracy) {}
     }
 
     public class SecureScreenBridge {
@@ -247,16 +375,22 @@ public class MainActivity extends BridgeActivity {
     public void onResume() {
         super.onResume();
         CampusMessagingService.setAppVisible(true);
+        if (motionBridge != null) motionBridge.resumeIfNeeded();
     }
 
     @Override
     public void onPause() {
         super.onPause();
         CampusMessagingService.setAppVisible(false);
+        if (motionBridge != null) motionBridge.pauseSensors();
     }
 
     @Override
     public void onDestroy() {
+        if (motionBridge != null) {
+            motionBridge.stop();
+            motionBridge = null;
+        }
         if (decorView != null && insetsLayoutListener != null) {
             ViewTreeObserver vto = decorView.getViewTreeObserver();
             if (vto.isAlive()) vto.removeOnGlobalLayoutListener(insetsLayoutListener);
