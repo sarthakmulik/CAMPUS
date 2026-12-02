@@ -17,9 +17,25 @@ import android.location.LocationManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.CancellationSignal;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
+import android.provider.Settings;
+import androidx.annotation.NonNull;
+import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
+import androidx.core.location.LocationManagerCompat;
+import com.google.android.gms.common.ConnectionResult;
+import com.google.android.gms.common.GoogleApiAvailability;
+import com.google.android.gms.location.CurrentLocationRequest;
+import com.google.android.gms.location.FusedLocationProviderClient;
+import com.google.android.gms.location.Granularity;
+import com.google.android.gms.location.LocationCallback;
+import com.google.android.gms.location.LocationRequest;
+import com.google.android.gms.location.LocationResult;
+import com.google.android.gms.location.LocationServices;
+import com.google.android.gms.location.Priority;
 import android.view.HapticFeedbackConstants;
 import android.view.View;
 import android.view.ViewTreeObserver;
@@ -366,26 +382,36 @@ public class MainActivity extends BridgeActivity {
         public void onAccuracyChanged(Sensor sensor, int accuracy) {}
     }
 
-    /** Direct hardware LocationManager bridge (GPS_PROVIDER satellites + GnssStatus SNR +
-     *  cold-start FUSED/NETWORK tagger) so real GNSS never gets masked by 500m cell-tower fixes. */
+    /** Direct hybrid Android location bridge:
+     *  1) Play Services FusedLocationProviderClient (PRIORITY_HIGH_ACCURACY + waitForAccurateLocation)
+     *  2) Direct LocationManager.GPS_PROVIDER + GnssStatus.Callback (true satellite counts, C/N0, L5)
+     *  3) Explicit Android 12+ Fine vs Coarse permission inspection + monotonic elapsedRealtimeNanos age
+     *  4) Optional match-only Foreground Service lifecycle so screen-lock keeps GNSS lock alive. */
     public class CampusGpsBridge {
+        private static final int REQ_LOCATION_PERMISSIONS = 7401;
         private final WebView web;
         private final LocationManager locationManager;
+        private final FusedLocationProviderClient fusedClient;
         private final Handler mainHandler = new Handler(Looper.getMainLooper());
         private volatile boolean wantRunning = false;
         private volatile boolean registered = false;
+        private volatile boolean matchForegroundWanted = false;
         private volatile int usedSatellites = 0;
         private volatile int totalSatellites = 0;
         private volatile float avgCn0DbHz = 0f;
-        private volatile long lastDirectGpsMs = 0L;
+        private volatile boolean hasL5Band = false;
+        private volatile long lastDirectGpsElapsedMs = 0L;
+        private volatile long lastGnssEmitMs = 0L;
+        private CancellationSignal singleGpsCancel = null;
 
         private final GnssStatus.Callback gnssCallback = new GnssStatus.Callback() {
             @Override
-            public void onSatelliteStatusChanged(GnssStatus status) {
+            public void onSatelliteStatusChanged(@NonNull GnssStatus status) {
                 int total = status.getSatelliteCount();
                 int used = 0;
                 float cn0Sum = 0f;
                 int cn0Count = 0;
+                boolean l5 = false;
                 for (int i = 0; i < total; i++) {
                     if (status.usedInFix(i)) used++;
                     float cn0 = status.getCn0DbHz(i);
@@ -393,30 +419,146 @@ public class MainActivity extends BridgeActivity {
                         cn0Sum += cn0;
                         cn0Count++;
                     }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                            && status.hasCarrierFrequencyHz(i)) {
+                        float freqMHz = status.getCarrierFrequencyHz(i) / 1_000_000f;
+                        if (freqMHz >= 1164f && freqMHz <= 1190f) {
+                            l5 = true;
+                        }
+                    }
                 }
                 totalSatellites = total;
                 usedSatellites = used;
                 avgCn0DbHz = cn0Count > 0 ? (cn0Sum / cn0Count) : 0f;
+                hasL5Band = l5;
+                long now = SystemClock.elapsedRealtime();
+                if ((now - lastGnssEmitMs) >= 1200L) {
+                    lastGnssEmitMs = now;
+                    dispatchPermissionAndGnssEvent("campus:gnss-status");
+                }
             }
         };
 
-        private final LocationListener gpsListener = location -> emitLocation(location, "gps");
-        private final LocationListener auxListener = location -> {
-            long now = System.currentTimeMillis();
-            // Never let coarse network/cell triangulation override active satellite GPS
-            if ((now - lastDirectGpsMs) < 12000L && location.getAccuracy() > 25f) return;
-            String prov = location.getProvider() != null ? location.getProvider() : "fused";
-            emitLocation(location, "network".equals(prov) ? "network" : "fused");
+        private final LocationListener gpsListener = location -> emitLocation(location, "GNSS_GPS", "gps");
+
+        private final LocationListener fallbackNetworkListener = location -> {
+            if (location == null) return;
+            long nowElapsedMs = SystemClock.elapsedRealtime();
+            // Never let fallback cell/Wi-Fi overwrite active direct satellite GPS
+            if (lastDirectGpsElapsedMs > 0L && (nowElapsedMs - lastDirectGpsElapsedMs) < 10_000L) {
+                return;
+            }
+            emitLocation(location, "NETWORK", "network");
+        };
+
+        private final LocationCallback fusedCallback = new LocationCallback() {
+            @Override
+            public void onLocationResult(@NonNull LocationResult result) {
+                Location loc = result.getLastLocation();
+                if (loc == null) return;
+                String nativeProv = loc.getProvider() != null ? loc.getProvider().toLowerCase(java.util.Locale.US) : "fused";
+                boolean coarseOnly = !hasFinePermission();
+                String source = coarseOnly || "network".equals(nativeProv) ? "NETWORK" : "FUSED";
+                emitLocation(loc, source, nativeProv);
+            }
         };
 
         CampusGpsBridge(WebView web) {
             this.web = web;
             this.locationManager = (LocationManager) getApplicationContext().getSystemService(Context.LOCATION_SERVICE);
+            this.fusedClient = LocationServices.getFusedLocationProviderClient(MainActivity.this);
+        }
+
+        private boolean hasFinePermission() {
+            return ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.ACCESS_FINE_LOCATION)
+                    == PackageManager.PERMISSION_GRANTED;
+        }
+
+        private boolean hasCoarsePermission() {
+            return ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.ACCESS_COARSE_LOCATION)
+                    == PackageManager.PERMISSION_GRANTED;
+        }
+
+        private boolean isPlayServicesAvailable() {
+            try {
+                return GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(MainActivity.this)
+                        == ConnectionResult.SUCCESS;
+            } catch (Exception ignored) {
+                return false;
+            }
+        }
+
+        boolean shouldKeepRunningInBackground() {
+            return wantRunning && matchForegroundWanted && hasFinePermission()
+                    && CampusLocationForegroundService.isRunning();
         }
 
         @JavascriptInterface
         public boolean isSupported() {
-            return locationManager != null;
+            return locationManager != null || fusedClient != null;
+        }
+
+        @JavascriptInterface
+        public String getPermissionStatusJson() {
+            try {
+                boolean fine = hasFinePermission();
+                boolean coarse = hasCoarsePermission();
+                String precision = fine ? "precise" : (coarse ? "approximate" : "none");
+                boolean locEnabled = locationManager != null && LocationManagerCompat.isLocationEnabled(locationManager);
+                boolean gpsEnabled = locationManager != null && locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER);
+                boolean netEnabled = locationManager != null && locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER);
+                JSONObject obj = new JSONObject();
+                obj.put("supported", isSupported());
+                obj.put("fineGranted", fine);
+                obj.put("coarseGranted", coarse);
+                obj.put("precisionLevel", precision);
+                obj.put("locationEnabled", locEnabled);
+                obj.put("gpsProviderEnabled", gpsEnabled);
+                obj.put("networkProviderEnabled", netEnabled);
+                obj.put("playServicesAvailable", isPlayServicesAvailable());
+                obj.put("foregroundServiceRunning", CampusLocationForegroundService.isRunning());
+                obj.put("usedSatellites", usedSatellites);
+                obj.put("totalSatellites", totalSatellites);
+                obj.put("avgCn0DbHz", Math.round(avgCn0DbHz * 10.0) / 10.0);
+                obj.put("hasL5", hasL5Band);
+                return obj.toString();
+            } catch (Exception e) {
+                return "{\"supported\":false,\"fineGranted\":false,\"coarseGranted\":false,\"precisionLevel\":\"none\"}";
+            }
+        }
+
+        @JavascriptInterface
+        public void requestLocationPermissions() {
+            runOnUiThread(() -> ActivityCompat.requestPermissions(
+                    MainActivity.this,
+                    new String[]{
+                        Manifest.permission.ACCESS_FINE_LOCATION,
+                        Manifest.permission.ACCESS_COARSE_LOCATION
+                    },
+                    REQ_LOCATION_PERMISSIONS
+            ));
+        }
+
+        @JavascriptInterface
+        public void openAppSettings() {
+            runOnUiThread(() -> {
+                try {
+                    Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+                    intent.setData(Uri.fromParts("package", getPackageName(), null));
+                    startActivity(intent);
+                } catch (Exception ignored) {
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void openLocationSettings() {
+            runOnUiThread(() -> {
+                try {
+                    startActivity(new Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS));
+                } catch (Exception ignored) {
+                }
+            });
         }
 
         @JavascriptInterface
@@ -428,91 +570,250 @@ public class MainActivity extends BridgeActivity {
         @JavascriptInterface
         public void stop() {
             wantRunning = false;
-            runOnUiThread(this::unregisterProviders);
+            matchForegroundWanted = false;
+            runOnUiThread(() -> {
+                unregisterProviders();
+                CampusLocationForegroundService.stopForMatch(MainActivity.this);
+            });
+        }
+
+        @JavascriptInterface
+        public void startMatchForegroundService(String label) {
+            matchForegroundWanted = true;
+            runOnUiThread(() -> {
+                if (hasFinePermission()) {
+                    CampusLocationForegroundService.startForMatch(MainActivity.this, label);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void stopMatchForegroundService() {
+            matchForegroundWanted = false;
+            runOnUiThread(() -> CampusLocationForegroundService.stopForMatch(MainActivity.this));
+        }
+
+        @JavascriptInterface
+        @SuppressLint("MissingPermission")
+        public void requestSingleHighAccuracyFix() {
+            runOnUiThread(() -> {
+                if (!hasFinePermission() && !hasCoarsePermission()) return;
+                boolean fine = hasFinePermission();
+                if (isPlayServicesAvailable() && fusedClient != null) {
+                    try {
+                        CurrentLocationRequest req = new CurrentLocationRequest.Builder()
+                                .setPriority(fine ? Priority.PRIORITY_HIGH_ACCURACY : Priority.PRIORITY_BALANCED_POWER_ACCURACY)
+                                .setGranularity(fine ? Granularity.GRANULARITY_FINE : Granularity.GRANULARITY_COARSE)
+                                .setMaxUpdateAgeMillis(2000L)
+                                .setDurationMillis(7000L)
+                                .build();
+                        fusedClient.getCurrentLocation(req, null)
+                                .addOnSuccessListener(MainActivity.this, loc -> {
+                                    if (loc != null) {
+                                        String prov = loc.getProvider() != null ? loc.getProvider() : "fused";
+                                        emitLocation(loc, fine ? "FUSED" : "NETWORK", prov);
+                                    }
+                                });
+                    } catch (Exception ignored) {
+                    }
+                }
+                if (fine && locationManager != null && locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+                    try {
+                        if (singleGpsCancel != null) singleGpsCancel.cancel();
+                        singleGpsCancel = new CancellationSignal();
+                        LocationManagerCompat.getCurrentLocation(
+                                locationManager,
+                                LocationManager.GPS_PROVIDER,
+                                singleGpsCancel,
+                                ContextCompat.getMainExecutor(MainActivity.this),
+                                loc -> {
+                                    if (loc != null) emitLocation(loc, "GNSS_GPS", "gps");
+                                }
+                        );
+                    } catch (Exception ignored) {
+                    }
+                }
+            });
+        }
+
+        void handlePermissionResult(int requestCode) {
+            if (requestCode != REQ_LOCATION_PERMISSIONS) return;
+            if (wantRunning) {
+                unregisterProviders();
+                registerProviders();
+            }
+            dispatchPermissionAndGnssEvent("campus:gps-permission");
         }
 
         void resumeIfNeeded() {
+            dispatchPermissionAndGnssEvent("campus:gps-permission");
             if (wantRunning) registerProviders();
         }
 
         void pauseGps() {
+            if (shouldKeepRunningInBackground()) return;
             unregisterProviders();
         }
 
         @SuppressLint("MissingPermission")
         private void registerProviders() {
-            if (registered || locationManager == null) return;
-            if (ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.ACCESS_FINE_LOCATION)
-                    != PackageManager.PERMISSION_GRANTED) {
-                return;
-            }
+            if (registered) return;
+            boolean fine = hasFinePermission();
+            boolean coarse = hasCoarsePermission();
+            if (!fine && !coarse) return;
+
             registered = true;
-            try {
-                locationManager.registerGnssStatusCallback(gnssCallback, mainHandler);
-            } catch (Exception ignored) {}
-            try {
-                if (locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
-                    locationManager.requestLocationUpdates(
-                        LocationManager.GPS_PROVIDER, 500L, 0f, gpsListener, Looper.getMainLooper()
-                    );
+            boolean playOk = isPlayServicesAvailable();
+
+            if (playOk && fusedClient != null) {
+                try {
+                    LocationRequest req = new LocationRequest.Builder(
+                            fine ? Priority.PRIORITY_HIGH_ACCURACY : Priority.PRIORITY_BALANCED_POWER_ACCURACY,
+                            1000L
+                    )
+                            .setMinUpdateIntervalMillis(500L)
+                            .setMaxUpdateDelayMillis(0L)
+                            .setWaitForAccurateLocation(fine)
+                            .setGranularity(fine ? Granularity.GRANULARITY_FINE : Granularity.GRANULARITY_COARSE)
+                            .build();
+                    fusedClient.requestLocationUpdates(req, fusedCallback, Looper.getMainLooper());
+                } catch (Exception ignored) {
                 }
-            } catch (Exception ignored) {}
-            try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
-                        && locationManager.hasProvider(LocationManager.FUSED_PROVIDER)) {
-                    locationManager.requestLocationUpdates(
-                        LocationManager.FUSED_PROVIDER, 1000L, 0f, auxListener, Looper.getMainLooper()
-                    );
-                } else if (locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
-                    locationManager.requestLocationUpdates(
-                        LocationManager.NETWORK_PROVIDER, 2500L, 2f, auxListener, Looper.getMainLooper()
-                    );
+            }
+
+            if (fine && locationManager != null) {
+                try {
+                    locationManager.registerGnssStatusCallback(gnssCallback, mainHandler);
+                } catch (Exception ignored) {
                 }
-            } catch (Exception ignored) {}
+                try {
+                    if (locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+                        locationManager.requestLocationUpdates(
+                                LocationManager.GPS_PROVIDER, 900L, 0f, gpsListener, Looper.getMainLooper()
+                        );
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+
+            // Fallback to LocationManager.NETWORK_PROVIDER ONLY if Play Services is missing
+            if (!playOk && locationManager != null) {
+                try {
+                    if (locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
+                        locationManager.requestLocationUpdates(
+                                LocationManager.NETWORK_PROVIDER, 2500L, 2f, fallbackNetworkListener, Looper.getMainLooper()
+                        );
+                    }
+                } catch (Exception ignored) {
+                }
+            }
         }
 
         private void unregisterProviders() {
-            if (!registered || locationManager == null) return;
+            if (!registered) return;
             registered = false;
-            try { locationManager.unregisterGnssStatusCallback(gnssCallback); } catch (Exception ignored) {}
-            try { locationManager.removeUpdates(gpsListener); } catch (Exception ignored) {}
-            try { locationManager.removeUpdates(auxListener); } catch (Exception ignored) {}
+            if (singleGpsCancel != null) {
+                try { singleGpsCancel.cancel(); } catch (Exception ignored) {}
+                singleGpsCancel = null;
+            }
+            if (fusedClient != null) {
+                try { fusedClient.removeLocationUpdates(fusedCallback); } catch (Exception ignored) {}
+            }
+            if (locationManager != null) {
+                try { locationManager.unregisterGnssStatusCallback(gnssCallback); } catch (Exception ignored) {}
+                try { locationManager.removeUpdates(gpsListener); } catch (Exception ignored) {}
+                try { locationManager.removeUpdates(fallbackNetworkListener); } catch (Exception ignored) {}
+            }
         }
 
-        private void emitLocation(Location loc, String providerTag) {
+        private void dispatchPermissionAndGnssEvent(String eventName) {
+            final String payload = getPermissionStatusJson();
+            web.post(() -> web.evaluateJavascript(
+                    "try{window.dispatchEvent(new CustomEvent('" + eventName + "',{detail:" + payload + "}));}catch(e){}",
+                    null
+            ));
+        }
+
+        private void emitLocation(Location loc, String sourceTag, String nativeProvider) {
             if (loc == null) return;
-            if ("gps".equals(providerTag)) {
-                lastDirectGpsMs = System.currentTimeMillis();
-            }
             final double lat = loc.getLatitude();
             final double lng = loc.getLongitude();
-            final float acc = loc.hasAccuracy() ? loc.getAccuracy() : 25f;
-            final String altStr = loc.hasAltitude() ? String.format(java.util.Locale.US, "%.1f", loc.getAltitude()) : "null";
+            if (!Double.isFinite(lat) || !Double.isFinite(lng) || (Math.abs(lat) < 0.0001 && Math.abs(lng) < 0.0001)) {
+                return;
+            }
+            final long nowElapsedNanos = SystemClock.elapsedRealtimeNanos();
+            final long fixElapsedNanos = loc.getElapsedRealtimeNanos();
+            final long elapsedRealtimeMs = fixElapsedNanos > 0L ? (fixElapsedNanos / 1_000_000L) : 0L;
+            final long ageMs = fixElapsedNanos > 0L
+                    ? Math.max(0L, (nowElapsedNanos - fixElapsedNanos) / 1_000_000L)
+                    : Math.max(0L, System.currentTimeMillis() - (loc.getTime() > 0L ? loc.getTime() : System.currentTimeMillis()));
+
+            if ("GNSS_GPS".equals(sourceTag)) {
+                lastDirectGpsElapsedMs = SystemClock.elapsedRealtime();
+            }
+
+            final boolean isMock;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                isMock = loc.isMock();
+            } else {
+                isMock = loc.isFromMockProvider();
+            }
+
+            final boolean coarseOnly = !hasFinePermission();
+            final String accStr = loc.hasAccuracy()
+                    ? String.format(java.util.Locale.US, "%.1f", loc.getAccuracy())
+                    : "null";
+            final String altStr = loc.hasAltitude()
+                    ? String.format(java.util.Locale.US, "%.1f", loc.getAltitude())
+                    : "null";
             final String vAccStr = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && loc.hasVerticalAccuracy())
-                ? String.format(java.util.Locale.US, "%.1f", loc.getVerticalAccuracyMeters()) : "null";
-            final String speedStr = loc.hasSpeed() ? String.format(java.util.Locale.US, "%.2f", loc.getSpeed()) : "null";
-            final String bearingStr = loc.hasBearing() ? String.format(java.util.Locale.US, "%.1f", loc.getBearing()) : "null";
-            final long ts = loc.getTime() > 0L ? loc.getTime() : System.currentTimeMillis();
+                    ? String.format(java.util.Locale.US, "%.1f", loc.getVerticalAccuracyMeters())
+                    : "null";
+            final String speedStr = loc.hasSpeed()
+                    ? String.format(java.util.Locale.US, "%.2f", loc.getSpeed())
+                    : "null";
+            final String sAccStr = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && loc.hasSpeedAccuracy())
+                    ? String.format(java.util.Locale.US, "%.2f", loc.getSpeedAccuracyMetersPerSecond())
+                    : "null";
+            final String bearingStr = loc.hasBearing()
+                    ? String.format(java.util.Locale.US, "%.1f", loc.getBearing())
+                    : "null";
+            final String bAccStr = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && loc.hasBearingAccuracy())
+                    ? String.format(java.util.Locale.US, "%.1f", loc.getBearingAccuracyDegrees())
+                    : "null";
+
+            final long deviceTs = loc.getTime() > 0L ? loc.getTime() : System.currentTimeMillis();
+            final long receivedAt = System.currentTimeMillis();
             final int uSats = usedSatellites;
             final int tSats = totalSatellites;
             final String cn0Str = String.format(java.util.Locale.US, "%.1f", avgCn0DbHz);
+            final boolean l5 = hasL5Band;
 
             web.post(() -> web.evaluateJavascript(
-                "try{window.dispatchEvent(new CustomEvent('campus:native-gps',{detail:{"
-                    + "lat:" + lat
-                    + ",lng:" + lng
-                    + ",accuracyM:" + acc
-                    + ",altitudeM:" + altStr
-                    + ",verticalAccuracyM:" + vAccStr
-                    + ",speedMps:" + speedStr
-                    + ",headingDeg:" + bearingStr
-                    + ",provider:'" + providerTag + "'"
-                    + ",usedSatellites:" + uSats
-                    + ",totalSatellites:" + tSats
-                    + ",avgCn0DbHz:" + cn0Str
-                    + ",timestamp:" + ts
-                    + "}}));}catch(e){}",
-                null
+                    "try{window.dispatchEvent(new CustomEvent('campus:native-gps',{detail:{"
+                            + "lat:" + lat
+                            + ",lng:" + lng
+                            + ",accuracyM:" + accStr
+                            + ",altitudeM:" + altStr
+                            + ",verticalAccuracyM:" + vAccStr
+                            + ",speedMps:" + speedStr
+                            + ",speedAccuracyMps:" + sAccStr
+                            + ",headingDeg:" + bearingStr
+                            + ",bearingAccuracyDeg:" + bAccStr
+                            + ",provider:" + JSONObject.quote(nativeProvider)
+                            + ",source:" + JSONObject.quote(sourceTag)
+                            + ",usedSatellites:" + uSats
+                            + ",totalSatellites:" + tSats
+                            + ",avgCn0DbHz:" + cn0Str
+                            + ",hasL5:" + l5
+                            + ",isMock:" + isMock
+                            + ",coarseOnly:" + coarseOnly
+                            + ",timestamp:" + deviceTs
+                            + ",elapsedRealtimeMs:" + elapsedRealtimeMs
+                            + ",ageMs:" + ageMs
+                            + ",receivedAt:" + receivedAt
+                            + "}}));}catch(e){}",
+                    null
             ));
         }
     }
@@ -585,8 +886,21 @@ public class MainActivity extends BridgeActivity {
     public void onPause() {
         super.onPause();
         CampusMessagingService.setAppVisible(false);
-        if (motionBridge != null) motionBridge.pauseSensors();
+        boolean keepAlive = gpsBridge != null && gpsBridge.shouldKeepRunningInBackground();
+        if (!keepAlive && motionBridge != null) motionBridge.pauseSensors();
         if (gpsBridge != null) gpsBridge.pauseGps();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(
+            int requestCode,
+            @NonNull String[] permissions,
+            @NonNull int[] grantResults
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (gpsBridge != null) {
+            gpsBridge.handlePermissionResult(requestCode);
+        }
     }
 
     @Override
@@ -599,6 +913,7 @@ public class MainActivity extends BridgeActivity {
             gpsBridge.stop();
             gpsBridge = null;
         }
+        CampusLocationForegroundService.stopForMatch(this);
         if (decorView != null && insetsLayoutListener != null) {
             ViewTreeObserver vto = decorView.getViewTreeObserver();
             if (vto.isAlive()) vto.removeOnGlobalLayoutListener(insetsLayoutListener);

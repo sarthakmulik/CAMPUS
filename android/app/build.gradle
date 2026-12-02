@@ -68,6 +68,8 @@ dependencies {
     // builds FCM notifications directly — the plugin declares firebase-messaging
     // as `implementation`, so the app module needs its own copy of the classes.
     implementation "com.google.firebase:firebase-messaging:25.0.1"
+    // Play Services FusedLocationProviderClient for native high-accuracy GNSS+sensor arbitration
+    implementation "com.google.android.gms:play-services-location:21.3.0"
     testImplementation "junit:junit:$junitVersion"
     androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"
     androidTestImplementation "androidx.test.espresso:espresso-core:$androidxEspressoCoreVersion"

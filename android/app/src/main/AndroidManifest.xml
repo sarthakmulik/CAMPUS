@@ -54,6 +54,12 @@
             </intent-filter>
         </service>
 
+        <!-- Active Manhunt match location foreground service (started ONLY during live matches). -->
+        <service
+            android:name=".CampusLocationForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="location" />
+
         <!-- Inline chat reply from the notification shade (RemoteInput). -->
         <receiver
             android:name=".ReplyReceiver"
@@ -85,6 +91,8 @@
          the player joins or hosts a location match and grants consent. -->
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
     <uses-feature android:name="android.hardware.location.gps" android:required="false" />
