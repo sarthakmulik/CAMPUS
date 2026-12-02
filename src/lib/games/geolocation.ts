@@ -350,7 +350,7 @@ export async function verifyCompulsoryGps(): Promise<CompulsoryGpsCheck> {
 }
 
 function normalizeNativeBridgeFix(d: RawNativeEventDetail): GpsFix | null {
-  if (!isValidCoordinatePair(d.lat, d.lng)) return null
+  if (typeof d.lat !== 'number' || typeof d.lng !== 'number' || !isValidCoordinatePair(d.lat, d.lng)) return null
   const acc = typeof d.accuracyM === 'number' && Number.isFinite(d.accuracyM) ? d.accuracyM : 35
   const provider: GpsProviderTag =
     d.provider === 'gps' || d.provider === 'fused' || d.provider === 'network' ? d.provider : 'fused'
@@ -517,7 +517,7 @@ async function singleGpsProbe(timeoutMs: number): Promise<GpsFix> {
           },
         )
         try {
-          bridge.requestSingleHighAccuracyFix()
+          bridge.requestSingleHighAccuracyFix?.()
         } catch {
           // watchGpsPosition listener remains active
         }

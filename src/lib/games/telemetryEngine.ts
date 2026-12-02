@@ -229,6 +229,7 @@ export function stepGpsKalmanFilter(
           coherentMoveStreak: 0,
           usedSatellites: rawSats ?? prevState.usedSatellites,
           provider: raw.provider ?? prevState.provider,
+          sampleCount: prevState.sampleCount + 1,
           teleportCandidateLat: null,
           teleportStreak: 0,
         },
