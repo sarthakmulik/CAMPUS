@@ -1,6 +1,9 @@
 import { useState } from 'react'
-import { LocateFixed, MapPin, RefreshCw, ShieldAlert } from 'lucide-react'
+import { LocateFixed, MapPin, RefreshCw, Settings, ShieldAlert } from 'lucide-react'
 import {
+  isWebSecureContext,
+  openAndroidAppLocationSettings,
+  openAndroidLocationSourceSettings,
   verifyCompulsoryGps,
   type CompulsoryGpsCheck,
   type GpsPermissionState,
@@ -25,12 +28,14 @@ export default function GpsRequiredGate({
 }: Props) {
   const [busy, setBusy] = useState(false)
   const [inlineMsg, setInlineMsg] = useState<string | null>(reason ?? null)
+  const [locationOff, setLocationOff] = useState(false)
 
   const handleEnable = async () => {
     setBusy(true)
     setInlineMsg(null)
     try {
       const res = await verifyCompulsoryGps()
+      setLocationOff(Boolean(res.locationServicesDisabled))
       if (res.ok) {
         onGranted(res)
       } else {
@@ -43,6 +48,20 @@ export default function GpsRequiredGate({
       setBusy(false)
     }
   }
+
+  const handleOpenSettings = () => {
+    if (locationOff) {
+      if (!openAndroidLocationSourceSettings()) {
+        openAndroidAppLocationSettings()
+      }
+      return
+    }
+    openAndroidAppLocationSettings()
+  }
+
+  const canOpenNativeSettings =
+    typeof window !== 'undefined' &&
+    Boolean((window as unknown as { CampusGpsBridge?: { openAppSettings?: () => void } }).CampusGpsBridge?.openAppSettings)
 
   return (
     <section
@@ -65,12 +84,15 @@ export default function GpsRequiredGate({
         </p>
         {state === 'coarse_only' && (
           <small>
-            On Android: switch Location from <b>Approximate</b> to <b>Precise</b>.
+            Android Approximate location (~2km) is active. Switch CAMPUS Location permission from{' '}
+            <b>Approximate</b> to <b>Precise</b> in App Settings.
           </small>
         )}
         {state === 'denied' && (
           <small>
-            If the OS prompt does not appear, open Phone Settings &gt; Apps &gt; CAMPUS &gt; Permissions &gt; Location &gt; Allow while using the app (Precise).
+            {isWebSecureContext()
+              ? 'If the OS prompt does not appear, enable Precise Location for CAMPUS in device or browser site settings.'
+              : 'Browser geolocation requires HTTPS. Open CAMPUS over https:// to grant location access.'}
           </small>
         )}
       </div>
@@ -84,6 +106,17 @@ export default function GpsRequiredGate({
           {busy ? <RefreshCw size={14} /> : <LocateFixed size={14} />}
           {busy ? 'Checking GPS…' : 'Enable Precise GPS'}
         </button>
+        {canOpenNativeSettings && (state === 'denied' || state === 'coarse_only' || locationOff) && (
+          <button
+            type="button"
+            className="games-cta-secondary games-small-btn"
+            disabled={busy}
+            onClick={handleOpenSettings}
+          >
+            <Settings size={14} />
+            {locationOff ? 'GPS Settings' : 'App Settings'}
+          </button>
+        )}
         {onCancel && (
           <button
             type="button"
