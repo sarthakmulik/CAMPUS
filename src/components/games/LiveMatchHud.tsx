@@ -48,7 +48,8 @@ import type { GameAbilityKey, GameMatchState } from '../../lib/games/types'
 import { gameHaptic } from '../../platform/haptics'
 import { setGameBackGuard } from '../../platform/nativeNavigation'
 import GpsRequiredGate from './GpsRequiredGate'
-import type { MapClueMarker, MapObjectiveMarker, MapPlayerMarker } from './TacticalMap3D'
+import LocationDiagnosticsDrawer from './LocationDiagnosticsDrawer'
+import type { MapClueMarker, MapDiagnosticPin, MapObjectiveMarker, MapPlayerMarker } from './TacticalMap3D'
 
 const TacticalMap3D = lazyWithRetry(() => import('./TacticalMap3D'))
 
@@ -105,6 +106,8 @@ export default function LiveMatchHud({
   const [backGuardSheetOpen, setBackGuardSheetOpen] = useState(false)
   const [drawerTab, setDrawerTab] = useState<'targets' | 'objectives' | 'log' | null>(null)
   const [showLegend, setShowLegend] = useState(false)
+  const [diagOpen, setDiagOpen] = useState(false)
+  const [showDiagOverlay, setShowDiagOverlay] = useState(false)
   const [sfxMuted, setSfxMuted] = useState<boolean>(() => isGameSfxMuted())
   const [sonarSeq, setSonarSeq] = useState<number>(0)
   const [livePdrFix, setLivePdrFix] = useState<GpsFix | null>(null)
@@ -999,6 +1002,89 @@ export default function LiveMatchHud({
 
   const visualSelfFix = livePdrFix ?? selfFix
   const activeObjectivesCount = match.objectives.filter(o => o.status === 'active').length
+  const diagnosticPins: MapDiagnosticPin[] = useMemo(() => {
+    if (!showDiagOverlay) return []
+    const pins: MapDiagnosticPin[] = []
+    if (rawSourcesMap.GNSS_GPS) {
+      pins.push({
+        id: 'raw-gnss',
+        label: 'Raw GNSS',
+        kind: 'raw_gnss',
+        lat: rawSourcesMap.GNSS_GPS.lat,
+        lng: rawSourcesMap.GNSS_GPS.lng,
+        accuracyM: rawSourcesMap.GNSS_GPS.accuracyM,
+        color: '#22c55e',
+      })
+    }
+    if (rawSourcesMap.FUSED) {
+      pins.push({
+        id: 'raw-fused',
+        label: 'Raw Fused',
+        kind: 'raw_fused',
+        lat: rawSourcesMap.FUSED.lat,
+        lng: rawSourcesMap.FUSED.lng,
+        accuracyM: rawSourcesMap.FUSED.accuracyM,
+        color: '#38bdf8',
+      })
+    }
+    if (rawSourcesMap.NETWORK) {
+      pins.push({
+        id: 'raw-network',
+        label: 'Raw Network',
+        kind: 'raw_network',
+        lat: rawSourcesMap.NETWORK.lat,
+        lng: rawSourcesMap.NETWORK.lng,
+        accuracyM: rawSourcesMap.NETWORK.accuracyM,
+        color: '#ef4444',
+      })
+    }
+    if (rawSourcesMap.BROWSER) {
+      pins.push({
+        id: 'raw-browser',
+        label: 'Raw Browser',
+        kind: 'raw_browser',
+        lat: rawSourcesMap.BROWSER.lat,
+        lng: rawSourcesMap.BROWSER.lng,
+        accuracyM: rawSourcesMap.BROWSER.accuracyM,
+        color: '#eab308',
+      })
+    }
+    if (selfFix) {
+      pins.push({
+        id: 'filtered',
+        label: 'Filtered',
+        kind: 'filtered',
+        lat: selfFix.lat,
+        lng: selfFix.lng,
+        accuracyM: selfFix.accuracyM,
+        color: '#a855f7',
+      })
+    }
+    if (livePdrFix) {
+      pins.push({
+        id: 'pdr',
+        label: 'PDR Est',
+        kind: 'pdr',
+        lat: livePdrFix.lat,
+        lng: livePdrFix.lng,
+        accuracyM: livePdrFix.accuracyM,
+        color: '#f97316',
+      })
+    }
+    return pins
+  }, [showDiagOverlay, rawSourcesMap, selfFix, livePdrFix])
+  const serverSelfCoord = useMemo(() => {
+    const me = match.players.find(p => p.userId === currentUserId)
+    if (!me) return null
+    return {
+      lat: me.lat,
+      lng: me.lng,
+      accuracyM: me.accuracyM,
+      source: me.source ?? null,
+      quality: me.quality ?? null,
+      updatedAt: me.positionUpdatedAt,
+    }
+  }, [match.players, currentUserId])
   const envStatus = visualSelfFix
     ? classifyPlayerEnvironment({
         accuracyM: visualSelfFix.accuracyM,
@@ -1032,6 +1118,8 @@ export default function LiveMatchHud({
             height="100%"
             followSelf
             selfFix={visualSelfFix}
+            showDiagnosticsOverlay={showDiagOverlay}
+            diagnosticPins={diagnosticPins}
             radarSweepKey={sonarSeq}
             markers={mapMarkers}
             objectives={mapObjectives}
@@ -1055,10 +1143,15 @@ export default function LiveMatchHud({
               <span>{activeRunners.length}/{match.players.length}</span>
             </span>
 
-            <span className={`games-fs-gps-chip ${envStatus && !envStatus.isPoorSignal ? 'ok' : ''}`}>
+            <button
+              type="button"
+              className={`games-fs-gps-chip ${envStatus && !envStatus.isPoorSignal ? 'ok' : ''}`}
+              onClick={() => setDiagOpen(true)}
+              title="Open GPS & Sensor Diagnostics"
+            >
               <span className="games-fs-gps-dot" aria-hidden="true" />
               {envStatus ? envStatus.label : 'GNSS…'}
-            </span>
+            </button>
           </div>
 
           <div className="games-fs-top-right">
@@ -1120,7 +1213,7 @@ export default function LiveMatchHud({
             <Navigation
               size={13}
               style={{
-                transform: `rotate(${Math.round(targetNav.bearingDeg - (selfFix?.headingDeg ?? 0))}deg)`,
+                transform: `rotate(${Math.round(targetNav.bearingDeg - (visualSelfFix?.headingDeg ?? 0))}deg)`,
               }}
             />
             <b>{targetNav.cue} · {formatDistanceMeters(targetNav.distanceM)}</b>
@@ -1231,6 +1324,14 @@ export default function LiveMatchHud({
             aria-label="Toggle map legend"
           >
             Keys
+          </button>
+          <button
+            type="button"
+            className={`games-fs-util-pill ${diagOpen || showDiagOverlay ? 'on' : ''}`}
+            onClick={() => setDiagOpen(true)}
+            aria-label="Open GPS Diagnostics"
+          >
+            GPS Diag
           </button>
         </div>
       </footer>
@@ -1426,6 +1527,26 @@ export default function LiveMatchHud({
           </section>
         </div>
       )}
+
+      <LocationDiagnosticsDrawer
+        open={diagOpen}
+        onClose={() => setDiagOpen(false)}
+        permissionState={gpsGateState}
+        gpsError={gpsError}
+        realtimeStatus={realtimeStatus}
+        isOnline={isOnline}
+        queuedFixesCount={queuedFixesCount}
+        rawLatest={rawLatestFix}
+        rawBySource={rawSourcesMap}
+        filteredFix={selfFix}
+        pdrFix={livePdrFix}
+        serverSelfCoord={serverSelfCoord}
+        imuMeta={imuMeta}
+        syncTelemetry={syncTelemetry}
+        showMapOverlay={showDiagOverlay}
+        onToggleMapOverlay={() => setShowDiagOverlay(v => !v)}
+        onTriggerReaudit={() => void runCompulsoryGpsAudit()}
+      />
     </div>
   )
 }
