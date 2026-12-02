@@ -10,6 +10,16 @@
  *  5. Damped Dead-Reckoning Predictor (`predictPlayerPosition`)
  */
 import { projectPointMeters } from './geo'
+import {
+  classifyLocationQuality,
+  isValidWgs84Coordinate,
+  resolveLocationSource,
+  STALE_LOCATION_AGE_MS,
+  toUnifiedLocationSample,
+  type LocationSource,
+  type UnifiedLocationSample,
+} from './locationContract'
+import { selectBestLocationSource } from './qualityEngine'
 import { bearingDegrees, haversineMeters } from './registry'
 import type { GpsFix, GpsProviderTag } from './geolocation'
 
@@ -55,12 +65,28 @@ export function stepGpsKalmanFilter(
   prevState: GpsKalmanFilterState | null,
   raw: GpsFix,
 ): { state: GpsKalmanFilterState | null; fix: GpsFix; emitted: boolean; reason: string } {
-  if (!Number.isFinite(raw.lat) || !Number.isFinite(raw.lng)) {
+  if (!isValidWgs84Coordinate(raw.lat, raw.lng) || !Number.isFinite(raw.accuracyM)) {
     return { state: prevState, fix: raw, emitted: false, reason: 'invalid_coords' }
   }
+  if (raw.isMock) {
+    return { state: prevState, fix: raw, emitted: false, reason: 'mock_rejected' }
+  }
 
-  const clampedAcc = Math.max(2, Math.min(1500, Number.isFinite(raw.accuracyM) ? raw.accuracyM : 25))
+  const resolvedSource = resolveLocationSource(raw)
+  const clampedAcc = Math.max(2, Math.min(2500, Number.isFinite(raw.accuracyM) ? raw.accuracyM : 35))
   const rawSats = raw.usedSatellites ?? null
+  const rawAgeMs = typeof raw.ageMs === 'number' && Number.isFinite(raw.ageMs) ? raw.ageMs : 0
+  const quality = classifyLocationQuality({
+    latitude: raw.lat,
+    longitude: raw.lng,
+    accuracyMeters: clampedAcc,
+    source: resolvedSource,
+    ageMs: rawAgeMs,
+    satellitesUsed: rawSats,
+    isMock: Boolean(raw.isMock),
+    isEstimated: Boolean(raw.isEstimated),
+    coarseOnly: Boolean(raw.coarseOnly),
+  })
 
   if (!prevState) {
     const initial: GpsKalmanFilterState = {
@@ -82,25 +108,30 @@ export function stepGpsKalmanFilter(
     }
     return {
       state: initial,
-      fix: { ...raw, accuracyM: clampedAcc, speedMps: raw.speedMps ?? 0 },
+      fix: { ...raw, accuracyM: clampedAcc, source: resolvedSource, quality, speedMps: raw.speedMps ?? 0 },
       emitted: true,
       reason: 'initial_lock',
     }
   }
 
+  // Never let a stale cached fix overwrite a fresher existing fix
+  if (rawAgeMs > STALE_LOCATION_AGE_MS && raw.timestamp <= prevState.timestamp) {
+    return { state: prevState, fix: raw, emitted: false, reason: 'stale_rejected' }
+  }
+
   const dtSec = Math.max(0.2, (raw.timestamp - prevState.timestamp) / 1000)
 
   // Drop low-precision network/cell bounce completely once we hold a clean satellite fix
-  if (prevState.bestAccuracyM <= 25 && (raw.provider === 'network' || clampedAcc > 85) && dtSec < 45) {
+  if (prevState.bestAccuracyM <= 25 && (raw.provider === 'network' || resolvedSource === 'NETWORK' || clampedAcc > 85) && dtSec < 45) {
     return { state: prevState, fix: raw, emitted: false, reason: 'inaccurate_spike' }
   }
 
   const movedFromAnchorM = haversineMeters(prevState.lat, prevState.lng, raw.lat, raw.lng)
 
   // Critical GNSS Upgrade Snap:
-  // If we previously only had a coarse/network/fused warmup fix and now a hardware "gps" satellite
-  // fix OR dramatically tighter accuracy arrives (even 500-600m away!), SNAP IMMEDIATELY!
-  const upgradedToSatellite = raw.provider === 'gps' && prevState.provider !== 'gps'
+  // If we previously only had a coarse/network/fused/web warmup fix and now a hardware "gps"
+  // satellite fix OR dramatically tighter accuracy arrives (even 500-800m away!), SNAP IMMEDIATELY!
+  const upgradedToSatellite = raw.provider === 'gps' && prevState.provider !== 'gps' && (rawSats === null || rawSats >= 4)
   const upgradedPrecision =
     (prevState.bestAccuracyM > 30 && clampedAcc <= 25) ||
     (clampedAcc <= prevState.bestAccuracyM * 0.55 && clampedAcc <= 35)
@@ -126,23 +157,23 @@ export function stepGpsKalmanFilter(
     }
     return {
       state: snapped,
-      fix: { ...raw, accuracyM: clampedAcc },
+      fix: { ...raw, accuracyM: clampedAcc, source: resolvedSource, quality },
       emitted: true,
       reason: 'gnss_upgrade_snap',
     }
   }
 
-  // Teleport / tunnel-exit protection:
-  // Only block single wild glitches when already holding a confirmed tight lock (>= 3 samples).
-  // Even then, 2 consecutive coherent fixes in the new spot force an immediate recovery snap!
+  // Teleport / tunnel-exit / BSSID-offset recovery protection:
+  // Block single wild glitches when holding a tight lock, but ALWAYS recover cleanly on
+  // 2 consecutive coherent fixes in the new spot!
   if (dtSec >= 0.8 && movedFromAnchorM / dtSec > MAX_PLAUSIBLE_SPEED_MPS && prevState.sampleCount >= 3 && prevState.bestAccuracyM <= 25) {
     const nearCandidate =
       prevState.teleportCandidateLat !== null &&
       prevState.teleportCandidateLng !== null &&
-      haversineMeters(prevState.teleportCandidateLat, prevState.teleportCandidateLng, raw.lat, raw.lng) <= 65
+      haversineMeters(prevState.teleportCandidateLat, prevState.teleportCandidateLng, raw.lat, raw.lng) <= 80
 
     const nextStreak = nearCandidate ? prevState.teleportStreak + 1 : 1
-    if (nextStreak >= 2 && clampedAcc <= 45) {
+    if (nextStreak >= 2 && clampedAcc <= 65 && raw.provider !== 'network') {
       const recovered: GpsKalmanFilterState = {
         lat: raw.lat,
         lng: raw.lng,
@@ -160,7 +191,12 @@ export function stepGpsKalmanFilter(
         teleportCandidateLng: null,
         teleportStreak: 0,
       }
-      return { state: recovered, fix: { ...raw, accuracyM: clampedAcc }, emitted: true, reason: 'teleport_recovered' }
+      return {
+        state: recovered,
+        fix: { ...raw, accuracyM: clampedAcc, source: resolvedSource, quality },
+        emitted: true,
+        reason: 'teleport_recovered',
+      }
     }
 
     return {
@@ -183,6 +219,7 @@ export function stepGpsKalmanFilter(
 
   if (movedFromAnchorM < zuptEnvelopeM && !hardwareMoving) {
     if (!significantlyClearer) {
+      const honestAccM = Math.max(Math.round(clampedAcc * 0.68), Math.round(Math.sqrt(prevState.varianceM2)))
       return {
         state: {
           ...prevState,
@@ -199,7 +236,19 @@ export function stepGpsKalmanFilter(
           ...raw,
           lat: prevState.lat,
           lng: prevState.lng,
-          accuracyM: Math.round(Math.sqrt(prevState.varianceM2)),
+          accuracyM: honestAccM,
+          source: resolvedSource,
+          quality: classifyLocationQuality({
+            latitude: prevState.lat,
+            longitude: prevState.lng,
+            accuracyMeters: honestAccM,
+            source: resolvedSource,
+            ageMs: rawAgeMs,
+            satellitesUsed: rawSats ?? prevState.usedSatellites,
+            isMock: Boolean(raw.isMock),
+            isEstimated: Boolean(raw.isEstimated),
+            coarseOnly: Boolean(raw.coarseOnly),
+          }),
           headingDeg: raw.headingDeg ?? prevState.headingDeg,
           speedMps: 0,
           timestamp: raw.timestamp,
@@ -213,7 +262,8 @@ export function stepGpsKalmanFilter(
     const gain = Math.min(0.45, prevState.varianceM2 / (prevState.varianceM2 + sigmaRaw2))
     const nextLat = prevState.lat + gain * (raw.lat - prevState.lat)
     const nextLng = prevState.lng + gain * (raw.lng - prevState.lng)
-    const nextVar = Math.max(4, (1 - gain) * prevState.varianceM2)
+    const minHonestVar = Math.pow(Math.max(2, clampedAcc * 0.68), 2)
+    const nextVar = Math.max(minHonestVar, (1 - gain) * prevState.varianceM2)
     const refinedAcc = Math.round(Math.sqrt(nextVar))
     const shiftM = haversineMeters(prevState.lat, prevState.lng, nextLat, nextLng)
 
@@ -241,6 +291,18 @@ export function stepGpsKalmanFilter(
         lat: nextLat,
         lng: nextLng,
         accuracyM: refinedAcc,
+        source: resolvedSource,
+        quality: classifyLocationQuality({
+          latitude: nextLat,
+          longitude: nextLng,
+          accuracyMeters: refinedAcc,
+          source: resolvedSource,
+          ageMs: rawAgeMs,
+          satellitesUsed: nextState.usedSatellites,
+          isMock: Boolean(raw.isMock),
+          isEstimated: Boolean(raw.isEstimated),
+          coarseOnly: Boolean(raw.coarseOnly),
+        }),
         headingDeg: nextState.headingDeg,
         speedMps: 0,
         timestamp: raw.timestamp,
@@ -259,6 +321,7 @@ export function stepGpsKalmanFilter(
     prevState.coherentMoveStreak === 0
 
   if (isFirstWeakExcursion) {
+    const heldAcc = Math.round(Math.sqrt(prevState.varianceM2))
     return {
       state: {
         ...prevState,
@@ -269,7 +332,9 @@ export function stepGpsKalmanFilter(
         ...raw,
         lat: prevState.lat,
         lng: prevState.lng,
-        accuracyM: Math.round(Math.sqrt(prevState.varianceM2)),
+        accuracyM: heldAcc,
+        source: resolvedSource,
+        quality,
         headingDeg: prevState.headingDeg,
         speedMps: 0,
         timestamp: raw.timestamp,
@@ -286,7 +351,9 @@ export function stepGpsKalmanFilter(
 
   const nextLat = prevState.lat + kGain * (raw.lat - prevState.lat)
   const nextLng = prevState.lng + kGain * (raw.lng - prevState.lng)
-  const nextVar = Math.max(4, (1 - kGain) * propagatedVar)
+  const minHonestVar = Math.pow(Math.max(2, clampedAcc * 0.68), 2)
+  const nextVar = Math.max(minHonestVar, (1 - kGain) * propagatedVar)
+  const filteredAcc = Math.round(Math.sqrt(nextVar))
 
   const filteredStepM = haversineMeters(prevState.lat, prevState.lng, nextLat, nextLng)
   const derivedSpeed = filteredStepM >= 0.75 ? Number((filteredStepM / dtSec).toFixed(2)) : 0
@@ -326,7 +393,19 @@ export function stepGpsKalmanFilter(
       ...raw,
       lat: nextLat,
       lng: nextLng,
-      accuracyM: Math.round(Math.sqrt(nextVar)),
+      accuracyM: filteredAcc,
+      source: resolvedSource,
+      quality: classifyLocationQuality({
+        latitude: nextLat,
+        longitude: nextLng,
+        accuracyMeters: filteredAcc,
+        source: resolvedSource,
+        ageMs: rawAgeMs,
+        satellitesUsed: nextState.usedSatellites,
+        isMock: Boolean(raw.isMock),
+        isEstimated: Boolean(raw.isEstimated),
+        coarseOnly: Boolean(raw.coarseOnly),
+      }),
       headingDeg: finalHeading,
       speedMps: finalSpeed,
       timestamp: raw.timestamp,
@@ -484,4 +563,104 @@ export function predictPlayerPosition(
   const projectedMeters = Math.min(28, base.speedMps * effectiveDt * dampedFactor)
   const [lng, lat] = projectPointMeters(base.lat, base.lng, base.headingDeg, projectedMeters)
   return { lat, lng }
+}
+
+/**
+ * Isolated Hybrid Pipeline State: keeps incoming raw fixes (per source) immutable
+ * and separated from Kalman-filtered fixes and optional PDR estimates.
+ */
+export type LocationPipelineState = {
+  kalman: GpsKalmanFilterState | null
+  rawLatest: UnifiedLocationSample | null
+  rawBySource: Partial<Record<LocationSource, UnifiedLocationSample>>
+  selectedRaw: UnifiedLocationSample | null
+  filteredFix: GpsFix | null
+  lastFilterReason: string
+  mockRejectedCount: number
+  lastUpdatedAt: number
+}
+
+export function createLocationPipelineState(): LocationPipelineState {
+  return {
+    kalman: null,
+    rawLatest: null,
+    rawBySource: {},
+    selectedRaw: null,
+    filteredFix: null,
+    lastFilterReason: 'idle',
+    mockRejectedCount: 0,
+    lastUpdatedAt: 0,
+  }
+}
+
+export function stepLocationPipeline(
+  prev: LocationPipelineState,
+  rawFix: GpsFix,
+  nowMs = Date.now(),
+): { state: LocationPipelineState; emitted: boolean; fix: GpsFix | null; reason: string } {
+  const unifiedRaw = toUnifiedLocationSample(rawFix, nowMs)
+  const nextBySource: Partial<Record<LocationSource, UnifiedLocationSample>> = {
+    ...prev.rawBySource,
+    [unifiedRaw.source]: unifiedRaw,
+  }
+
+  const candidateList = Object.values(nextBySource).filter(
+    (item): item is UnifiedLocationSample => Boolean(item),
+  )
+  const arbitration = selectBestLocationSource(candidateList, nowMs)
+  const mockRejectedCount = prev.mockRejectedCount + (unifiedRaw.isMock ? 1 : 0)
+
+  if (unifiedRaw.isMock) {
+    return {
+      state: {
+        ...prev,
+        rawLatest: unifiedRaw,
+        rawBySource: nextBySource,
+        selectedRaw: arbitration.selected ?? prev.selectedRaw,
+        lastFilterReason: 'mock_rejected',
+        mockRejectedCount,
+        lastUpdatedAt: nowMs,
+      },
+      emitted: false,
+      fix: null,
+      reason: 'mock_rejected',
+    }
+  }
+
+  // Only feed Kalman if this sample wins arbitrage against active fresher/higher sources
+  if (arbitration.selected && arbitration.selected.source !== unifiedRaw.source) {
+    return {
+      state: {
+        ...prev,
+        rawLatest: unifiedRaw,
+        rawBySource: nextBySource,
+        selectedRaw: arbitration.selected,
+        lastFilterReason: 'superseded_by_higher_source',
+        mockRejectedCount,
+        lastUpdatedAt: nowMs,
+      },
+      emitted: false,
+      fix: null,
+      reason: 'superseded_by_higher_source',
+    }
+  }
+
+  const kalmanStep = stepGpsKalmanFilter(prev.kalman, rawFix)
+  const nextFiltered = kalmanStep.emitted ? kalmanStep.fix : prev.filteredFix ?? kalmanStep.fix
+
+  return {
+    state: {
+      kalman: kalmanStep.state,
+      rawLatest: unifiedRaw,
+      rawBySource: nextBySource,
+      selectedRaw: arbitration.selected ?? unifiedRaw,
+      filteredFix: nextFiltered,
+      lastFilterReason: kalmanStep.reason,
+      mockRejectedCount,
+      lastUpdatedAt: nowMs,
+    },
+    emitted: kalmanStep.emitted,
+    fix: nextFiltered,
+    reason: kalmanStep.reason,
+  }
 }

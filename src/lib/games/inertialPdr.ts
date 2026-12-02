@@ -10,6 +10,7 @@
  */
 import { projectPointMeters } from './geo'
 import type { GpsFix, GpsProviderTag } from './geolocation'
+import { classifyLocationQuality, resolveLocationSource } from './locationContract'
 
 export type ImuReading = {
   headingDeg: number | null
@@ -44,26 +45,68 @@ const MAX_UNCORRECTED_STEPS = 7
 export function classifyPlayerEnvironment(input: {
   accuracyM: number
   provider?: GpsProviderTag
+  source?: GpsFix['source']
   usedSatellites?: number | null
   avgCn0DbHz?: number | null
   elevationDeltaM?: number | null
   lightLux?: number | null
   inPocket?: boolean
+  isEstimated?: boolean
+  isMock?: boolean
+  coarseOnly?: boolean
+  ageMs?: number | null
 }): PlayerEnvironment {
   const elev = input.elevationDeltaM ?? 0
   const floorDelta = Math.abs(elev) >= 2.8 ? Math.round(elev / 3.2) : 0
   const floorTag = floorDelta !== 0 ? ` · ${floorDelta > 0 ? '+' : ''}${floorDelta} flr` : ''
 
-  if (input.provider === 'network' || input.accuracyM > 75) {
+  if (input.isMock) {
     return {
       mode: 'coarse_wifi',
-      label: `Network Est ±${Math.round(input.accuracyM)}m${floorTag}`,
+      label: 'Mock Location Blocked',
       floorDelta,
       isPoorSignal: true,
     }
   }
 
-  const weakSats = input.usedSatellites !== null && input.usedSatellites !== undefined && input.usedSatellites < 5
+  if (input.coarseOnly) {
+    return {
+      mode: 'coarse_wifi',
+      label: `Approximate Mode (±${Math.round(input.accuracyM)}m)`,
+      floorDelta,
+      isPoorSignal: true,
+    }
+  }
+
+  if (typeof input.ageMs === 'number' && input.ageMs > 20_000) {
+    return {
+      mode: 'coarse_wifi',
+      label: `Stale Fix · ±${Math.round(input.accuracyM)}m`,
+      floorDelta,
+      isPoorSignal: true,
+    }
+  }
+
+  if (input.provider === 'network' || input.source === 'NETWORK' || input.accuracyM > 90) {
+    const srcTag = input.source === 'BROWSER' ? 'Browser Est' : 'Network Est'
+    return {
+      mode: 'coarse_wifi',
+      label: `${srcTag} ±${Math.round(input.accuracyM)}m${floorTag}`,
+      floorDelta,
+      isPoorSignal: true,
+    }
+  }
+
+  if (input.isEstimated || input.source === 'PDR_ESTIMATED') {
+    return {
+      mode: 'indoor_building',
+      label: `PDR Est ±${Math.round(input.accuracyM)}m${floorTag}`,
+      floorDelta,
+      isPoorSignal: input.accuracyM > 28,
+    }
+  }
+
+  const weakSats = input.usedSatellites !== null && input.usedSatellites !== undefined && input.usedSatellites < 4
   const weakSnr = input.avgCn0DbHz !== null && input.avgCn0DbHz !== undefined && input.avgCn0DbHz > 0 && input.avgCn0DbHz < 19
   const dimIndoors =
     input.lightLux !== null &&
@@ -75,7 +118,7 @@ export function classifyPlayerEnvironment(input: {
     const satInfo = input.usedSatellites ? ` · ${input.usedSatellites} sats` : ''
     return {
       mode: 'indoor_building',
-      label: `Indoors${floorTag}${satInfo}`,
+      label: `Indoors ±${Math.round(input.accuracyM)}m${floorTag}${satInfo}`,
       floorDelta,
       isPoorSignal: true,
     }
@@ -140,6 +183,35 @@ export function stepInertialCursor(
     headingDeg: heading,
     stepsSinceGps: prev.stepsSinceGps + 1,
     lastStepTs: reading.ts,
+  }
+}
+
+/** Converts an inertial PDR cursor into an explicitly separated PDR_ESTIMATED fix.
+ *  Never impersonates raw GNSS or preserves an unrealistically tight radius over steps. */
+export function toPdrEstimatedFix(cursor: InertialCursorState, nowMs = Date.now()): GpsFix {
+  const estimatedAccuracyM = Math.round(cursor.baseGps.accuracyM + cursor.stepsSinceGps * 1.8)
+  const ageMs = Math.max(0, nowMs - cursor.baseGps.timestamp)
+  return {
+    ...cursor.baseGps,
+    lat: cursor.lat,
+    lng: cursor.lng,
+    accuracyM: estimatedAccuracyM,
+    headingDeg: cursor.headingDeg,
+    source: 'PDR_ESTIMATED',
+    provider: resolveLocationSource(cursor.baseGps) === 'BROWSER' ? 'web' : cursor.baseGps.provider,
+    isEstimated: true,
+    timestamp: cursor.lastStepTs || nowMs,
+    ageMs,
+    receivedAt: nowMs,
+    quality: classifyLocationQuality({
+      latitude: cursor.lat,
+      longitude: cursor.lng,
+      accuracyMeters: estimatedAccuracyM,
+      source: 'PDR_ESTIMATED',
+      ageMs,
+      satellitesUsed: cursor.baseGps.usedSatellites,
+      isEstimated: true,
+    }),
   }
 }
 

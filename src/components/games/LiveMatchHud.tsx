@@ -10,6 +10,8 @@ import * as db from '../../lib/db'
 import { computeTargetVector, formatDistanceMeters } from '../../lib/games/geo'
 import {
   checkGpsPermission,
+  startMatchLocationForegroundService,
+  stopMatchLocationForegroundService,
   verifyCompulsoryGps,
   watchGpsPosition,
   type GpsFix,
@@ -19,6 +21,7 @@ import {
   applyGpsAnchorToCursor,
   classifyPlayerEnvironment,
   stepInertialCursor,
+  toPdrEstimatedFix,
   watchInertialSensors,
   type ImuReading,
   type InertialCursorState,
@@ -85,6 +88,8 @@ export default function LiveMatchHud({
   const [nowMs, setNowMs] = useState<number>(() => Date.now())
 
   const [selfFix, setSelfFix] = useState<GpsFix | null>(null)
+  const [rawLatestFix, setRawLatestFix] = useState<GpsFix | null>(null)
+  const [rawSourcesMap, setRawSourcesMap] = useState<Partial<Record<string, GpsFix>>>({})
   const [gpsError, setGpsError] = useState<string | null>(null)
   const [gpsGateState, setGpsGateState] = useState<GpsPermissionState>('granted')
   const [gpsLockedOut, setGpsLockedOut] = useState<boolean>(false)
@@ -336,7 +341,19 @@ export default function LiveMatchHud({
     }
   }, [isMatchLive])
 
-  // Real-time GPS watch stream gated through Uber-style adaptive delta uploader
+  // Foreground location service lifecycle for live Android matches so screen lock does not drop GNSS
+  useEffect(() => {
+    if (!isMatchLive) {
+      stopMatchLocationForegroundService()
+      return
+    }
+    startMatchLocationForegroundService(match?.arenaName ? `${match.arenaName} · Live Manhunt` : 'Live GPS match active')
+    return () => {
+      stopMatchLocationForegroundService()
+    }
+  }, [isMatchLive, match?.arenaName])
+
+  // Real-time GPS watch stream gated through adaptive delta uploader (uploads ONLY real GNSS/Fused/Web fixes, NEVER PDR)
   useEffect(() => {
     if (!match || match.phase === 'ended' || match.phase === 'cancelled' || match.myStatus !== 'active') {
       return
@@ -345,18 +362,19 @@ export default function LiveMatchHud({
       fix => {
         const nextCursor = applyGpsAnchorToCursor(inertialCursorRef.current, fix)
         inertialCursorRef.current = nextCursor
-        const fusedFix: GpsFix = {
+        const anchoredFix: GpsFix = {
           ...fix,
           headingDeg: nextCursor.headingDeg,
+          isEstimated: false,
         }
-        setSelfFix(fusedFix)
-        setLivePdrFix(fusedFix)
+        setSelfFix(anchoredFix)
+        setLivePdrFix(null)
         setGpsError(null)
         setGpsLockedOut(false)
 
         const distCenter = computeTargetVector(
-          fusedFix.lat,
-          fusedFix.lng,
+          anchoredFix.lat,
+          anchoredFix.lng,
           match.centerLat,
           match.centerLng,
         ).distanceM
@@ -371,12 +389,12 @@ export default function LiveMatchHud({
           setInsideZone(nextInside)
         }
 
-        const gate = shouldPublishGpsFix(lastUploadedFixRef.current, fusedFix, {
+        const gate = shouldPublishGpsFix(lastUploadedFixRef.current, anchoredFix, {
           nearZoneBoundary,
           nowMs: Date.now(),
         })
         if (gate.shouldSend) {
-          void dispatchGpsFix(fusedFix)
+          void dispatchGpsFix(anchoredFix)
         }
       },
       errMsg => {
@@ -386,6 +404,12 @@ export default function LiveMatchHud({
           setGpsGateState(st)
           if (st !== 'granted') setGpsLockedOut(true)
         })
+      },
+      rawFix => {
+        if (!mountedRef.current) return
+        setRawLatestFix(rawFix)
+        const srcKey = rawFix.source ?? rawFix.provider ?? 'unknown'
+        setRawSourcesMap(prev => ({ ...prev, [srcKey]: rawFix }))
       },
     )
     const stopInertial = watchInertialSensors(reading => {
@@ -408,23 +432,14 @@ export default function LiveMatchHud({
       const nextCursor = stepInertialCursor(inertialCursorRef.current, reading)
       if (!nextCursor) return
       inertialCursorRef.current = nextCursor
-      setLivePdrFix(prev => {
-        const base = prev ?? nextCursor.baseGps
-        if (
-          base.lat === nextCursor.lat &&
-          base.lng === nextCursor.lng &&
-          base.headingDeg === nextCursor.headingDeg
-        ) {
-          return prev
-        }
-        return {
-          ...base,
-          lat: nextCursor.lat,
-          lng: nextCursor.lng,
-          headingDeg: nextCursor.headingDeg,
-          timestamp: reading.ts,
-        }
-      })
+
+      // Keep real GPS anchor immutable; update compass heading cleanly, and ONLY create a separate
+      // `PDR_ESTIMATED` visual prediction when real steps advance from an outdoor/fair anchor.
+      if (nextCursor.stepsSinceGps > 0 && nextCursor.baseGps.accuracyM <= 45 && !nextCursor.baseGps.coarseOnly) {
+        setLivePdrFix(toPdrEstimatedFix(nextCursor, reading.ts))
+      } else if (nextCursor.headingDeg !== null) {
+        setSelfFix(prev => (prev && prev.headingDeg !== nextCursor.headingDeg ? { ...prev, headingDeg: nextCursor.headingDeg } : prev))
+      }
     })
     return () => {
       stopWatch()
@@ -486,15 +501,16 @@ export default function LiveMatchHud({
 
   // Priority target vector for 3D map line + live turn-by-turn guidance card
   const targetNav = useMemo(() => {
-    if (!match || !selfFix || match.phase === 'ended' || match.phase === 'cancelled') return null
+    const navFix = livePdrFix ?? selfFix
+    if (!match || !navFix || match.phase === 'ended' || match.phase === 'cancelled') return null
     if (!insideZone) {
-      const vec = computeTargetVector(selfFix.lat, selfFix.lng, match.centerLat, match.centerLng)
+      const vec = computeTargetVector(navFix.lat, navFix.lng, match.centerLat, match.centerLng)
       return {
         label: 'Safe Zone Center',
         lat: match.centerLat,
         lng: match.centerLng,
         ...vec,
-        cue: turnDirectionLabel(vec.bearingDeg, selfFix.headingDeg),
+        cue: turnDirectionLabel(vec.bearingDeg, navFix.headingDeg),
       }
     }
     if (match.myRole === 'hunter') {
@@ -503,49 +519,49 @@ export default function LiveMatchHud({
       )
       if (visibleRunners.length > 0) {
         let best = visibleRunners[0]
-        let bestDist = computeTargetVector(selfFix.lat, selfFix.lng, best.lat!, best.lng!).distanceM
+        let bestDist = computeTargetVector(navFix.lat, navFix.lng, best.lat!, best.lng!).distanceM
         for (const r of visibleRunners.slice(1)) {
-          const d = computeTargetVector(selfFix.lat, selfFix.lng, r.lat!, r.lng!).distanceM
+          const d = computeTargetVector(navFix.lat, navFix.lng, r.lat!, r.lng!).distanceM
           if (d < bestDist) {
             best = r
             bestDist = d
           }
         }
-        const vec = computeTargetVector(selfFix.lat, selfFix.lng, best.lat!, best.lng!)
+        const vec = computeTargetVector(navFix.lat, navFix.lng, best.lat!, best.lng!)
         return {
           label: `Target: ${best.displayName}`,
           lat: best.lat!,
           lng: best.lng!,
           ...vec,
-          cue: turnDirectionLabel(vec.bearingDeg, selfFix.headingDeg),
+          cue: turnDirectionLabel(vec.bearingDeg, navFix.headingDeg),
         }
       }
       if (match.clues.length > 0) {
         const clue = match.clues[0]
-        const vec = computeTargetVector(selfFix.lat, selfFix.lng, clue.lat, clue.lng)
+        const vec = computeTargetVector(navFix.lat, navFix.lng, clue.lat, clue.lng)
         return {
           label: clue.label,
           lat: clue.lat,
           lng: clue.lng,
           ...vec,
-          cue: turnDirectionLabel(vec.bearingDeg, selfFix.headingDeg),
+          cue: turnDirectionLabel(vec.bearingDeg, navFix.headingDeg),
         }
       }
     } else {
       const nextObj = match.objectives.find(o => o.status === 'active')
       if (nextObj) {
-        const vec = computeTargetVector(selfFix.lat, selfFix.lng, nextObj.lat, nextObj.lng)
+        const vec = computeTargetVector(navFix.lat, navFix.lng, nextObj.lat, nextObj.lng)
         return {
           label: `Objective: ${nextObj.title}`,
           lat: nextObj.lat,
           lng: nextObj.lng,
           ...vec,
-          cue: turnDirectionLabel(vec.bearingDeg, selfFix.headingDeg),
+          cue: turnDirectionLabel(vec.bearingDeg, navFix.headingDeg),
         }
       }
     }
     return null
-  }, [match, predictedPlayers, selfFix, insideZone])
+  }, [match, predictedPlayers, livePdrFix, selfFix, insideZone])
 
   const mapMarkers: MapPlayerMarker[] = useMemo(
     () =>
@@ -921,17 +937,22 @@ export default function LiveMatchHud({
     countdownSec,
   ])
 
-  const activeObjectivesCount = match.objectives.filter(o => o.status === 'active').length
   const visualSelfFix = livePdrFix ?? selfFix
-  const envStatus = selfFix
+  const activeObjectivesCount = match.objectives.filter(o => o.status === 'active').length
+  const envStatus = visualSelfFix
     ? classifyPlayerEnvironment({
-        accuracyM: selfFix.accuracyM,
-        provider: selfFix.provider,
-        usedSatellites: selfFix.usedSatellites,
-        avgCn0DbHz: selfFix.avgCn0DbHz,
+        accuracyM: visualSelfFix.accuracyM,
+        provider: visualSelfFix.provider,
+        source: visualSelfFix.source,
+        usedSatellites: visualSelfFix.usedSatellites,
+        avgCn0DbHz: visualSelfFix.avgCn0DbHz,
         elevationDeltaM: imuMeta.elevationDeltaM,
         lightLux: imuMeta.lightLux,
         inPocket: imuMeta.inPocket,
+        isEstimated: visualSelfFix.isEstimated,
+        isMock: visualSelfFix.isMock,
+        coarseOnly: visualSelfFix.coarseOnly,
+        ageMs: visualSelfFix.ageMs,
       })
     : null
 
