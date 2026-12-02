@@ -986,6 +986,12 @@
 .games-map-pin-runner .games-map-pin-dot { background: #10b981 }
 .games-map-pin-objective .games-map-pin-dot { background: #facc15 }
 .games-map-pin-clue .games-map-pin-dot { background: #f59e0b }
+.games-map-pin-diag {
+  background: rgba(8, 10, 18, .88);
+  border-style: dashed;
+  font-size: 9.5px;
+  padding: 2px 6px;
+}
 
 .games-gps-banner {
   display: flex;

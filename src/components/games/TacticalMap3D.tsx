@@ -44,6 +44,16 @@ export type MapExclusionZone = {
   label?: string
 }
 
+export type MapDiagnosticPin = {
+  id: string
+  label: string
+  kind: 'raw_gnss' | 'raw_fused' | 'raw_network' | 'raw_browser' | 'filtered' | 'pdr'
+  lat: number
+  lng: number
+  accuracyM: number
+  color: string
+}
+
 type Props = {
   centerLat: number
   centerLng: number
@@ -53,7 +63,9 @@ type Props = {
   interactive?: boolean
   editableCenter?: boolean
   followSelf?: boolean
-  selfFix?: { lat: number; lng: number; headingDeg?: number | null; accuracyM?: number } | null
+  selfFix?: { lat: number; lng: number; headingDeg?: number | null; accuracyM?: number; isEstimated?: boolean; coarseOnly?: boolean } | null
+  showDiagnosticsOverlay?: boolean
+  diagnosticPins?: MapDiagnosticPin[]
   radarSweepKey?: number
   markers?: MapPlayerMarker[]
   objectives?: MapObjectiveMarker[]
@@ -92,6 +104,8 @@ const ZONE_SOURCE = 'campus-games-zones'
 const EXCLUSION_SOURCE = 'campus-games-exclusions'
 const CLUE_RING_SOURCE = 'campus-games-clue-rings'
 const GUIDE_LINE_SOURCE = 'campus-games-guide-line'
+const SELF_ACCURACY_SOURCE = 'campus-games-self-accuracy'
+const DIAGNOSTIC_RING_SOURCE = 'campus-games-diagnostic-rings'
 
 function zoomForRadius(radiusM: number): number {
   if (radiusM <= 250) return 16.4
@@ -119,6 +133,8 @@ export default function TacticalMap3D({
   editableCenter = false,
   followSelf = false,
   selfFix,
+  showDiagnosticsOverlay = false,
+  diagnosticPins = [],
   radarSweepKey = 0,
   markers = [],
   objectives = [],
@@ -219,6 +235,52 @@ export default function TacticalMap3D({
       ],
     }
   }, [selfFix?.lat, selfFix?.lng, targetCoord])
+
+  const selfAccuracyGeoJson = useMemo(() => {
+    if (
+      !selfFix ||
+      !Number.isFinite(selfFix.lat) ||
+      !Number.isFinite(selfFix.lng) ||
+      typeof selfFix.accuracyM !== 'number' ||
+      !Number.isFinite(selfFix.accuracyM)
+    ) {
+      return { type: 'FeatureCollection' as const, features: [] }
+    }
+    const radiusM = Math.max(2, Math.min(2500, selfFix.accuracyM))
+    const tone = radiusM > 75 || selfFix.coarseOnly ? 'poor' : radiusM > 22 ? 'warn' : 'good'
+    return {
+      type: 'FeatureCollection' as const,
+      features: [
+        {
+          type: 'Feature' as const,
+          properties: { tone },
+          geometry: {
+            type: 'Polygon' as const,
+            coordinates: [circleRingCoords(selfFix.lat, selfFix.lng, radiusM, 40)],
+          },
+        },
+      ],
+    }
+  }, [selfFix?.lat, selfFix?.lng, selfFix?.accuracyM, selfFix?.coarseOnly])
+
+  const diagnosticRingGeoJson = useMemo(() => {
+    if (!showDiagnosticsOverlay || diagnosticPins.length === 0) {
+      return { type: 'FeatureCollection' as const, features: [] }
+    }
+    return {
+      type: 'FeatureCollection' as const,
+      features: diagnosticPins
+        .filter(p => Number.isFinite(p.lat) && Number.isFinite(p.lng))
+        .map(p => ({
+          type: 'Feature' as const,
+          properties: { color: p.color, label: p.label },
+          geometry: {
+            type: 'Polygon' as const,
+            coordinates: [circleRingCoords(p.lat, p.lng, Math.max(2, Math.min(2500, p.accuracyM)), 32)],
+          },
+        })),
+    }
+  }, [showDiagnosticsOverlay, diagnosticPins])
 
   const syncVectorLayers = (map: maplibregl.Map) => {
     const ensureGeoJsonSource = (id: string, data: GeoJSON.GeoJSON) => {
@@ -321,6 +383,57 @@ export default function TacticalMap3D({
         },
       })
     }
+
+    ensureGeoJsonSource(SELF_ACCURACY_SOURCE, selfAccuracyGeoJson)
+    if (!map.getLayer('cg-self-acc-fill')) {
+      map.addLayer({
+        id: 'cg-self-acc-fill',
+        type: 'fill',
+        source: SELF_ACCURACY_SOURCE,
+        paint: {
+          'fill-color': [
+            'match',
+            ['get', 'tone'],
+            'poor', '#ef4444',
+            'warn', '#f59e0b',
+            '#38bdf8',
+          ],
+          'fill-opacity': 0.14,
+        },
+      })
+    }
+    if (!map.getLayer('cg-self-acc-line')) {
+      map.addLayer({
+        id: 'cg-self-acc-line',
+        type: 'line',
+        source: SELF_ACCURACY_SOURCE,
+        paint: {
+          'line-color': [
+            'match',
+            ['get', 'tone'],
+            'poor', '#ef4444',
+            'warn', '#f59e0b',
+            '#38bdf8',
+          ],
+          'line-width': 1.5,
+          'line-dasharray': [2, 2],
+        },
+      })
+    }
+
+    ensureGeoJsonSource(DIAGNOSTIC_RING_SOURCE, diagnosticRingGeoJson)
+    if (!map.getLayer('cg-diag-ring-line')) {
+      map.addLayer({
+        id: 'cg-diag-ring-line',
+        type: 'line',
+        source: DIAGNOSTIC_RING_SOURCE,
+        paint: {
+          'line-color': ['get', 'color'],
+          'line-width': 1.4,
+          'line-dasharray': [1.5, 1.5],
+        },
+      })
+    }
   }
 
   useEffect(() => {
@@ -404,13 +517,13 @@ export default function TacticalMap3D({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  // Update vector sources whenever boundary, safe zone, clues, or turn vector updates
+  // Update vector sources whenever boundary, safe zone, clues, accuracy circle, or turn vector updates
   useEffect(() => {
     const map = mapRef.current
     if (!map || !styleReadyRef.current || !map.isStyleLoaded()) return
     syncVectorLayers(map)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [zoneGeoJson, exclusionGeoJson, clueRingGeoJson, guideGeoJson])
+  }, [zoneGeoJson, exclusionGeoJson, clueRingGeoJson, guideGeoJson, selfAccuracyGeoJson, diagnosticRingGeoJson])
 
   // Sync pitch on 3D/2D toggle
   useEffect(() => {
@@ -574,13 +687,28 @@ export default function TacticalMap3D({
       )
     }
 
+    if (showDiagnosticsOverlay) {
+      for (const dp of diagnosticPins) {
+        if (!Number.isFinite(dp.lat) || !Number.isFinite(dp.lng)) continue
+        upsert(
+          `diag:${dp.id}`,
+          dp.lat,
+          dp.lng,
+          'games-map-pin games-map-pin-diag',
+          `<span class="games-map-pin-dot" style="background:${escapeHtml(dp.color)}"></span><span class="games-map-pin-label">${escapeHtml(dp.label)} (±${Math.round(dp.accuracyM)}m)</span>`,
+          `diag:${dp.id}:${dp.label}:${Math.round(dp.accuracyM)}`,
+          `${dp.label} ${dp.lat.toFixed(6)}, ${dp.lng.toFixed(6)}`,
+        )
+      }
+    }
+
     for (const [id, entry] of registry.entries()) {
       if (!seen.has(id)) {
         entry.marker.remove()
         registry.delete(id)
       }
     }
-  }, [markers, objectives, clues, selfFix, radarSweepKey])
+  }, [markers, objectives, clues, selfFix, radarSweepKey, showDiagnosticsOverlay, diagnosticPins])
 
   const recenterOnArena = () => {
     userInteractingUntilRef.current = 0
