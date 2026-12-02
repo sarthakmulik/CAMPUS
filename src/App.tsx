@@ -1,4 +1,5 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { Component, Suspense, useCallback, useEffect, useMemo, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { lazyWithRetry } from './lib/lazyWithRetry'
 import { useOverlayBackGuard } from './lib/navHistory'
 import {
   Home, Compass, Sparkles, Users, CalendarDays, Trophy, BriefcaseBusiness,
@@ -65,29 +66,57 @@ import { attachSheetDismiss } from './lib/sheetDismiss'
  * Chats, My College, Staff Console — from the first parse. Once visited, the
  * chunk is in the WebView's cache and the switch is instant.
  */
-const StaffConsole = lazy(() => import('./components/StaffConsole').then(m => ({ default: m.StaffConsole })))
-const AdsAdmin = lazy(() => import('./components/AdsAdmin').then(m => ({ default: m.AdsAdmin })))
-const OnboardingWizard = lazy(() => import('./components/OnboardingWizard'))
-const Communities = lazy(() => import('./components/Communities'))
-const Events = lazy(() => import('./components/Events'))
-const Marketplace = lazy(() => import('./components/Marketplace'))
-const ReelsFeed = lazy(() => import('./components/ReelsFeed'))
-const Chats = lazy(() => import('./components/Chats'))
-const Bookmarks = lazy(() => import('./components/Bookmarks'))
-const NotificationCenter = lazy(() => import('./components/NotificationCenter'))
-const Leaderboard = lazy(() => import('./components/Leaderboard'))
-const MyCollege = lazy(() => import('./components/MyCollege'))
-const Discovery = lazy(() => import('./components/Discovery'))
-const Profile = lazy(() => import('./components/Profile'))
-const Pulse = lazy(() => import('./components/Pulse'))
-const GamesShell = lazy(() => import('./components/games/GamesShell'))
+const StaffConsole = lazyWithRetry(() => import('./components/StaffConsole').then(m => ({ default: m.StaffConsole })))
+const AdsAdmin = lazyWithRetry(() => import('./components/AdsAdmin').then(m => ({ default: m.AdsAdmin })))
+const OnboardingWizard = lazyWithRetry(() => import('./components/OnboardingWizard'))
+const Communities = lazyWithRetry(() => import('./components/Communities'))
+const Events = lazyWithRetry(() => import('./components/Events'))
+const Marketplace = lazyWithRetry(() => import('./components/Marketplace'))
+const ReelsFeed = lazyWithRetry(() => import('./components/ReelsFeed'))
+const Chats = lazyWithRetry(() => import('./components/Chats'))
+const Bookmarks = lazyWithRetry(() => import('./components/Bookmarks'))
+const NotificationCenter = lazyWithRetry(() => import('./components/NotificationCenter'))
+const Leaderboard = lazyWithRetry(() => import('./components/Leaderboard'))
+const MyCollege = lazyWithRetry(() => import('./components/MyCollege'))
+const Discovery = lazyWithRetry(() => import('./components/Discovery'))
+const Profile = lazyWithRetry(() => import('./components/Profile'))
+const Pulse = lazyWithRetry(() => import('./components/Pulse'))
+const GamesShell = lazyWithRetry(() => import('./components/games/GamesShell'))
+
+class PageErrorBoundary extends Component<
+  { children: ReactNode },
+  { hasError: boolean }
+> {
+  state = { hasError: false }
+  static getDerivedStateFromError() {
+    return { hasError: true }
+  }
+  render() {
+    if (this.state.hasError) {
+      return (
+        <section className="section-page" role="alert" style={{ textAlign: 'center', padding: '32px 20px' }}>
+          <h2>App update ready</h2>
+          <p style={{ margin: '8px 0 16px', opacity: 0.8 }}>
+            A newer version of CAMPUS was deployed while this tab was open. Refresh to load the latest files.
+          </p>
+          <button type="button" className="primary-button" onClick={() => window.location.reload()}>
+            Refresh CAMPUS
+          </button>
+        </section>
+      )
+    }
+    return this.props.children
+  }
+}
 
 /** Quiet placeholder while a screen's chunk loads (local, usually < 1 frame). */
 function PageSuspense({ children }: { children: ReactNode }) {
   return (
-    <Suspense fallback={<div className="page-suspend" role="status" aria-label="Loading"><span/></div>}>
-      {children}
-    </Suspense>
+    <PageErrorBoundary>
+      <Suspense fallback={<div className="page-suspend" role="status" aria-label="Loading"><span/></div>}>
+        {children}
+      </Suspense>
+    </PageErrorBoundary>
   )
 }
 

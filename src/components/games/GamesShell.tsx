@@ -1,4 +1,5 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState, type CSSProperties, type FormEvent } from 'react'
+import { Suspense, useCallback, useEffect, useRef, useState, type CSSProperties, type FormEvent } from 'react'
+import { lazyWithRetry } from '../../lib/lazyWithRetry'
 import {
   ArrowLeft, Award, BookmarkPlus, Check, ChevronRight, Compass, Crosshair, Flame, Gamepad2,
   Globe, KeyRound, Lock, MapPin, Play, Plus, Radio, RefreshCw, Shield, Swords, Trophy, Users, X,
@@ -32,7 +33,7 @@ import GpsRequiredGate from './GpsRequiredGate'
 import LiveMatchHud from './LiveMatchHud'
 import '../../styles.games.css'
 
-const TacticalMap3D = lazy(() => import('./TacticalMap3D'))
+const TacticalMap3D = lazyWithRetry(() => import('./TacticalMap3D'))
 
 type Identity = { id: string; name: string; username: string; initials: string }
 

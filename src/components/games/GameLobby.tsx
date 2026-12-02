@@ -1,4 +1,5 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
+import { Suspense, useCallback, useEffect, useRef, useState } from 'react'
+import { lazyWithRetry } from '../../lib/lazyWithRetry'
 import { Capacitor } from '@capacitor/core'
 import { App } from '@capacitor/app'
 import {
@@ -23,7 +24,7 @@ import type {
   GameZoneShrinkSpeed,
 } from '../../lib/games/types'
 
-const TacticalMap3D = lazy(() => import('./TacticalMap3D'))
+const TacticalMap3D = lazyWithRetry(() => import('./TacticalMap3D'))
 
 type Props = {
   room: GameRoomDetail

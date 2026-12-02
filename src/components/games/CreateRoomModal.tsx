@@ -1,4 +1,5 @@
-import { lazy, Suspense, useEffect, useState, type FormEvent } from 'react'
+import { Suspense, useEffect, useState, type FormEvent } from 'react'
+import { lazyWithRetry } from '../../lib/lazyWithRetry'
 import {
   Compass, Crosshair, Globe, Lock, MapPin, Navigation, ShieldCheck, Users, X, Zap,
 } from 'lucide-react'
@@ -6,7 +7,7 @@ import * as db from '../../lib/db'
 import { checkGpsPermission, getCurrentGpsFix, requestGpsPermission } from '../../lib/games/geolocation'
 import { recommendHunterCount, validateRoomConfig } from '../../lib/games/registry'
 
-const TacticalMap3D = lazy(() => import('./TacticalMap3D'))
+const TacticalMap3D = lazyWithRetry(() => import('./TacticalMap3D'))
 import type {
   GameArena,
   GameLocationMode,
