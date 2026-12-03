@@ -90,19 +90,28 @@ export function classifyLocationQuality(params: {
     return params.accuracyMeters <= 35 ? 'FAIR' : 'POOR'
   }
 
+  // Website browser fixes expose no satellite verification; cap below verified GNSS EXCELLENT
+  if (params.source === 'BROWSER') {
+    if (params.accuracyMeters > 75) return 'POOR'
+    if (params.accuracyMeters <= 20 && params.ageMs <= 10_000) return 'GOOD'
+    return 'FAIR'
+  }
+
   if (params.accuracyMeters > 100 || params.source === 'NETWORK') {
     return params.accuracyMeters <= 60 && params.source !== 'NETWORK' ? 'FAIR' : 'POOR'
   }
 
+  const gnssVerified =
+    params.source === 'GNSS_GPS' &&
+    (params.satellitesUsed === null || params.satellitesUsed === undefined || params.satellitesUsed >= 4)
+
+  if (gnssVerified && params.accuracyMeters <= 12 && params.ageMs <= 8_000) {
+    return 'EXCELLENT'
+  }
   const satsOk =
-    params.source === 'BROWSER' ||
     params.satellitesUsed === null ||
     params.satellitesUsed === undefined ||
     params.satellitesUsed >= 4
-
-  if (params.accuracyMeters <= 12 && params.ageMs <= 8_000 && satsOk) {
-    return 'EXCELLENT'
-  }
   if (params.accuracyMeters <= 25 && params.ageMs <= 12_000 && satsOk) {
     return 'GOOD'
   }

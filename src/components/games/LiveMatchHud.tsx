@@ -44,6 +44,7 @@ import {
   setGameSfxMuted,
 } from '../../lib/games/soundEngine'
 import { predictPlayerPosition, shouldPublishGpsFix } from '../../lib/games/telemetryEngine'
+import type { SourceDivergenceReport } from '../../lib/games/qualityEngine'
 import type { GameAbilityKey, GameMatchState } from '../../lib/games/types'
 import { gameHaptic } from '../../platform/haptics'
 import { setGameBackGuard } from '../../platform/nativeNavigation'
@@ -74,6 +75,33 @@ const ABILITY_ICON: Record<GameAbilityKey, typeof Zap> = {
   emergency_escape: Zap,
 }
 
+function MatchCountdownClock({
+  phase,
+  huntStartsAt,
+  endsAt,
+  clockOffsetMs,
+}: {
+  phase: GameMatchState['phase']
+  huntStartsAt: string
+  endsAt: string
+  clockOffsetMs: number
+}) {
+  const [tickMs, setTickMs] = useState(() => Date.now())
+  useEffect(() => {
+    const id = window.setInterval(() => setTickMs(Date.now()), 1000)
+    return () => window.clearInterval(id)
+  }, [])
+  const aligned = tickMs + clockOffsetMs
+  const target = phase === 'head_start' ? Date.parse(huntStartsAt) : Date.parse(endsAt)
+  const sec = Math.max(0, Math.ceil((target - aligned) / 1000))
+  return (
+    <div className={`games-fs-clock ${sec <= 60 ? 'urgent' : ''}`}>
+      <Timer size={13} />
+      <strong>{formatCountdownClock(sec)}</strong>
+    </div>
+  )
+}
+
 export default function LiveMatchHud({
   matchId,
   initialMatch = null,
@@ -91,6 +119,7 @@ export default function LiveMatchHud({
   const [selfFix, setSelfFix] = useState<GpsFix | null>(null)
   const [rawLatestFix, setRawLatestFix] = useState<GpsFix | null>(null)
   const [rawSourcesMap, setRawSourcesMap] = useState<Partial<Record<string, GpsFix>>>({})
+  const [sourceDivergence, setSourceDivergence] = useState<SourceDivergenceReport | null>(null)
   const [gpsError, setGpsError] = useState<string | null>(null)
   const [gpsGateState, setGpsGateState] = useState<GpsPermissionState>('granted')
   const [gpsLockedOut, setGpsLockedOut] = useState<boolean>(false)
@@ -125,6 +154,8 @@ export default function LiveMatchHud({
   const lastUploadedFixRef = useRef<GpsFix | null>(null)
   const actionMutexRef = useRef<boolean>(false)
   const inertialCursorRef = useRef<InertialCursorState | null>(null)
+  const headingDispatchMsRef = useRef<number>(0)
+  const lastDispatchedHeadingRef = useRef<number | null>(null)
   const prevInsideZoneRef = useRef<boolean>(true)
   const lastTickSecRef = useRef<number>(-1)
   const [syncTelemetry, setSyncTelemetry] = useState<{
@@ -295,7 +326,7 @@ export default function LiveMatchHud({
 
     const heartbeat = window.setInterval(() => {
       setNowMs(Date.now())
-    }, 1000)
+    }, 3000)
 
     // Safety fallback sync: 7s heartbeat when SUBSCRIBED, 4s fast recovery if disconnected
     let tickCounter = 0
@@ -474,6 +505,21 @@ export default function LiveMatchHud({
         const srcKey = rawFix.source ?? rawFix.provider ?? 'unknown'
         setRawSourcesMap(prev => ({ ...prev, [srcKey]: rawFix }))
       },
+      pipelineState => {
+        if (!mountedRef.current) return
+        setSourceDivergence(prev => {
+          const next = pipelineState.divergence
+          if (
+            prev &&
+            prev.hasConflict === next.hasConflict &&
+            prev.maxDistanceMeters === next.maxDistanceMeters &&
+            prev.resolvedBy === next.resolvedBy
+          ) {
+            return prev
+          }
+          return next
+        })
+      },
     )
     const stopInertial = watchInertialSensors(reading => {
       if (reading.elevationDeltaM !== undefined || reading.lightLux !== undefined) {
@@ -496,12 +542,19 @@ export default function LiveMatchHud({
       if (!nextCursor) return
       inertialCursorRef.current = nextCursor
 
-      // Keep real GPS anchor immutable; update compass heading cleanly, and ONLY create a separate
-      // `PDR_ESTIMATED` visual prediction when real steps advance from an outdoor/fair anchor.
+      // Keep real GPS anchor immutable; throttle pure compass heading updates (>= 6 deg & >= 280ms)
+      // to eliminate 15Hz React re-renders over the live MapLibre canvas.
       if (nextCursor.stepsSinceGps > 0 && nextCursor.baseGps.accuracyM <= 45 && !nextCursor.baseGps.coarseOnly) {
         setLivePdrFix(toPdrEstimatedFix(nextCursor, reading.ts))
       } else if (nextCursor.headingDeg !== null) {
-        setSelfFix(prev => (prev && prev.headingDeg !== nextCursor.headingDeg ? { ...prev, headingDeg: nextCursor.headingDeg } : prev))
+        const now = reading.ts || Date.now()
+        const prevH = lastDispatchedHeadingRef.current
+        const deltaH = prevH === null ? 180 : Math.abs((((nextCursor.headingDeg - prevH) % 360) + 540) % 360 - 180)
+        if (deltaH >= 6 && now - headingDispatchMsRef.current >= 280) {
+          headingDispatchMsRef.current = now
+          lastDispatchedHeadingRef.current = nextCursor.headingDeg
+          setSelfFix(prev => (prev && prev.headingDeg !== nextCursor.headingDeg ? { ...prev, headingDeg: nextCursor.headingDeg } : prev))
+        }
       }
     })
     return () => {
@@ -955,6 +1008,13 @@ export default function LiveMatchHud({
         text: gpsError,
       }
     }
+    if (sourceDivergence?.hasConflict && sourceDivergence.resolvedBy === 'awaiting_gnss') {
+      return {
+        tone: 'warn' as const,
+        icon: 'alert' as const,
+        text: `GPS sources diverge (${sourceDivergence.maxDistanceMeters}m) · Waiting for satellites`,
+      }
+    }
     if (!isOnline || queuedFixesCount > 0) {
       return {
         tone: 'warn' as const,
@@ -994,6 +1054,7 @@ export default function LiveMatchHud({
     match.phase,
     match.myRole,
     gpsError,
+    sourceDivergence,
     isOnline,
     queuedFixesCount,
     ghostRemSec,
@@ -1155,10 +1216,12 @@ export default function LiveMatchHud({
           </div>
 
           <div className="games-fs-top-right">
-            <div className={`games-fs-clock ${countdownSec <= 60 ? 'urgent' : ''}`}>
-              <Timer size={13} />
-              <strong>{formatCountdownClock(countdownSec)}</strong>
-            </div>
+            <MatchCountdownClock
+              phase={match.phase}
+              huntStartsAt={match.huntStartsAt}
+              endsAt={match.endsAt}
+              clockOffsetMs={clockOffsetMs}
+            />
             <button
               type="button"
               className={`games-fs-icon-btn ${sfxMuted ? 'muted' : ''}`}
@@ -1540,6 +1603,7 @@ export default function LiveMatchHud({
         rawBySource={rawSourcesMap}
         filteredFix={selfFix}
         pdrFix={livePdrFix}
+        divergence={sourceDivergence}
         serverSelfCoord={serverSelfCoord}
         imuMeta={imuMeta}
         syncTelemetry={syncTelemetry}

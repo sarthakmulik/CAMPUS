@@ -106,6 +106,18 @@ export function classifyPlayerEnvironment(input: {
     }
   }
 
+  if (input.source === 'BROWSER' || input.provider === 'web') {
+    return {
+      mode: input.accuracyM > 75 ? 'coarse_wifi' : 'urban_cover',
+      label:
+        input.accuracyM > 75
+          ? `Browser Est ±${Math.round(input.accuracyM)}m${floorTag}`
+          : `Browser ±${Math.round(input.accuracyM)}m · No GNSS Sats${floorTag}`,
+      floorDelta,
+      isPoorSignal: input.accuracyM > 35,
+    }
+  }
+
   const weakSats = input.usedSatellites !== null && input.usedSatellites !== undefined && input.usedSatellites < 4
   const weakSnr = input.avgCn0DbHz !== null && input.avgCn0DbHz !== undefined && input.avgCn0DbHz > 0 && input.avgCn0DbHz < 19
   const dimIndoors =

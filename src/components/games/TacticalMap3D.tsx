@@ -148,9 +148,10 @@ export default function TacticalMap3D({
   const containerRef = useRef<HTMLDivElement | null>(null)
   const mapRef = useRef<maplibregl.Map | null>(null)
   const markerRegistryRef = useRef<
-    Map<string, { marker: maplibregl.Marker; el: HTMLElement; sig: string }>
+    Map<string, { marker: maplibregl.Marker; el: HTMLElement; sig: string; lat: number; lng: number; headingDeg: number | null }>
   >(new Map())
   const userInteractingUntilRef = useRef<number>(0)
+  const lastCameraEaseMsRef = useRef<number>(0)
   const centerMarkerRef = useRef<maplibregl.Marker | null>(null)
   const switchedFallbackRef = useRef(false)
   const styleReadyRef = useRef(false)
@@ -236,18 +237,19 @@ export default function TacticalMap3D({
     }
   }, [selfFix?.lat, selfFix?.lng, targetCoord])
 
+  const selfAccRadiusQ =
+    selfFix && typeof selfFix.accuracyM === 'number' && Number.isFinite(selfFix.accuracyM)
+      ? Math.round(Math.max(2, Math.min(2500, selfFix.accuracyM)))
+      : null
+  const selfAccLatQ = selfFix && Number.isFinite(selfFix.lat) ? Math.round(selfFix.lat * 200_000) / 200_000 : null
+  const selfAccLngQ = selfFix && Number.isFinite(selfFix.lng) ? Math.round(selfFix.lng * 200_000) / 200_000 : null
+  const selfCoarseFlag = Boolean(selfFix?.coarseOnly)
+
   const selfAccuracyGeoJson = useMemo(() => {
-    if (
-      !selfFix ||
-      !Number.isFinite(selfFix.lat) ||
-      !Number.isFinite(selfFix.lng) ||
-      typeof selfFix.accuracyM !== 'number' ||
-      !Number.isFinite(selfFix.accuracyM)
-    ) {
+    if (selfAccLatQ === null || selfAccLngQ === null || selfAccRadiusQ === null) {
       return { type: 'FeatureCollection' as const, features: [] }
     }
-    const radiusM = Math.max(2, Math.min(2500, selfFix.accuracyM))
-    const tone = radiusM > 75 || selfFix.coarseOnly ? 'poor' : radiusM > 22 ? 'warn' : 'good'
+    const tone = selfAccRadiusQ > 75 || selfCoarseFlag ? 'poor' : selfAccRadiusQ > 22 ? 'warn' : 'good'
     return {
       type: 'FeatureCollection' as const,
       features: [
@@ -256,12 +258,12 @@ export default function TacticalMap3D({
           properties: { tone },
           geometry: {
             type: 'Polygon' as const,
-            coordinates: [circleRingCoords(selfFix.lat, selfFix.lng, radiusM, 40)],
+            coordinates: [circleRingCoords(selfAccLatQ, selfAccLngQ, selfAccRadiusQ, 32)],
           },
         },
       ],
     }
-  }, [selfFix?.lat, selfFix?.lng, selfFix?.accuracyM, selfFix?.coarseOnly])
+  }, [selfAccLatQ, selfAccLngQ, selfAccRadiusQ, selfCoarseFlag])
 
   const diagnosticRingGeoJson = useMemo(() => {
     if (!showDiagnosticsOverlay || diagnosticPins.length === 0) {
@@ -517,13 +519,21 @@ export default function TacticalMap3D({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  // Update vector sources whenever boundary, safe zone, clues, accuracy circle, or turn vector updates
-  useEffect(() => {
+  // Update individual GeoJSON sources independently (never re-upload all 6 sources on a single-layer tick)
+  const updateSingleSource = (id: string, data: GeoJSON.GeoJSON) => {
     const map = mapRef.current
     if (!map || !styleReadyRef.current || !map.isStyleLoaded()) return
-    syncVectorLayers(map)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [zoneGeoJson, exclusionGeoJson, clueRingGeoJson, guideGeoJson, selfAccuracyGeoJson, diagnosticRingGeoJson])
+    const existing = map.getSource(id) as maplibregl.GeoJSONSource | undefined
+    if (existing) existing.setData(data)
+    else syncVectorLayers(map)
+  }
+
+  useEffect(() => { updateSingleSource(ZONE_SOURCE, zoneGeoJson) }, [zoneGeoJson])
+  useEffect(() => { updateSingleSource(EXCLUSION_SOURCE, exclusionGeoJson) }, [exclusionGeoJson])
+  useEffect(() => { updateSingleSource(CLUE_RING_SOURCE, clueRingGeoJson) }, [clueRingGeoJson])
+  useEffect(() => { updateSingleSource(GUIDE_LINE_SOURCE, guideGeoJson) }, [guideGeoJson])
+  useEffect(() => { updateSingleSource(SELF_ACCURACY_SOURCE, selfAccuracyGeoJson) }, [selfAccuracyGeoJson])
+  useEffect(() => { updateSingleSource(DIAGNOSTIC_RING_SOURCE, diagnosticRingGeoJson) }, [diagnosticRingGeoJson])
 
   // Sync pitch on 3D/2D toggle
   useEffect(() => {
@@ -532,18 +542,21 @@ export default function TacticalMap3D({
     map.easeTo({ pitch: is3d ? 50 : 0, duration: 350 })
   }, [is3d])
 
-  // Keep camera framed cleanly when position moves (respecting manual pan gestures)
+  // Keep camera framed cleanly when position moves (respecting manual pan gestures & animation cooldown)
   useEffect(() => {
     const map = mapRef.current
     if (!map) return
-    if (followSelf && selfFix && Date.now() > userInteractingUntilRef.current) {
+    const now = Date.now()
+    if (followSelf && selfFix && now > userInteractingUntilRef.current) {
+      if (now - lastCameraEaseMsRef.current < 480) return
       const cur = map.getCenter()
       const distLat = Math.abs(cur.lat - selfFix.lat)
       const distLng = Math.abs(cur.lng - selfFix.lng)
-      if (distLat > 0.000012 || distLng > 0.000012) {
+      if (distLat > 0.000018 || distLng > 0.000018) {
+        lastCameraEaseMsRef.current = now
         map.easeTo({
           center: [selfFix.lng, selfFix.lat],
-          duration: 320,
+          duration: 380,
         })
       }
       return
@@ -605,7 +618,11 @@ export default function TacticalMap3D({
       seen.add(id)
       const existing = registry.get(id)
       if (existing) {
-        existing.marker.setLngLat([lng, lat])
+        if (Math.abs(existing.lat - lat) > 1e-7 || Math.abs(existing.lng - lng) > 1e-7) {
+          existing.marker.setLngLat([lng, lat])
+          existing.lat = lat
+          existing.lng = lng
+        }
         if (existing.sig !== sig) {
           existing.el.className = className
           existing.el.innerHTML = html
@@ -619,7 +636,7 @@ export default function TacticalMap3D({
       el.innerHTML = html
       if (title) el.title = title
       const marker = new maplibregl.Marker({ element: el }).setLngLat([lng, lat]).addTo(map)
-      registry.set(id, { marker, el, sig })
+      registry.set(id, { marker, el, sig, lat, lng, headingDeg: null })
     }
 
     if (selfFix) {
@@ -643,12 +660,16 @@ export default function TacticalMap3D({
       )
       const selfEntry = registry.get('__self__')
       const coneEl = selfEntry?.el.querySelector('.games-map-self-cone') as HTMLElement | null
-      if (coneEl) {
+      if (coneEl && selfEntry) {
         if (heading !== null) {
           const relativeDeg = Math.round(heading - map.getBearing())
-          coneEl.style.opacity = '1'
-          coneEl.style.transform = `rotate(${relativeDeg}deg)`
-        } else {
+          if (selfEntry.headingDeg === null || Math.abs(selfEntry.headingDeg - relativeDeg) >= 2) {
+            selfEntry.headingDeg = relativeDeg
+            coneEl.style.opacity = '1'
+            coneEl.style.transform = `rotate(${relativeDeg}deg)`
+          }
+        } else if (selfEntry.headingDeg !== null) {
+          selfEntry.headingDeg = null
           coneEl.style.opacity = '0'
         }
       }

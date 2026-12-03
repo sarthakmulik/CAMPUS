@@ -19,7 +19,11 @@ import {
   type LocationSource,
   type UnifiedLocationSample,
 } from './locationContract'
-import { selectBestLocationSource } from './qualityEngine'
+import {
+  selectBestLocationSource,
+  SOURCE_DIVERGENCE_THRESHOLD_M,
+  type SourceDivergenceReport,
+} from './qualityEngine'
 import { bearingDegrees, haversineMeters } from './registry'
 import type { GpsFix, GpsProviderTag } from './geolocation'
 
@@ -576,9 +580,18 @@ export type LocationPipelineState = {
   rawBySource: Partial<Record<LocationSource, UnifiedLocationSample>>
   selectedRaw: UnifiedLocationSample | null
   filteredFix: GpsFix | null
+  divergence: SourceDivergenceReport
   lastFilterReason: string
   mockRejectedCount: number
   lastUpdatedAt: number
+}
+
+const NO_DIVERGENCE: SourceDivergenceReport = {
+  hasConflict: false,
+  maxDistanceMeters: 0,
+  conflictingSources: null,
+  resolvedBy: 'none',
+  message: null,
 }
 
 export function createLocationPipelineState(): LocationPipelineState {
@@ -588,6 +601,7 @@ export function createLocationPipelineState(): LocationPipelineState {
     rawBySource: {},
     selectedRaw: null,
     filteredFix: null,
+    divergence: NO_DIVERGENCE,
     lastFilterReason: 'idle',
     mockRejectedCount: 0,
     lastUpdatedAt: 0,
@@ -618,6 +632,7 @@ export function stepLocationPipeline(
         rawLatest: unifiedRaw,
         rawBySource: nextBySource,
         selectedRaw: arbitration.selected ?? prev.selectedRaw,
+        divergence: arbitration.divergence,
         lastFilterReason: 'mock_rejected',
         mockRejectedCount,
         lastUpdatedAt: nowMs,
@@ -625,6 +640,58 @@ export function stepLocationPipeline(
       emitted: false,
       fix: null,
       reason: 'mock_rejected',
+    }
+  }
+
+  // Cross-Source Divergence Gate:
+  // When live sources disagree by >= 150m (e.g., 600-800m moved router vs GNSS),
+  // preserve all raw measurements, flag the conflict, reject unverified jumps,
+  // and wait for verified GNSS_GPS (`usedSatellites >= 4`) evidence.
+  if (arbitration.divergence.hasConflict) {
+    const isVerifiedGnss =
+      unifiedRaw.source === 'GNSS_GPS' &&
+      unifiedRaw.accuracyMeters <= 28 &&
+      (unifiedRaw.satellitesUsed === null || unifiedRaw.satellitesUsed >= 4)
+
+    if (arbitration.divergence.resolvedBy === 'gnss_verified' && !isVerifiedGnss) {
+      return {
+        state: {
+          ...prev,
+          rawLatest: unifiedRaw,
+          rawBySource: nextBySource,
+          selectedRaw: arbitration.selected ?? prev.selectedRaw,
+          divergence: arbitration.divergence,
+          lastFilterReason: 'divergence_unverified_rejected',
+          mockRejectedCount,
+          lastUpdatedAt: nowMs,
+        },
+        emitted: false,
+        fix: null,
+        reason: 'divergence_unverified_rejected',
+      }
+    }
+
+    if (arbitration.divergence.resolvedBy === 'awaiting_gnss' && !isVerifiedGnss) {
+      const distFromFiltered = prev.filteredFix
+        ? haversineMeters(prev.filteredFix.lat, prev.filteredFix.lng, unifiedRaw.latitude, unifiedRaw.longitude)
+        : 0
+      if (prev.filteredFix && distFromFiltered >= SOURCE_DIVERGENCE_THRESHOLD_M) {
+        return {
+          state: {
+            ...prev,
+            rawLatest: unifiedRaw,
+            rawBySource: nextBySource,
+            selectedRaw: prev.selectedRaw,
+            divergence: arbitration.divergence,
+            lastFilterReason: 'divergence_awaiting_gnss',
+            mockRejectedCount,
+            lastUpdatedAt: nowMs,
+          },
+          emitted: false,
+          fix: null,
+          reason: 'divergence_awaiting_gnss',
+        }
+      }
     }
   }
 
@@ -636,6 +703,7 @@ export function stepLocationPipeline(
         rawLatest: unifiedRaw,
         rawBySource: nextBySource,
         selectedRaw: arbitration.selected,
+        divergence: arbitration.divergence,
         lastFilterReason: 'superseded_by_higher_source',
         mockRejectedCount,
         lastUpdatedAt: nowMs,
@@ -656,6 +724,7 @@ export function stepLocationPipeline(
       rawBySource: nextBySource,
       selectedRaw: arbitration.selected ?? unifiedRaw,
       filteredFix: nextFiltered,
+      divergence: arbitration.divergence,
       lastFilterReason: kalmanStep.reason,
       mockRejectedCount,
       lastUpdatedAt: nowMs,

@@ -393,7 +393,7 @@ public class MainActivity extends BridgeActivity {
         private final LocationManager locationManager;
         private final FusedLocationProviderClient fusedClient;
         private final Handler mainHandler = new Handler(Looper.getMainLooper());
-        private volatile boolean wantRunning = false;
+        private final java.util.concurrent.atomic.AtomicInteger subscriberCount = new java.util.concurrent.atomic.AtomicInteger(0);
         private volatile boolean registered = false;
         private volatile boolean matchForegroundWanted = false;
         private volatile int usedSatellites = 0;
@@ -489,8 +489,13 @@ public class MainActivity extends BridgeActivity {
         }
 
         boolean shouldKeepRunningInBackground() {
-            return wantRunning && matchForegroundWanted && hasFinePermission()
+            return subscriberCount.get() > 0 && matchForegroundWanted && hasFinePermission()
                     && CampusLocationForegroundService.isRunning();
+        }
+
+        @JavascriptInterface
+        public int getSubscriberCount() {
+            return Math.max(0, subscriberCount.get());
         }
 
         @JavascriptInterface
@@ -563,13 +568,26 @@ public class MainActivity extends BridgeActivity {
 
         @JavascriptInterface
         public void start() {
-            wantRunning = true;
+            subscriberCount.incrementAndGet();
             runOnUiThread(this::registerProviders);
         }
 
         @JavascriptInterface
         public void stop() {
-            wantRunning = false;
+            int remaining = subscriberCount.decrementAndGet();
+            if (remaining > 0) {
+                return;
+            }
+            subscriberCount.set(0);
+            matchForegroundWanted = false;
+            runOnUiThread(() -> {
+                unregisterProviders();
+                CampusLocationForegroundService.stopForMatch(MainActivity.this);
+            });
+        }
+
+        void forceStopAll() {
+            subscriberCount.set(0);
             matchForegroundWanted = false;
             runOnUiThread(() -> {
                 unregisterProviders();
@@ -638,7 +656,7 @@ public class MainActivity extends BridgeActivity {
 
         void handlePermissionResult(int requestCode) {
             if (requestCode != REQ_LOCATION_PERMISSIONS) return;
-            if (wantRunning) {
+            if (subscriberCount.get() > 0) {
                 unregisterProviders();
                 registerProviders();
             }
@@ -647,7 +665,7 @@ public class MainActivity extends BridgeActivity {
 
         void resumeIfNeeded() {
             dispatchPermissionAndGnssEvent("campus:gps-permission");
-            if (wantRunning) registerProviders();
+            if (subscriberCount.get() > 0) registerProviders();
         }
 
         void pauseGps() {
@@ -784,10 +802,15 @@ public class MainActivity extends BridgeActivity {
 
             final long deviceTs = loc.getTime() > 0L ? loc.getTime() : System.currentTimeMillis();
             final long receivedAt = System.currentTimeMillis();
-            final int uSats = usedSatellites;
-            final int tSats = totalSatellites;
-            final String cn0Str = String.format(java.util.Locale.US, "%.1f", avgCn0DbHz);
-            final boolean l5 = hasL5Band;
+            final boolean isDirectGnss = "GNSS_GPS".equals(sourceTag);
+            // Strictly attach satellite telemetry ONLY to direct hardware GNSS_GPS fixes;
+            // FUSED / NETWORK emissions never inherit satellite counts or mask Wi-Fi/cell estimates.
+            final String uSatsStr = isDirectGnss ? String.valueOf(usedSatellites) : "null";
+            final String tSatsStr = isDirectGnss ? String.valueOf(totalSatellites) : "null";
+            final String cn0Str = isDirectGnss
+                    ? String.format(java.util.Locale.US, "%.1f", avgCn0DbHz)
+                    : "null";
+            final String l5Str = isDirectGnss ? String.valueOf(hasL5Band) : "null";
 
             web.post(() -> web.evaluateJavascript(
                     "try{window.dispatchEvent(new CustomEvent('campus:native-gps',{detail:{"
@@ -802,10 +825,10 @@ public class MainActivity extends BridgeActivity {
                             + ",bearingAccuracyDeg:" + bAccStr
                             + ",provider:" + JSONObject.quote(nativeProvider)
                             + ",source:" + JSONObject.quote(sourceTag)
-                            + ",usedSatellites:" + uSats
-                            + ",totalSatellites:" + tSats
+                            + ",usedSatellites:" + uSatsStr
+                            + ",totalSatellites:" + tSatsStr
                             + ",avgCn0DbHz:" + cn0Str
-                            + ",hasL5:" + l5
+                            + ",hasL5:" + l5Str
                             + ",isMock:" + isMock
                             + ",coarseOnly:" + coarseOnly
                             + ",timestamp:" + deviceTs
@@ -910,7 +933,7 @@ public class MainActivity extends BridgeActivity {
             motionBridge = null;
         }
         if (gpsBridge != null) {
-            gpsBridge.stop();
+            gpsBridge.forceStopAll();
             gpsBridge = null;
         }
         CampusLocationForegroundService.stopForMatch(this);

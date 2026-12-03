@@ -8,21 +8,35 @@ import {
   isValidWgs84Coordinate,
   STALE_LOCATION_AGE_MS,
   type LocationQuality,
+  type LocationSource,
   type UnifiedLocationSample,
 } from './locationContract'
+import { haversineMeters } from './registry'
 
 export type CandidateRejectionReason =
   | 'invalid_coords'
   | 'mock_location'
   | 'stale_fix'
   | 'coarse_superseded_by_gnss'
+  | 'divergent_unverified_rejected'
   | 'estimated_superseded_by_live'
   | 'lower_confidence_source'
+
+export const SOURCE_DIVERGENCE_THRESHOLD_M = 150
+
+export type SourceDivergenceReport = {
+  hasConflict: boolean
+  maxDistanceMeters: number
+  conflictingSources: [LocationSource, LocationSource] | null
+  resolvedBy: 'none' | 'gnss_verified' | 'awaiting_gnss' | 'coherent_confirmation'
+  message: string | null
+}
 
 export type SourceArbitrationResult = {
   selected: UnifiedLocationSample | null
   rejected: Array<{ source: UnifiedLocationSample['source']; reason: CandidateRejectionReason; accuracyMeters: number }>
   mockDetected: boolean
+  divergence: SourceDivergenceReport
 }
 
 const QUALITY_RANK: Record<LocationQuality, number> = {
@@ -69,6 +83,68 @@ export function scoreLocationCandidate(sample: UnifiedLocationSample, nowMs = Da
   return qualityScore + sourceBonus + satBonus - accPenalty - agePenalty
 }
 
+export function detectSourceDivergence(
+  candidates: UnifiedLocationSample[],
+  nowMs = Date.now(),
+): SourceDivergenceReport {
+  const freshLive = candidates.filter(c => {
+    const age = Math.max(0, c.monotonicTimestamp !== null ? c.ageMs : nowMs - c.deviceTimestamp)
+    return (
+      !c.isMock &&
+      !c.isEstimated &&
+      c.source !== 'PDR_ESTIMATED' &&
+      age <= STALE_LOCATION_AGE_MS &&
+      isValidWgs84Coordinate(c.latitude, c.longitude)
+    )
+  })
+
+  let maxDist = 0
+  let pair: [LocationSource, LocationSource] | null = null
+  for (let i = 0; i < freshLive.length; i++) {
+    for (let j = i + 1; j < freshLive.length; j++) {
+      const a = freshLive[i]
+      const b = freshLive[j]
+      if (a.source === b.source) continue
+      const d = Math.round(haversineMeters(a.latitude, a.longitude, b.latitude, b.longitude))
+      if (d > maxDist) {
+        maxDist = d
+        pair = [a.source, b.source]
+      }
+    }
+  }
+
+  if (maxDist < SOURCE_DIVERGENCE_THRESHOLD_M || !pair) {
+    return {
+      hasConflict: false,
+      maxDistanceMeters: maxDist,
+      conflictingSources: null,
+      resolvedBy: 'none',
+      message: null,
+    }
+  }
+
+  const gnss = freshLive.find(
+    c => c.source === 'GNSS_GPS' && c.accuracyMeters <= 28 && (c.satellitesUsed === null || c.satellitesUsed >= 4),
+  )
+  if (gnss) {
+    return {
+      hasConflict: true,
+      maxDistanceMeters: maxDist,
+      conflictingSources: pair,
+      resolvedBy: 'gnss_verified',
+      message: `${pair[0]} & ${pair[1]} disagree by ${maxDist}m — GNSS verified lock active.`,
+    }
+  }
+
+  return {
+    hasConflict: true,
+    maxDistanceMeters: maxDist,
+    conflictingSources: pair,
+    resolvedBy: 'awaiting_gnss',
+    message: `${pair[0]} & ${pair[1]} disagree by ${maxDist}m — awaiting GNSS verification.`,
+  }
+}
+
 export function selectBestLocationSource(
   candidates: UnifiedLocationSample[],
   nowMs = Date.now(),
@@ -76,8 +152,22 @@ export function selectBestLocationSource(
   const rejected: SourceArbitrationResult['rejected'] = []
   let mockDetected = false
   const viable: Array<{ sample: UnifiedLocationSample; score: number }> = []
+  const divergence = detectSourceDivergence(candidates, nowMs)
 
-  const hasFreshPrecise = candidates.some(c => {
+  const verifiedGnss = candidates.find(c => {
+    const age = Math.max(0, c.monotonicTimestamp !== null ? c.ageMs : nowMs - c.deviceTimestamp)
+    return (
+      !c.isMock &&
+      !c.isEstimated &&
+      c.source === 'GNSS_GPS' &&
+      age <= 12_000 &&
+      c.accuracyMeters <= 28 &&
+      (c.satellitesUsed === null || c.satellitesUsed >= 4) &&
+      isValidWgs84Coordinate(c.latitude, c.longitude)
+    )
+  })
+
+  const hasFreshPrecise = Boolean(verifiedGnss) || candidates.some(c => {
     const age = Math.max(0, c.monotonicTimestamp !== null ? c.ageMs : nowMs - c.deviceTimestamp)
     return (
       !c.isMock &&
@@ -103,6 +193,13 @@ export function selectBestLocationSource(
     if (age > STALE_LOCATION_AGE_MS && candidates.length > 1) {
       rejected.push({ source: cand.source, reason: 'stale_fix', accuracyMeters: cand.accuracyMeters })
       continue
+    }
+    if (verifiedGnss && cand.source !== 'GNSS_GPS' && !cand.isEstimated) {
+      const dist = haversineMeters(verifiedGnss.latitude, verifiedGnss.longitude, cand.latitude, cand.longitude)
+      if (dist >= SOURCE_DIVERGENCE_THRESHOLD_M) {
+        rejected.push({ source: cand.source, reason: 'divergent_unverified_rejected', accuracyMeters: cand.accuracyMeters })
+        continue
+      }
     }
     if (hasFreshPrecise && cand.source === 'NETWORK') {
       rejected.push({ source: cand.source, reason: 'coarse_superseded_by_gnss', accuracyMeters: cand.accuracyMeters })
@@ -130,7 +227,7 @@ export function selectBestLocationSource(
     })
   }
 
-  return { selected, rejected, mockDetected }
+  return { selected, rejected, mockDetected, divergence }
 }
 
 export function formatHonestAccuracyLabel(sample: Pick<UnifiedLocationSample, 'accuracyMeters' | 'source' | 'quality' | 'satellitesUsed' | 'isEstimated' | 'isMock' | 'coarseOnly'>): string {
@@ -140,14 +237,18 @@ export function formatHonestAccuracyLabel(sample: Pick<UnifiedLocationSample, 'a
   if (sample.quality === 'STALE') return `±${m}m · Stale Cache`
   if (sample.quality === 'UNAVAILABLE') return 'Location Unavailable'
   if (sample.isEstimated || sample.source === 'PDR_ESTIMATED') return `±${m}m · PDR Step Estimate`
+  if (sample.source === 'BROWSER') {
+    if (sample.accuracyMeters > 75) return `±${m}m · Coarse Estimate (Browser/Wi-Fi)`
+    return `±${m}m · Browser Location (No GNSS Sats)`
+  }
   if (sample.source === 'NETWORK' || sample.accuracyMeters > 100) {
-    return `±${m}m · Coarse Estimate (${sample.source === 'BROWSER' ? 'Browser/Wi-Fi' : 'Network'})`
+    return `±${m}m · Coarse Estimate (Network)`
   }
   if (sample.source === 'GNSS_GPS' && sample.satellitesUsed !== null) {
     return `±${m}m · GNSS (${sample.satellitesUsed} sats)`
   }
   if (sample.source === 'FUSED') {
-    return `±${m}m · Play Fused`
+    return `±${m}m · Play Fused (Unverified GNSS)`
   }
-  return `±${m}m · Browser GPS`
+  return `±${m}m · GPS`
 }

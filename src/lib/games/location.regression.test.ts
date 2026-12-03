@@ -8,6 +8,7 @@ import {
   toUnifiedLocationSample,
 } from './locationContract'
 import { formatHonestAccuracyLabel, selectBestLocationSource } from './qualityEngine'
+import { createGpsSubscriptionHub } from './geolocation'
 import {
   createGpsKalmanFilter,
   createLocationPipelineState,
@@ -244,7 +245,7 @@ test('Regression 7: Android Approximate (`coarseOnly: true`) & Invalid coords ha
   assert.match(formatHonestAccuracyLabel(approxSample), /Approximate Mode/i)
 })
 
-test('Regression 8: Website BROWSER IP/Wi-Fi ±650m accuracy stays POOR, mobile browser GNSS <=10m is GOOD/EXCELLENT', () => {
+test('Regression 8: Website BROWSER never claims verified GNSS EXCELLENT & discloses missing satellites honestly', () => {
   const desktopWeb = toUnifiedLocationSample({
     lat: OFFSET_600M_LAT,
     lng: OFFSET_600M_LNG,
@@ -271,7 +272,9 @@ test('Regression 8: Website BROWSER IP/Wi-Fi ±650m accuracy stays POOR, mobile 
     timestamp: BASE_TS,
     ageMs: 400,
   })
-  assert.equal(mobileWeb.quality, 'EXCELLENT')
+  // Without GNSS satellite verification, BROWSER caps at GOOD (never EXCELLENT) and discloses No GNSS Sats
+  assert.equal(mobileWeb.quality, 'GOOD')
+  assert.match(formatHonestAccuracyLabel(mobileWeb), /No GNSS Sats/i)
 })
 
 test('Regression 9: Isolated PDR (`PDR_ESTIMATED`) never overwrites raw GNSS and degrades honestly with steps', () => {
@@ -343,7 +346,7 @@ test('Regression 10: Multi-source pipeline arbitrage elects verified GNSS_GPS ov
   assert.ok(pipe.rawBySource.NETWORK)
   assert.ok(pipe.rawBySource.GNSS_GPS)
 
-  // Concurrent stale/coarse NETWORK update afterward is superseded cleanly without corrupting filteredFix
+  // Concurrent divergent NETWORK update afterward is rejected cleanly by the Cross-Source Divergence Gate
   const r3 = stepLocationPipeline(
     pipe,
     {
@@ -359,7 +362,7 @@ test('Regression 10: Multi-source pipeline arbitrage elects verified GNSS_GPS ov
     BASE_TS + 3_000,
   )
   assert.equal(r3.emitted, false)
-  assert.equal(r3.reason, 'superseded_by_higher_source')
+  assert.equal(r3.reason, 'divergence_unverified_rejected')
   assert.equal(r3.state.filteredFix?.lat, TRUE_LAT)
 })
 
@@ -413,4 +416,190 @@ test('Regression 11: Unified contract round-trip & MapLibre GeoJSON [lng, lat] a
     BASE_TS + 10_000,
   )
   assert.ok(haversineMeters(TRUE_LAT, TRUE_LNG, pred.lat, pred.lng) <= 28.5)
+})
+
+test('Regression 12: Shared subscription hub preserves live match GPS during Snap to GPS & Diag probes without listener leaks', () => {
+  let adapterStarts = 0
+  let adapterStops = 0
+  let activeEmitRaw: ((raw: Parameters<typeof toUnifiedLocationSample>[0] & { headingDeg: number | null; speedMps: number | null }) => void) | null = null
+
+  const hub = createGpsSubscriptionHub({
+    start({ emitRaw }) {
+      adapterStarts += 1
+      activeEmitRaw = emitRaw
+      return () => {
+        adapterStops += 1
+        activeEmitRaw = null
+      }
+    },
+  })
+
+  const matchFixes: number[] = []
+  const stopMatch = hub.subscribe({
+    onFix: f => matchFixes.push(f.lat),
+  })
+  assert.equal(adapterStarts, 1)
+  assert.equal(hub.getSubscriberCount(), 1)
+
+  activeEmitRaw!({
+    lat: TRUE_LAT,
+    lng: TRUE_LNG,
+    accuracyM: 8,
+    provider: 'gps',
+    source: 'GNSS_GPS',
+    usedSatellites: 9,
+    headingDeg: 0,
+    speedMps: 0.5,
+    timestamp: BASE_TS,
+    ageMs: 100,
+  })
+  assert.equal(matchFixes.length, 1)
+
+  // Concurrent Snap-to-GPS probe & Diag probe attach and detach cleanly
+  const snapFixes: number[] = []
+  const stopSnap = hub.subscribe({ onFix: f => snapFixes.push(f.lat) })
+  const stopDiag = hub.subscribe({ onFix: () => undefined })
+  assert.equal(hub.getSubscriberCount(), 3)
+  assert.equal(adapterStarts, 1, 'Adapter must only start once regardless of subscriber count')
+
+  stopSnap()
+  stopDiag()
+  stopDiag() // idempotent extra teardown must never decrement twice
+  assert.equal(adapterStops, 0, 'Tearing down Snap/Diag probes must NEVER stop active live match tracking')
+  assert.equal(hub.getSubscriberCount(), 1)
+
+  // Active match still receives GNSS updates smoothly after probes finish
+  activeEmitRaw!({
+    lat: TRUE_LAT + 0.00025,
+    lng: TRUE_LNG,
+    accuracyM: 6,
+    provider: 'gps',
+    source: 'GNSS_GPS',
+    usedSatellites: 11,
+    headingDeg: 0,
+    speedMps: 1.4,
+    timestamp: BASE_TS + 2_000,
+    ageMs: 100,
+  })
+  assert.equal(matchFixes.length, 2)
+
+  // Final match exit stops adapter completely (zero listener leak)
+  stopMatch()
+  assert.equal(hub.getSubscriberCount(), 0)
+  assert.equal(adapterStops, 1)
+  assert.equal(activeEmitRaw, null)
+})
+
+test('Regression 13: FUSED fixes without GNSS satellites cannot claim satellite-verified EXCELLENT quality', () => {
+  const fusedSample = toUnifiedLocationSample({
+    lat: OFFSET_600M_LAT,
+    lng: OFFSET_600M_LNG,
+    accuracyM: 9,
+    provider: 'fused',
+    source: 'FUSED',
+    usedSatellites: null,
+    headingDeg: null,
+    speedMps: null,
+    timestamp: BASE_TS,
+    ageMs: 200,
+  })
+  assert.equal(fusedSample.satellitesUsed, null)
+  assert.equal(fusedSample.quality, 'GOOD')
+  assert.match(formatHonestAccuracyLabel(fusedSample), /Unverified GNSS/i)
+})
+
+test('Regression 14: 600-800m unverified source disagreement is preserved, flagged, and rejects unverified upgrade until GNSS confirms', () => {
+  let pipe = createLocationPipelineState()
+
+  // Initial unverified FUSED at OFFSET_600M (e.g. moved Wi-Fi AP)
+  const s1 = stepLocationPipeline(
+    pipe,
+    {
+      lat: OFFSET_600M_LAT,
+      lng: OFFSET_600M_LNG,
+      accuracyM: 22,
+      provider: 'fused',
+      source: 'FUSED',
+      usedSatellites: null,
+      headingDeg: null,
+      speedMps: null,
+      timestamp: BASE_TS,
+      ageMs: 200,
+    },
+    BASE_TS,
+  )
+  pipe = s1.state
+  assert.equal(s1.emitted, true)
+
+  // Conflicting NETWORK fix 610m away arrives -> disagreement >= 150m must be flagged & rejected
+  const s2 = stepLocationPipeline(
+    pipe,
+    {
+      lat: TRUE_LAT,
+      lng: TRUE_LNG,
+      accuracyM: 120,
+      provider: 'network',
+      source: 'NETWORK',
+      usedSatellites: null,
+      headingDeg: null,
+      speedMps: null,
+      timestamp: BASE_TS + 1_500,
+      ageMs: 200,
+    },
+    BASE_TS + 1_500,
+  )
+  pipe = s2.state
+  assert.equal(s2.emitted, false)
+  assert.equal(s2.reason, 'divergence_awaiting_gnss')
+  assert.equal(pipe.divergence.hasConflict, true)
+  assert.equal(pipe.divergence.resolvedBy, 'awaiting_gnss')
+  assert.ok(pipe.divergence.maxDistanceMeters >= 550)
+  // Both raw coordinates remain preserved side-by-side in diagnostics
+  assert.equal(pipe.rawBySource.FUSED?.latitude, OFFSET_600M_LAT)
+  assert.equal(pipe.rawBySource.NETWORK?.latitude, TRUE_LAT)
+
+  // Now genuine GNSS_GPS arrives -> resolves conflict & snaps cleanly to true location!
+  const s3 = stepLocationPipeline(
+    pipe,
+    {
+      lat: TRUE_LAT,
+      lng: TRUE_LNG,
+      accuracyM: 6,
+      provider: 'gps',
+      source: 'GNSS_GPS',
+      usedSatellites: 10,
+      headingDeg: 180,
+      speedMps: 0.4,
+      timestamp: BASE_TS + 3_000,
+      ageMs: 100,
+    },
+    BASE_TS + 3_000,
+  )
+  pipe = s3.state
+  assert.equal(s3.emitted, true)
+  assert.equal(s3.reason, 'gnss_upgrade_snap')
+  assert.equal(pipe.divergence.hasConflict, true)
+  assert.equal(pipe.divergence.resolvedBy, 'gnss_verified')
+  assert.equal(pipe.filteredFix?.lat, TRUE_LAT)
+
+  // Subsequent stale/wrong FUSED fix 610m away must now be blocked cleanly (`divergence_unverified_rejected`)
+  const s4 = stepLocationPipeline(
+    pipe,
+    {
+      lat: OFFSET_600M_LAT,
+      lng: OFFSET_600M_LNG,
+      accuracyM: 11,
+      provider: 'fused',
+      source: 'FUSED',
+      usedSatellites: null,
+      headingDeg: null,
+      speedMps: null,
+      timestamp: BASE_TS + 4_500,
+      ageMs: 100,
+    },
+    BASE_TS + 4_500,
+  )
+  assert.equal(s4.emitted, false)
+  assert.equal(s4.reason, 'divergence_unverified_rejected')
+  assert.equal(s4.state.filteredFix?.lat, TRUE_LAT)
 })

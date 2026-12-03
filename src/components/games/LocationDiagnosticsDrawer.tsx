@@ -8,7 +8,7 @@ import {
   type GpsPermissionState,
 } from '../../lib/games/geolocation'
 import { classifyLocationQuality, resolveLocationSource } from '../../lib/games/locationContract'
-import { formatHonestAccuracyLabel } from '../../lib/games/qualityEngine'
+import { formatHonestAccuracyLabel, type SourceDivergenceReport } from '../../lib/games/qualityEngine'
 import { haversineMeters } from '../../lib/games/registry'
 import type { ImuReading } from '../../lib/games/inertialPdr'
 
@@ -34,6 +34,7 @@ type Props = {
   rawBySource: Partial<Record<string, GpsFix>>
   filteredFix: GpsFix | null
   pdrFix: GpsFix | null
+  divergence?: SourceDivergenceReport | null
   serverSelfCoord: { lat: number | null; lng: number | null; accuracyM: number | null; source?: string | null; quality?: string | null; updatedAt: string | null } | null
   imuMeta: Pick<ImuReading, 'elevationDeltaM' | 'lightLux' | 'inPocket'>
   syncTelemetry: SyncTelemetryStats
@@ -66,6 +67,7 @@ export default function LocationDiagnosticsDrawer({
   rawBySource,
   filteredFix,
   pdrFix,
+  divergence = null,
   serverSelfCoord,
   imuMeta,
   syncTelemetry,
@@ -161,6 +163,7 @@ export default function LocationDiagnosticsDrawer({
           }
         : null,
       rawSources: sources,
+      divergence,
       serverDeltaM,
       realtimeStatus,
       isOnline,
@@ -315,9 +318,10 @@ export default function LocationDiagnosticsDrawer({
             </div>
           )}
 
-          {(gpsError || syncTelemetry.lastWarning || syncTelemetry.lastError) && (
+          {(divergence?.hasConflict || gpsError || syncTelemetry.lastWarning || syncTelemetry.lastError) && (
             <div className="games-diag-alert">
-              {gpsError || syncTelemetry.lastError || syncTelemetry.lastWarning}
+              {divergence?.hasConflict && divergence.message ? `${divergence.message} ` : ''}
+              {gpsError || syncTelemetry.lastError || syncTelemetry.lastWarning || ''}
             </div>
           )}
 

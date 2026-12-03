@@ -14,7 +14,11 @@
 import { Capacitor } from '@capacitor/core'
 import { Geolocation } from '@capacitor/geolocation'
 import type { LocationQuality } from './locationContract'
-import { createGpsKalmanFilter, stepGpsKalmanFilter } from './telemetryEngine'
+import {
+  createLocationPipelineState,
+  stepLocationPipeline,
+  type LocationPipelineState,
+} from './telemetryEngine'
 
 export type GpsProviderTag = 'gps' | 'fused' | 'network' | 'web'
 
@@ -111,7 +115,7 @@ type RawNativeEventDetail = Partial<GpsFix> & {
 }
 
 const MAX_ACCEPTABLE_AGE_MS = 20_000
-const WARMUP_MS_MAX = 3_600
+const GNSS_WAIT_GRACE_MS = 2_800
 
 function getNativeBridge(): CampusGpsBridgeApi | undefined {
   if (typeof window === 'undefined') return undefined
@@ -423,18 +427,94 @@ function normalizeWebPosition(pos: GeolocationPosition): GpsFix {
   }
 }
 
-function isConfirmedHighQualityFix(fix: GpsFix): boolean {
+export type GpsSubscriberCallbacks = {
+  onFix: (fix: GpsFix) => void
+  onError?: (message: string) => void
+  onRawFix?: (rawFix: GpsFix) => void
+  onPipelineState?: (state: LocationPipelineState) => void
+}
+
+export type GpsHubAdapter = {
+  start: (handlers: { emitRaw: (raw: GpsFix) => void; emitError: (msg: string) => void }) => () => void
+  pingSingleFix?: () => void
+}
+
+export function createGpsSubscriptionHub(adapter: GpsHubAdapter) {
+  let nextId = 1
+  const subscribers = new Map<number, GpsSubscriberCallbacks>()
+  let pipeline = createLocationPipelineState()
+  let adapterStop: (() => void) | null = null
+
+  const emitRaw = (raw: GpsFix) => {
+    for (const sub of subscribers.values()) {
+      sub.onRawFix?.(raw)
+    }
+    const step = stepLocationPipeline(pipeline, raw, raw.receivedAt ?? Date.now())
+    pipeline = step.state
+    for (const sub of subscribers.values()) {
+      sub.onPipelineState?.(pipeline)
+    }
+    if (step.emitted && step.fix) {
+      for (const sub of subscribers.values()) {
+        sub.onFix(step.fix)
+      }
+    }
+  }
+
+  const emitError = (msg: string) => {
+    for (const sub of subscribers.values()) {
+      sub.onError?.(msg)
+    }
+  }
+
+  return {
+    subscribe(callbacks: GpsSubscriberCallbacks): () => void {
+      const id = nextId++
+      subscribers.set(id, callbacks)
+      if (subscribers.size === 1) {
+        pipeline = createLocationPipelineState()
+        adapterStop = adapter.start({ emitRaw, emitError })
+      } else if (pipeline.filteredFix) {
+        // Late subscriber (e.g., Snap-to-GPS or Diag probe) gets immediate cached snapshot
+        // without waiting or tearing down existing match stream
+        callbacks.onPipelineState?.(pipeline)
+      }
+      let unsubscribed = false
+      return () => {
+        if (unsubscribed) return
+        unsubscribed = true
+        subscribers.delete(id)
+        if (subscribers.size === 0) {
+          const stopFn = adapterStop
+          adapterStop = null
+          pipeline = createLocationPipelineState()
+          stopFn?.()
+        }
+      }
+    },
+    pingSingleFix() {
+      adapter.pingSingleFix?.()
+    },
+    getSubscriberCount() {
+      return subscribers.size
+    },
+    getPipelineState() {
+      return pipeline
+    },
+  }
+}
+
+function isConfirmedGnssFix(fix: GpsFix): boolean {
   if (fix.isMock || fix.coarseOnly) return false
   if ((fix.ageMs ?? 0) > 8_000) return false
-  if (fix.provider === 'gps') {
-    return (fix.usedSatellites ?? 0) >= 4 && fix.accuracyM <= 18
-  }
-  if (fix.provider === 'fused') {
-    return fix.accuracyM <= 12 && (fix.usedSatellites ?? 0) >= 4
-  }
-  if (fix.provider === 'web') {
-    return fix.accuracyM <= 20
-  }
+  return fix.provider === 'gps' && (fix.usedSatellites ?? 0) >= 4 && fix.accuracyM <= 18
+}
+
+function isReasonableWarmFallback(fix: GpsFix): boolean {
+  if (fix.isMock || fix.coarseOnly) return false
+  if ((fix.ageMs ?? 0) > 10_000) return false
+  if (fix.provider === 'fused') return fix.accuracyM <= 18
+  if (fix.provider === 'web') return fix.accuracyM <= 25
   return false
 }
 
@@ -445,7 +525,7 @@ function rankProbeCandidate(candidate: GpsFix, currentBest: GpsFix): boolean {
   if (candStale && !bestStale) return false
 
   if (candidate.provider === 'gps' && currentBest.provider !== 'gps') {
-    if (candidate.accuracyM <= Math.max(40, currentBest.accuracyM * 1.4)) return true
+    if ((candidate.usedSatellites ?? 0) >= 4 && candidate.accuracyM <= 35) return true
   }
   if (candidate.provider !== 'network' && currentBest.provider === 'network') {
     return true
@@ -453,145 +533,238 @@ function rankProbeCandidate(candidate: GpsFix, currentBest: GpsFix): boolean {
   return candidate.accuracyM < currentBest.accuracyM
 }
 
-async function singleGpsProbe(timeoutMs: number): Promise<GpsFix> {
-  if (Capacitor.isNativePlatform()) {
-    const bridge = getNativeBridge()
-    if (bridge?.isSupported?.() && bridge.requestSingleHighAccuracyFix) {
-      return await new Promise<GpsFix>((resolve, reject) => {
-        let settled = false
-        let bestSoFar: GpsFix | null = null
-        let stopWatch: (() => void) | null = null
+function createPlatformHubAdapter(): GpsHubAdapter {
+  return {
+    start({ emitRaw, emitError }) {
+      let active = true
+      let nativeWatchId: string | null = null
+      let webWatchId: number | null = null
 
-        const finish = (fix: GpsFix | null, errMsg?: string) => {
-          if (settled) return
-          settled = true
-          window.clearTimeout(timer)
-          stopWatch?.()
-          if (fix) resolve(fix)
-          else reject(new Error(errMsg || 'Timed out waiting for Android location fix.'))
+      if (Capacitor.isNativePlatform()) {
+        const gpsBridge = getNativeBridge()
+        const onNativeGpsEvent = (ev: Event) => {
+          if (!active) return
+          const normalized = normalizeNativeBridgeFix((ev as CustomEvent<RawNativeEventDetail>).detail ?? {})
+          if (normalized) emitRaw(normalized)
         }
 
-        const timer = window.setTimeout(() => {
-          if (bestSoFar) {
-            finish(bestSoFar)
-            return
+        if (gpsBridge?.start && gpsBridge.isSupported?.()) {
+          window.addEventListener('campus:native-gps', onNativeGpsEvent)
+          try {
+            gpsBridge.start()
+          } catch {
+            window.removeEventListener('campus:native-gps', onNativeGpsEvent)
           }
-          // Last-resort Capacitor fallback if native bridge did not emit before deadline
-          void Geolocation.getCurrentPosition({
-            enableHighAccuracy: true,
-            timeout: Math.min(3500, timeoutMs),
-            maximumAge: 0,
-          })
-            .then(pos => {
-              const c = pos.coords as NativeCoords
-              const acc = c.accuracy ?? 45
-              finish({
-                lat: c.latitude,
-                lng: c.longitude,
-                accuracyM: acc,
-                altitudeM: c.altitude ?? null,
-                verticalAccuracyM: c.altitudeAccuracy ?? null,
-                headingDeg: resolveHeading(c),
-                speedMps: c.speed ?? null,
-                provider: acc <= 40 ? 'fused' : 'network',
-                source: acc <= 40 ? 'FUSED' : 'NETWORK',
-                timestamp: pos.timestamp || Date.now(),
-                receivedAt: Date.now(),
-                ageMs: pos.timestamp ? Math.max(0, Date.now() - pos.timestamp) : 0,
-              })
-            })
-            .catch(e => finish(null, formatGeolocationError(e)))
-        }, timeoutMs)
+          return () => {
+            active = false
+            window.removeEventListener('campus:native-gps', onNativeGpsEvent)
+            try {
+              gpsBridge.stop?.()
+            } catch {
+              // Ignore teardown errors
+            }
+          }
+        }
 
-        stopWatch = watchGpsPosition(
-          fix => {
-            if (!bestSoFar || rankProbeCandidate(fix, bestSoFar)) {
-              bestSoFar = fix
-            }
-            if (isConfirmedHighQualityFix(fix)) {
-              finish(fix)
-            }
+        void Geolocation.watchPosition(
+          {
+            enableHighAccuracy: true,
+            timeout: 10000,
+            maximumAge: 0,
+            interval: 1000,
+            minimumUpdateInterval: 500,
+            enableLocationFallback: true,
           },
-          msg => {
-            if (!bestSoFar) finish(null, msg)
+          (pos, err) => {
+            if (!active) return
+            if (err) {
+              emitError(err.message || 'GPS signal lost — keep device Location ON.')
+              return
+            }
+            if (!pos) return
+            const c = pos.coords as NativeCoords
+            const acc = c.accuracy ?? 35
+            const ts = pos.timestamp || Date.now()
+            emitRaw({
+              lat: c.latitude,
+              lng: c.longitude,
+              accuracyM: acc,
+              altitudeM: c.altitude ?? null,
+              verticalAccuracyM: c.altitudeAccuracy ?? null,
+              headingDeg: resolveHeading(c),
+              speedMps: c.speed ?? null,
+              provider: acc <= 35 ? 'fused' : 'network',
+              source: acc <= 35 ? 'FUSED' : 'NETWORK',
+              timestamp: ts,
+              receivedAt: Date.now(),
+              ageMs: Math.max(0, Date.now() - ts),
+            })
           },
         )
-        try {
-          bridge.requestSingleHighAccuracyFix?.()
-        } catch {
-          // watchGpsPosition listener remains active
+          .then(id => {
+            if (!active) {
+              void Geolocation.clearWatch({ id })
+            } else {
+              nativeWatchId = id
+            }
+          })
+          .catch(err => {
+            if (active) {
+              emitError(err instanceof Error ? err.message : 'GPS watch failed.')
+            }
+          })
+
+        return () => {
+          active = false
+          if (nativeWatchId) void Geolocation.clearWatch({ id: nativeWatchId })
         }
-      })
-    }
+      }
 
-    const pos = await Geolocation.getCurrentPosition({
-      enableHighAccuracy: true,
-      timeout: timeoutMs,
-      maximumAge: 0,
-    })
-    const c = pos.coords as NativeCoords
-    const acc = c.accuracy ?? 35
-    const ts = pos.timestamp || Date.now()
-    return {
-      lat: c.latitude,
-      lng: c.longitude,
-      accuracyM: acc,
-      altitudeM: c.altitude ?? null,
-      verticalAccuracyM: c.altitudeAccuracy ?? null,
-      headingDeg: resolveHeading(c),
-      speedMps: c.speed ?? null,
-      provider: acc <= 35 ? 'fused' : 'network',
-      source: acc <= 35 ? 'FUSED' : 'NETWORK',
-      timestamp: ts,
-      receivedAt: Date.now(),
-      ageMs: Math.max(0, Date.now() - ts),
-    }
-  }
+      if (!isWebSecureContext()) {
+        emitError('Browser location requires an HTTPS connection.')
+        return () => {
+          active = false
+        }
+      }
 
-  if (!isWebSecureContext()) {
-    throw new Error('Location requires an HTTPS connection.')
+      if (isWebGeolocationSupported()) {
+        webWatchId = navigator.geolocation.watchPosition(
+          pos => {
+            if (active) emitRaw(normalizeWebPosition(pos))
+          },
+          err => {
+            if (active) emitError(formatGeolocationError(err))
+          },
+          { enableHighAccuracy: true, timeout: 12000, maximumAge: 0 },
+        )
+      } else {
+        emitError('GPS location is unavailable on this browser.')
+      }
+
+      return () => {
+        active = false
+        if (webWatchId !== null && isWebGeolocationSupported()) {
+          navigator.geolocation.clearWatch(webWatchId)
+        }
+      }
+    },
+    pingSingleFix() {
+      if (Capacitor.isNativePlatform()) {
+        try {
+          getNativeBridge()?.requestSingleHighAccuracyFix?.()
+        } catch {
+          // Non-fatal probe ping
+        }
+      }
+    },
   }
-  if (!isWebGeolocationSupported()) {
-    throw new Error('GPS location is not supported on this browser.')
-  }
-  return await new Promise<GpsFix>((resolve, reject) => {
-    navigator.geolocation.getCurrentPosition(
-      pos => resolve(normalizeWebPosition(pos)),
-      err => reject(new Error(formatGeolocationError(err))),
-      { enableHighAccuracy: true, timeout: timeoutMs, maximumAge: 0 },
-    )
-  })
+}
+
+const sharedWatchHub = createGpsSubscriptionHub(createPlatformHubAdapter())
+
+export function getActiveGpsSubscriberCount(): number {
+  return sharedWatchHub.getSubscriberCount()
 }
 
 /**
- * Acquires the most trustworthy available coordinate without locking onto stale
- * cached fixes or falsely returning early on unverified Wi-Fi/router BSSID claims.
+ * Single contention-free location probe via the ref-counted `sharedWatchHub`:
+ * - NEVER stops or disrupts an already active live-match subscription.
+ * - Never returns early on an unverified FUSED fix before giving hardware GNSS a 2.8s window to lock.
  */
 export async function getCurrentGpsFix(timeoutMs = 10000): Promise<GpsFix> {
-  const first = await singleGpsProbe(timeoutMs)
-  if (isConfirmedHighQualityFix(first)) return first
+  if (!Capacitor.isNativePlatform()) {
+    if (!isWebSecureContext()) {
+      throw new Error('Location requires an HTTPS connection.')
+    }
+    if (!isWebGeolocationSupported()) {
+      throw new Error('GPS location is unavailable on this browser.')
+    }
+  }
 
-  return await new Promise<GpsFix>(resolve => {
-    let best = first
-    const warmupMs = Math.min(WARMUP_MS_MAX, Math.max(1500, Math.round(timeoutMs * 0.36)))
-    const deadline = window.setTimeout(() => {
-      stop()
-      resolve(best)
-    }, warmupMs)
+  return await new Promise<GpsFix>((resolve, reject) => {
+    let settled = false
+    let bestSoFar: GpsFix | null = null
+    let lastError: string | null = null
+    let graceTimer: number | null = null
 
-    const stop = watchGpsPosition(
-      fix => {
-        if (rankProbeCandidate(fix, best)) {
-          best = fix
-        }
-        if (isConfirmedHighQualityFix(best)) {
-          window.clearTimeout(deadline)
-          stop()
-          resolve(best)
+    const finish = (fix: GpsFix | null, errMsg?: string) => {
+      if (settled) return
+      settled = true
+      window.clearTimeout(hardTimer)
+      if (graceTimer !== null) window.clearTimeout(graceTimer)
+      unsubscribe()
+      if (fix) resolve(fix)
+      else reject(new Error(errMsg || lastError || 'Timed out waiting for location fix.'))
+    }
+
+    const hardTimer = window.setTimeout(() => {
+      if (bestSoFar) {
+        finish(bestSoFar)
+        return
+      }
+      if (Capacitor.isNativePlatform()) {
+        void Geolocation.getCurrentPosition({
+          enableHighAccuracy: true,
+          timeout: 3000,
+          maximumAge: 0,
+        })
+          .then(pos => {
+            const c = pos.coords as NativeCoords
+            const acc = c.accuracy ?? 45
+            const ts = pos.timestamp || Date.now()
+            finish({
+              lat: c.latitude,
+              lng: c.longitude,
+              accuracyM: acc,
+              altitudeM: c.altitude ?? null,
+              verticalAccuracyM: c.altitudeAccuracy ?? null,
+              headingDeg: resolveHeading(c),
+              speedMps: c.speed ?? null,
+              provider: acc <= 40 ? 'fused' : 'network',
+              source: acc <= 40 ? 'FUSED' : 'NETWORK',
+              timestamp: ts,
+              receivedAt: Date.now(),
+              ageMs: Math.max(0, Date.now() - ts),
+            })
+          })
+          .catch(e => finish(null, formatGeolocationError(e)))
+      } else {
+        navigator.geolocation.getCurrentPosition(
+          pos => finish(normalizeWebPosition(pos)),
+          err => finish(null, formatGeolocationError(err)),
+          { enableHighAccuracy: true, timeout: 3500, maximumAge: 0 },
+        )
+      }
+    }, timeoutMs)
+
+    const onCandidate = (fix: GpsFix) => {
+      if (fix.isMock) return
+      if (!bestSoFar || rankProbeCandidate(fix, bestSoFar)) {
+        bestSoFar = fix
+      }
+      if (isConfirmedGnssFix(fix)) {
+        finish(fix)
+        return
+      }
+      if (graceTimer === null && isReasonableWarmFallback(fix)) {
+        graceTimer = window.setTimeout(() => {
+          finish(bestSoFar)
+        }, Math.min(GNSS_WAIT_GRACE_MS, Math.max(800, timeoutMs - 500)))
+      }
+    }
+
+    const unsubscribe = sharedWatchHub.subscribe({
+      onFix: onCandidate,
+      onRawFix: onCandidate,
+      onError: msg => {
+        lastError = msg
+        if (!Capacitor.isNativePlatform() && msg.toLowerCase().includes('denied')) {
+          finish(null, msg)
         }
       },
-      () => undefined,
-    )
+    })
+
+    sharedWatchHub.pingSingleFix()
   })
 }
 
@@ -599,128 +772,12 @@ export function watchGpsPosition(
   onFix: (fix: GpsFix) => void,
   onError: (message: string) => void,
   onRawFix?: (rawFix: GpsFix) => void,
+  onPipelineState?: (state: LocationPipelineState) => void,
 ): () => void {
-  let active = true
-  let nativeWatchId: string | null = null
-  let webWatchId: number | null = null
-  const kalman = createGpsKalmanFilter()
-
-  const ingest = (raw: GpsFix) => {
-    if (!active) return
-    onRawFix?.(raw)
-    const step = stepGpsKalmanFilter(kalman.state, raw)
-    kalman.state = step.state
-    if (!step.emitted) return
-    onFix(step.fix)
-  }
-
-  if (Capacitor.isNativePlatform()) {
-    const gpsBridge = getNativeBridge()
-    const onNativeGpsEvent = (ev: Event) => {
-      const normalized = normalizeNativeBridgeFix((ev as CustomEvent<RawNativeEventDetail>).detail ?? {})
-      if (normalized) ingest(normalized)
-    }
-
-    if (gpsBridge?.start && gpsBridge.isSupported?.()) {
-      // Single coordinated Android stream (`CampusGpsBridge`): Play Services Fused +
-      // direct `GPS_PROVIDER` + `GnssStatus`. Do NOT run Capacitor watchPosition alongside it.
-      window.addEventListener('campus:native-gps', onNativeGpsEvent)
-      try {
-        gpsBridge.start()
-      } catch {
-        window.removeEventListener('campus:native-gps', onNativeGpsEvent)
-      }
-      return () => {
-        active = false
-        window.removeEventListener('campus:native-gps', onNativeGpsEvent)
-        try {
-          gpsBridge.stop?.()
-        } catch {
-          // Ignore teardown errors
-        }
-      }
-    }
-
-    // Non-Android / fallback native runtime (e.g. iOS Capacitor)
-    void Geolocation.watchPosition(
-      {
-        enableHighAccuracy: true,
-        timeout: 10000,
-        maximumAge: 0,
-        interval: 1000,
-        minimumUpdateInterval: 500,
-        enableLocationFallback: true,
-      },
-      (pos, err) => {
-        if (!active) return
-        if (err) {
-          onError(err.message || 'GPS signal lost — keep device Location ON.')
-          return
-        }
-        if (!pos) return
-        const c = pos.coords as NativeCoords
-        const acc = c.accuracy ?? 35
-        const ts = pos.timestamp || Date.now()
-        ingest({
-          lat: c.latitude,
-          lng: c.longitude,
-          accuracyM: acc,
-          altitudeM: c.altitude ?? null,
-          verticalAccuracyM: c.altitudeAccuracy ?? null,
-          headingDeg: resolveHeading(c),
-          speedMps: c.speed ?? null,
-          provider: acc <= 35 ? 'fused' : 'network',
-          source: acc <= 35 ? 'FUSED' : 'NETWORK',
-          timestamp: ts,
-          receivedAt: Date.now(),
-          ageMs: Math.max(0, Date.now() - ts),
-        })
-      },
-    )
-      .then(id => {
-        if (!active) {
-          void Geolocation.clearWatch({ id })
-        } else {
-          nativeWatchId = id
-        }
-      })
-      .catch(err => {
-        if (active) {
-          onError(err instanceof Error ? err.message : 'GPS watch failed.')
-        }
-      })
-
-    return () => {
-      active = false
-      if (nativeWatchId) void Geolocation.clearWatch({ id: nativeWatchId })
-    }
-  }
-
-  if (!isWebSecureContext()) {
-    onError('Browser location requires an HTTPS connection.')
-    return () => {
-      active = false
-    }
-  }
-
-  if (isWebGeolocationSupported()) {
-    webWatchId = navigator.geolocation.watchPosition(
-      pos => {
-        ingest(normalizeWebPosition(pos))
-      },
-      err => {
-        if (active) onError(formatGeolocationError(err))
-      },
-      { enableHighAccuracy: true, timeout: 12000, maximumAge: 0 },
-    )
-  } else {
-    onError('GPS location is unavailable on this browser.')
-  }
-
-  return () => {
-    active = false
-    if (webWatchId !== null && isWebGeolocationSupported()) {
-      navigator.geolocation.clearWatch(webWatchId)
-    }
-  }
+  return sharedWatchHub.subscribe({
+    onFix,
+    onError,
+    onRawFix,
+    onPipelineState,
+  })
 }

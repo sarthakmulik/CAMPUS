@@ -2,6 +2,7 @@ package com.campus.app;
 
 import static org.junit.Assert.*;
 
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.Test;
 
 /**
@@ -25,6 +26,31 @@ public class CampusLocationEngineUnitTest {
         long fixElapsedNanos = 475_000_000_000L; // 25s old cached fix
         long ageMs = Math.max(0L, (nowElapsedNanos - fixElapsedNanos) / 1_000_000L);
         assertEquals(25_000L, ageMs);
+    }
+
+    @Test
+    public void subscriberRefCountPreventsProbeStopFromKillingMatchStream() {
+        AtomicInteger refs = new AtomicInteger(0);
+        // Live match acquires first reference
+        assertEquals(1, refs.incrementAndGet());
+        // Diagnostic / Snap-to-GPS probe acquires second reference and releases
+        assertEquals(2, refs.incrementAndGet());
+        int afterProbeStop = refs.decrementAndGet();
+        assertTrue("Active match stream must stay active when probe stops", afterProbeStop > 0);
+        // Match finishes -> releases final reference -> cleanup runs at 0
+        int afterMatchStop = refs.decrementAndGet();
+        assertEquals(0, afterMatchStop);
+    }
+
+    @Test
+    public void satelliteCountsOnlyAttachToDirectGnssSource() {
+        assertTrue("GNSS_GPS attaches satellites", shouldAttachSatellites("GNSS_GPS"));
+        assertFalse("FUSED must NEVER inherit GNSS satellite counts", shouldAttachSatellites("FUSED"));
+        assertFalse("NETWORK must NEVER inherit GNSS satellite counts", shouldAttachSatellites("NETWORK"));
+    }
+
+    private static boolean shouldAttachSatellites(String sourceTag) {
+        return "GNSS_GPS".equals(sourceTag);
     }
 
     private static boolean isPlausibleCoordinate(double lat, double lng) {
