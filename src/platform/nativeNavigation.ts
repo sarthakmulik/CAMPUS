@@ -131,7 +131,7 @@ const ID_PATTERNS: Record<string, RegExp> = {
   event: /^[a-z0-9-]+$/i,
   community: /^[a-z0-9-]+$/i,
   listing: /^[a-z0-9-]+$/i,
-  game: /^[a-z0-9-]{4,36}$/i,
+  game: /^(?:td\/[a-z0-9]{7}|td-invite\/[0-9a-f-]{32,36}|[a-z0-9-]{4,36})$/i,
 }
 
 const HASH_PREFIX: Record<string, string> = {

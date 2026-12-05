@@ -41,14 +41,17 @@ error the member sees.
 |---|---|---|---|---|
 | Schema capabilities (`probeCaps`) | localStorage | 30 min | 30 days | device |
 | Own profile (name, avatar, role, college) | localStorage | instant paint | 30 days | user id |
+| Profile screen (row + counters) | IndexedDB | instant paint | 7 days | viewer id |
+| Profile grids (`post` / `reel`) | IndexedDB | instant paint | 7 days | viewer id |
 | Public feed (50 posts) | IndexedDB | 90 s | 7 days | user id |
 | Feed pages (offset > 0) | IndexedDB | 2 min | 24 h | user id |
+| Chat inbox | IndexedDB | instant paint | until replaced | user id |
+| Chat thread (first page, 80 rows) | IndexedDB | instant paint | until replaced | user id |
 | Colleges / topics / clubs | IndexedDB | 6 h | 30 days | public |
 | Communities list | IndexedDB | 3 min | 24 h | user id |
 | Events list | IndexedDB | 2 min | 24 h | user id |
 | Private `media` images | CacheStorage | 21 days | LRU, 72 MB / 260 files | object path |
 | Avatars / public bucket | WebView HTTP cache | server headers | — | URL |
-| Notifications, votes, quiz answers, chat | **not cached** | always network | — | — |
 
 Why the split:
 
@@ -59,9 +62,15 @@ Why the split:
   window avoids a redundant request when switching tabs.
 - **Per-user lists** (communities, events) include membership/registration
   flags. They are scoped to the signed-in id and short-lived.
+- **Profiles** are cached under the **viewer's** id, not `public`: member
+  profiles are hidden from visitors by RLS, and a shared phone must not hand
+  one account's cached profile to the next.
+- **Chats follow different rules** (section 8): cached rows paint first, the
+  network always follows, and realtime always wins. A cache can never delay or
+  replace a message that has already arrived.
 - **Security-sensitive reads** are never cached: notifications, poll votes,
-  quiz scoring, chat messages, moderation state. A stale notification badge or
-  a forged quiz result is not a performance trade we make.
+  quiz scoring, moderation state. A stale notification badge or a forged quiz
+  result is not a performance trade we make.
 
 ---
 
@@ -163,19 +172,57 @@ post the new account is not allowed to see.
 
 ---
 
-## 8. Verifying on a device
+## 8. Profile and Chats
+
+Both screens used to show a skeleton on every visit, because their state lived
+only in the component. They now paint from the device first.
+
+**Profile** (`Profile.tsx`, `db.peekProfileView` / `fetchProfileView`):
+
+1. your own row comes from `AuthProvider` on the first frame;
+2. otherwise `peekProfileView` (memory) and `readProfileView` (IndexedDB) paint
+   the row, counters and grid;
+3. `fetchProfileView` always follows and replaces them.
+
+A switch to a *different* cold profile still shows the skeleton — stale content
+for the wrong member would be worse than a loader. An error never replaces a
+painted profile.
+
+**Chats** (`Chats.tsx`, `peekChatInbox` / `peekChatThread`):
+
+1. the inbox paints from cache, then `list_conversations` replaces it;
+2. opening a thread paints the cached page immediately, then the server page is
+   **always** fetched;
+3. cached thread rows only fill gaps (`fillThreadRows`); server rows win
+   (`mergeThreadRows`); rows that arrived by realtime are never dropped;
+4. both lists are written through 400 ms after they change, so sends, unsends,
+   edits, reactions and deletions land in the cached copy too.
+
+Writes keep the caches honest: posting prepends to the cached feed, deleting
+removes the row, likes/edits patch it, profile grids are invalidated, and
+joining/leaving a community or RSVPing clears the affected `communities:` /
+`events:` prefixes.
+
+---
+
+## 9. Verifying on a device
 
 1. Install the APK, sign in, scroll the feed once.
 2. Force-stop the app and reopen it. The feed should appear before the network
    indicator settles, and feed images should render from cache (blob URLs).
 3. Chrome remote debugging (`chrome://inspect`) → **Application**:
    - `IndexedDB → campus-cache → entries` contains `v1:<uid>:feed:public:50`,
-     `dir:*`, `feed:page:*`.
+     `dir:*`, `feed:page:*`, `v1:<uid>:profile:view:<id>`,
+     `v1:<uid>:profile:posts:*`, `v1:<uid>:chat:inbox`,
+     `v1:<uid>:chat:thread:<conversation>`.
    - `Cache Storage → campus-media-v1` contains one entry per viewed image.
    - `Local Storage` contains `campus.caps.v1`,
-     `campus.profile.v1.<uid>`, `campus.media.index.v1`.
+     `campus.profile.v1.<uid>`, `campus.media.index.v1`,
+     `campus.chat.threads.v1`.
 4. Switch to Chats/My College once: the chunk loads; switch back and forth and
-   the screen should be immediate.
+   the screen should be immediate. In Chats, reopening a conversation must show
+   its messages immediately — and a message sent from a second account must
+   still appear live in the open thread.
 
 ### Clearing
 
@@ -188,20 +235,20 @@ post the new account is not allowed to see.
 
 ---
 
-## 9. What is deliberately not cached
+## 10. What is deliberately not cached
 
 | Surface | Why |
 |---|---|
 | Notifications list / badge | A stale unread count or a missed moderation notice is worse than a request |
 | Poll votes and results | Votes are authoritative server state; a stale tally could show the wrong winner |
 | Pulse quiz answers / scores | Scoring is server-side; caching answers would leak the key and fake results |
-| Chat messages / conversations | Privacy and realtime ordering |
+| Live chat delivery | The inbox and thread first pages are cached for paint speed, but realtime is never cached and always stays authoritative |
 | Moderation and staff queues | Must always reflect the current queue |
 | Drafts | Already device-local (`campus-drafts`), with their own lifecycle |
 
 ---
 
-## 10. Files
+## 11. Files
 
 | File | Responsibility |
 |---|---|

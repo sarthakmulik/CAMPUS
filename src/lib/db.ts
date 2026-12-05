@@ -1952,7 +1952,7 @@ export type ChatAttachment = {
 }
 
 /** The kind of CAMPUS content a message can REFERENCE (never duplicate). */
-export type ChatSharedKind = 'reel' | 'post' | 'profile' | 'listing' | 'event'
+export type ChatSharedKind = 'reel' | 'post' | 'profile' | 'listing' | 'event' | 'td_invite'
 
 export type ChatMessage = {
   id: string
@@ -2562,7 +2562,9 @@ export async function sendChatMessage(
   // screen), keep it current. The open thread is still driven by realtime.
   mergeIntoCachedThread(conversationId, message)
   const preview = message.sharedKind
-    ? `Sent a ${message.sharedKind}`
+    ? (message.sharedKind === 'td_invite'
+        ? 'Sent a Truth or Dare invite'
+        : `Sent a ${message.sharedKind}`)
     : message.attachments.length > 0 && !message.body
       ? ((message.attachments[0].viewOnce || message.attachments[0].view_once)
         ? 'Sent a view-once photo'
@@ -3228,11 +3230,15 @@ export type AllChatsSearchHit = {
   createdAt: string
 }
 
-export async function searchAllChats(query: string, limit = 30): Promise<AllChatsSearchHit[]> {
+export async function searchAllChats(query: string, limit = 30, offset = 0): Promise<AllChatsSearchHit[]> {
   if (!supabase) throw new Error('CAMPUS is not connected.')
   const trimmed = query.trim()
   if (!trimmed) return []
-  const { data, error } = await supabase.rpc('search_all_chats', { p_query: trimmed, p_limit: limit })
+  const { data, error } = await supabase.rpc('search_all_chats', {
+    p_query: trimmed,
+    p_limit: limit,
+    p_offset: offset,
+  })
   if (error) throw new Error(friendlyMessage(error))
   return ((data ?? []) as Array<Record<string, unknown>>).map(row => ({
     messageId: row.message_id as string,

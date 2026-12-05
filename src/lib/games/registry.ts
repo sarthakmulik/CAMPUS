@@ -45,6 +45,18 @@ export const GAME_MANIFEST: Record<string, RegisteredGameMeta> = {
     minAgeRule: 'Single campus block radius',
     highlights: ['Timed lockdown window', 'Proximity audio/haptic sweep'],
   },
+  truth_or_dare: {
+    key: 'truth_or_dare',
+    badge: 'Party Spin Arena',
+    accent: '#ec4899',
+    minAgeRule: '2-12 players · Pass & Play ready now',
+    highlights: [
+      'Realistic spinning emerald bottle on circular table',
+      '5 curated campus decks + Easy / Medium / Hard',
+      'Custom questions with Host approval queue',
+      'No-repeat player fairness & full round summary',
+    ],
+  },
 }
 
 /** Deterministic XP curve: level 1 starts at 0, scales smoothly by 200 * level. */

@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { useOverlayBackGuard } from '../lib/navHistory'
 import {
-  ArrowLeft, Bell, BellOff, Camera, Check, ChevronsDown, CornerUpLeft, Download, Eye, EyeOff, FileText, Heart,
-  MessageCircle, Mic, MoreHorizontal, Paperclip, Pause, Pencil, Play, Plus, Search, Send,
-  Square, Trash2, Users, X,
+  ArrowLeft, BadgeCheck, Bell, BellOff, Camera, Check, ChevronsDown, CornerUpLeft, Download, Eye, EyeOff, FileText, Heart,
+  MessageCircle, Mic, MoreHorizontal, Paperclip, Pause, Pencil, Pin, Play, Plus, Search, Send,
+  Square, Trash2, UserRound, Users, X,
 } from 'lucide-react'
 import { Keyboard } from '@capacitor/keyboard'
 import * as db from '../lib/db'
@@ -24,6 +25,14 @@ import { tapHaptic } from '../platform/haptics'
 import ReportDialog from './ReportDialog'
 import ChatSharedCard from './chat/ChatSharedCard'
 import ChatCameraModal from './chat/ChatCameraModal'
+import { subscribeChatTdInviteUpdates } from '../features/truth-or-dare/api/tdRealtime'
+import {
+  buildHighlightedExcerpt,
+  computeContextMenuPosition,
+  mergeUnifiedPeopleAndGroups,
+  type RectBox,
+  type UnifiedSearchEntity,
+} from '../lib/chatSearch'
 
 type Identity = { id: string; name: string; username: string; initials: string }
 
@@ -90,14 +99,35 @@ export default function Chats({
   const [mobileThread, setMobileThread] = useState(false)
   const [peek, setPeek] = useState<ChatSummary | null>(null)
 
-  /* inbox: filters + search + per-row menus */
+  /* inbox: filters + unified global search + long-press/contextual menus */
   const [filter, setFilter] = useState<ListFilter>('all')
-  const [listQuery, setListQuery] = useState('')
-  const [listMenuId, setListMenuId] = useState<string | null>(null)
+  const [listMenuState, setListMenuState] = useState<{
+    conversationId: string
+    anchorRect: RectBox
+  } | null>(null)
+  const [listMenuPos, setListMenuPos] = useState<{
+    left: number
+    top: number
+    originY: 'top' | 'bottom'
+  } | null>(null)
+  const [pressingRowId, setPressingRowId] = useState<string | null>(null)
+  const [globalQuery, setGlobalQuery] = useState('')
+  const [globalPeopleHits, setGlobalPeopleHits] = useState<UnifiedSearchEntity[] | null>(null)
   const [globalHits, setGlobalHits] = useState<AllChatsSearchHit[] | null>(null)
+  const [globalHasMore, setGlobalHasMore] = useState(false)
+  const [globalLoadingMore, setGlobalLoadingMore] = useState(false)
   const [globalSearching, setGlobalSearching] = useState(false)
   const [globalError, setGlobalError] = useState<string | null>(null)
-  const [globalQuery, setGlobalQuery] = useState('')
+  const searchSeqRef = useRef(0)
+  const threadServerLoadedRef = useRef<string | null>(null)
+  const rowLongPressRef = useRef<{
+    timer: number | null
+    id: string | null
+    x: number
+    y: number
+    moved: boolean
+  }>({ timer: null, id: null, x: 0, y: 0, moved: false })
+  const suppressRowClickIdRef = useRef<string | null>(null)
 
   /* group creation panel */
   const [groupPanel, setGroupPanel] = useState(false)
@@ -217,6 +247,7 @@ export default function Chats({
   useOverlayBackGuard(!!reportTarget, () => setReportTarget(null))
   useOverlayBackGuard(!!forwardFor, () => setForwardFor(null))
   useOverlayBackGuard(detailsOpen, () => setDetailsOpen(false))
+  useOverlayBackGuard(!!listMenuState, () => setListMenuState(null))
   const [members, setMembers] = useState<ConversationMember[]>([])
   const [membersLoading, setMembersLoading] = useState(false)
   const [detailsError, setDetailsError] = useState<string | null>(null)
@@ -256,8 +287,9 @@ export default function Chats({
   /** the live microphone stream — stopped explicitly at every voice reset */
   const micStreamRef = useRef<MediaStream | null>(null)
   /** transient windows announce themselves for the scroll-dismiss listener */
-  const listMenuWrapRef = useRef<HTMLDivElement | null>(null)
   const attachMenuRootRef = useRef<HTMLDivElement | null>(null)
+  const chatListScrollRef = useRef<HTMLDivElement | null>(null)
+  const listMenuRef = useRef<HTMLDivElement | null>(null)
   const voiceSecondsRef = useRef(0)
   const voicePreviewRef = useRef<VoicePreview | null>(null)
   const voiceBusyRef = useRef(false)
@@ -423,6 +455,10 @@ export default function Chats({
     setSearchResults(null)
     setSearchQuery('')
     setGlobalHits(null)
+    setGlobalPeopleHits(null)
+    setGlobalQuery('')
+    setGlobalHasMore(false)
+    setListMenuState(null)
     setPendingAttachments([])
     setReplyTo(null)
     setEditing(null)
@@ -490,6 +526,7 @@ export default function Chats({
       })
       db.writeChatThread(conversationId, nextSnapshot)
       threadHydratedRef.current = conversationId
+      threadServerLoadedRef.current = conversationId
       setHasOlder(rows.length >= 40 && (!cutoff || rows[0].createdAt > cutoff))
       const summary = summary0
       if (summary) {
@@ -566,11 +603,13 @@ export default function Chats({
     voiceTeardownRef.current()
     setOpenId(null)
     setMobileThread(false)
-    setListMenuId(null)
+    setListMenuState(null)
     setActionsFor(null)
     setPickerFor(null)
     setAttachMenuOpen(false)
     setGlobalHits(null)
+    setGlobalPeopleHits(null)
+    setGlobalQuery('')
     setConfirmAsk(null)
     setReportTarget(null)
     setForwardFor(null)
@@ -644,6 +683,9 @@ export default function Chats({
         return [...list, message]
       })
       setHasOlder(current => current || false)
+      if (message.sharedKind === 'td_invite') {
+        void syncOpenThread(openId)
+      }
       if (message.senderId !== identity?.id) {
         // badge zeroes immediately for the visible thread; the server-side
         // last_read_at catches up within ≤2 s (burst-throttled)
@@ -673,6 +715,19 @@ export default function Chats({
       scheduleRefresh()
     }
   }, [openId, identity?.id, scheduleRefresh, syncOpenThread])
+
+  const hasLiveTdInviteInThread = messages.some(
+    m => m.sharedKind === 'td_invite' && m.sharedAvailable,
+  )
+
+  /* Live expiration: flip open Truth or Dare chat invite cards to Expired when
+     the host closes the room, starts the match, or ends the game. */
+  useEffect(() => {
+    if (!openId || !identity?.id || !hasLiveTdInviteInThread) return
+    return subscribeChatTdInviteUpdates(identity.id, () => {
+      void syncOpenThread(openId)
+    })
+  }, [openId, identity?.id, hasLiveTdInviteInThread, syncOpenThread])
 
   /* typing indicators: one broadcast channel while a thread is open */
   useEffect(() => {
@@ -810,17 +865,19 @@ export default function Chats({
   const pendingJumpRef = useRef<string | null>(null)
 
   const jumpToMessage = useCallback(async (messageId: string) => {
-    const targetConv = openId
+    const targetConv = openIdRef.current
     if (!targetConv) return
     setHighlightId(null)
-    // ensure the message is actually loaded — page back until it is
-    if (!messages.some(m => m.id === messageId)) {
-      let oldest = messages[0]
+    // Ensure the target message is loaded — page backwards cleanly through history if older
+    if (!messagesRef.current.some(m => m.id === messageId)) {
+      const cutoff = conversationsRef.current.find(c => c.id === targetConv)?.clearedAt ?? null
+      let oldest = messagesRef.current[0]
       let attempts = 0
-      while (oldest && attempts < 10) {
+      while (oldest && attempts < 25) {
         attempts += 1
-        const older = await db.fetchChatMessages(targetConv, oldest.createdAt, 40).catch(() => [])
+        let older = await db.fetchChatMessages(targetConv, oldest.createdAt, 100).catch(() => [])
         if (openIdRef.current !== targetConv) return
+        if (cutoff) older = older.filter(m => m.createdAt > cutoff)
         if (!older.length) break
         oldest = older[0]
         setMessages(list => {
@@ -829,36 +886,126 @@ export default function Chats({
           fresh.forEach(m => seenIds.current.add(m.id))
           return [...fresh, ...list]
         })
-        if (older.some(m => m.id === messageId)) break
+        if (older.some(m => m.id === messageId)) {
+          setHasOlder(older.length >= 100)
+          break
+        }
+        if (older.length < 100) {
+          setHasOlder(false)
+          break
+        }
       }
     }
     if (openIdRef.current !== targetConv) return
-    // the BubbleRow scrolls itself into view when it sees its id highlighted
-    setHighlightId(messageId)
-    window.setTimeout(() => setHighlightId(current => current === messageId ? null : current), 2600)
-  }, [messages, openId])
+    // Wait one frame so newly prepended BubbleRow mounts before smooth-scrolling into view
+    window.requestAnimationFrame(() => {
+      if (openIdRef.current !== targetConv) return
+      setHighlightId(messageId)
+      window.setTimeout(() => setHighlightId(current => current === messageId ? null : current), 2600)
+    })
+  }, [])
 
-  /* a search hit that opened a NEW conversation jumps once its messages land */
+  /* a search hit that opened a NEW conversation jumps once server history is hydrated */
   useEffect(() => {
     const target = pendingJumpRef.current
-    if (!target || loadingThread || messages.length === 0) return
+    if (!target || !openId || loadingThread || threadServerLoadedRef.current !== openId) return
     pendingJumpRef.current = null
     void jumpToMessage(target)
-  }, [loadingThread, messages.length, jumpToMessage])
+  }, [openId, loadingThread, messages.length, jumpToMessage])
 
-  /* global (across chats) message search */
+  /* unified global chat search: People & Groups (Priority 1) + Global Messages (Priority 2) */
   useEffect(() => {
     const raw = globalQuery.trim()
-    if (raw.length < 2) { setGlobalHits(null); setGlobalSearching(false); setGlobalError(null); return }
+    const seq = ++searchSeqRef.current
+    if (!raw) {
+      setGlobalPeopleHits(null)
+      setGlobalHits(null)
+      setGlobalHasMore(false)
+      setGlobalSearching(false)
+      setGlobalError(null)
+      return
+    }
+
+    // Fast instant local match for People & Groups so UI responds immediately
+    const instantLocal = mergeUnifiedPeopleAndGroups(raw, conversationsRef.current, [])
+    setGlobalPeopleHits(instantLocal)
+
+    if (raw.length < 2) {
+      setGlobalHits(null)
+      setGlobalHasMore(false)
+      setGlobalSearching(false)
+      setGlobalError(null)
+      return
+    }
+
     setGlobalSearching(true)
+    setGlobalError(null)
     const timer = window.setTimeout(() => {
-      db.searchAllChats(raw, 30)
-        .then(rows => setGlobalHits(rows))
-        .catch(error => { setGlobalError(db.friendlyMessage(error)); setGlobalHits(null) })
-        .finally(() => setGlobalSearching(false))
-    }, 320)
+      void Promise.all([
+        db.searchMembers(raw, 15).catch(() => []),
+        db.searchAllChats(raw, 25, 0),
+      ])
+        .then(([membersRows, msgRows]) => {
+          if (searchSeqRef.current !== seq) return
+          setGlobalPeopleHits(mergeUnifiedPeopleAndGroups(raw, conversationsRef.current, membersRows))
+          setGlobalHits(msgRows)
+          setGlobalHasMore(msgRows.length >= 25)
+        })
+        .catch(error => {
+          if (searchSeqRef.current !== seq) return
+          setGlobalError(db.friendlyMessage(error))
+          setGlobalHits([])
+          setGlobalHasMore(false)
+        })
+        .finally(() => {
+          if (searchSeqRef.current === seq) setGlobalSearching(false)
+        })
+    }, 240)
     return () => window.clearTimeout(timer)
   }, [globalQuery])
+
+  const loadMoreGlobalMessages = useCallback(async () => {
+    const raw = globalQuery.trim()
+    if (!raw || raw.length < 2 || globalLoadingMore || !globalHits) return
+    const seq = searchSeqRef.current
+    setGlobalLoadingMore(true)
+    try {
+      const nextRows = await db.searchAllChats(raw, 25, globalHits.length)
+      if (searchSeqRef.current !== seq) return
+      setGlobalHits(cur => {
+        if (!cur) return nextRows
+        const seen = new Set(cur.map(h => h.messageId))
+        return [...cur, ...nextRows.filter(h => !seen.has(h.messageId))]
+      })
+      setGlobalHasMore(nextRows.length >= 25)
+    } catch (error) {
+      if (searchSeqRef.current === seq) setGlobalError(db.friendlyMessage(error))
+    } finally {
+      if (searchSeqRef.current === seq) setGlobalLoadingMore(false)
+    }
+  }, [globalQuery, globalLoadingMore, globalHits])
+
+  const openUnifiedEntity = useCallback(async (hit: UnifiedSearchEntity) => {
+    setGlobalQuery('')
+    setGlobalPeopleHits(null)
+    setGlobalHits(null)
+    setGlobalHasMore(false)
+    if (hit.entityType === 'group') {
+      void openConversation(hit.existingConversation.id)
+      return
+    }
+    if (hit.existingConversation) {
+      void openConversation(hit.existingConversation.id)
+      return
+    }
+    try {
+      const convId = await db.openDm(hit.id)
+      void loadConversations()
+      void openConversation(convId)
+    } catch (error) {
+      setListError(db.friendlyMessage(error))
+    }
+  }, [openConversation, loadConversations])
 
   /* in-conversation search */
   const runThreadSearch = useCallback(async () => {
@@ -880,15 +1027,20 @@ export default function Chats({
     }
   }, [openId, searchQuery])
 
-  const applyPrefs = useCallback(async (conversationId: string, action: db.ConversationPrefAction) => {
+  const applyPrefs = useCallback(async (conversationId: string, action: db.ConversationPrefAction | 'mark_read') => {
     setListError(null)
     try {
+      if (action === 'mark_read') {
+        await db.markConversationRead(conversationId, identity?.id)
+        setConversations(list => list.map(c => c.id === conversationId ? { ...c, unread: 0 } : c))
+        return
+      }
       await db.setConversationPrefs(conversationId, action)
       await loadConversations()
     } catch (error) {
       setListError(db.friendlyMessage(error))
     }
-  }, [loadConversations])
+  }, [loadConversations, identity?.id])
 
   const loadOlder = useCallback(async () => {
     if (!openId || loadingOlder) return
@@ -1275,28 +1427,131 @@ export default function Chats({
   /* one click-away rule for the attach menu and list-row menus (BubbleRow runs
      its own per-row instance); outside + Escape both close */
   useMenuDismiss(
-    Boolean(attachMenuOpen || listMenuId),
-    () => { setAttachMenuOpen(false); setListMenuId(null) },
-    () => [attachMenuRootRef.current, listMenuWrapRef.current],
+    Boolean(attachMenuOpen || listMenuState),
+    () => { setAttachMenuOpen(false); setListMenuState(null) },
+    () => [attachMenuRootRef.current, listMenuRef.current],
   )
 
-  /* any scrolling anywhere dismisses transient menus — a fixed menu whose
-     anchor scrolled away must never stay behind */
+  /* Dynamic viewport positioning for the conversation contextual menu — guarantees
+     the popup never slips under headers, search bar, filters, keyboard, or bottom nav */
+  useLayoutEffect(() => {
+    if (!listMenuState) {
+      setListMenuPos(null)
+      return
+    }
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 390
+    const vh = typeof window !== 'undefined'
+      ? (window.visualViewport?.height ?? window.innerHeight)
+      : 844
+    const listTop = chatListScrollRef.current?.getBoundingClientRect().top ?? 64
+    const isNarrow = vw <= 650
+    const safeTopBoundary = Math.max(listTop, isNarrow ? 58 : 64)
+    const bottomNavVisible = isNarrow && !kbOpen && !mobileThread
+    const safeBottomBoundary = kbOpen ? 10 : bottomNavVisible ? 88 : 14
+    const measured = listMenuRef.current?.getBoundingClientRect()
+    const menuWidth = measured?.width && measured.width > 0 ? measured.width : 210
+    const menuHeight = measured?.height && measured.height > 0 ? measured.height : 280
+    const next = computeContextMenuPosition({
+      anchor: listMenuState.anchorRect,
+      menuWidth,
+      menuHeight,
+      viewportWidth: vw,
+      viewportHeight: vh,
+      topSafeBoundary: safeTopBoundary,
+      bottomSafeBoundary: safeBottomBoundary,
+      preferRight: true,
+    })
+    setListMenuPos(cur =>
+      cur && cur.left === next.left && cur.top === next.top && cur.originY === next.originY
+        ? cur
+        : next,
+    )
+  }, [listMenuState, kbOpen, mobileThread])
+
+  const openListContextMenu = useCallback((conversationId: string, anchorEl: HTMLElement | null) => {
+    if (!anchorEl) return
+    const rect = anchorEl.getBoundingClientRect()
+    setListMenuState(cur =>
+      cur?.conversationId === conversationId
+        ? null
+        : {
+            conversationId,
+            anchorRect: {
+              top: rect.top,
+              bottom: rect.bottom,
+              left: rect.left,
+              right: rect.right,
+            },
+          },
+    )
+  }, [])
+
+  const startRowLongPress = useCallback((conversationId: string, event: React.TouchEvent<HTMLButtonElement>) => {
+    if (event.touches.length > 1) return
+    const touch = event.touches[0]
+    const targetEl = event.currentTarget
+    if (!touch) return
+    if (rowLongPressRef.current.timer) {
+      window.clearTimeout(rowLongPressRef.current.timer)
+    }
+    setPressingRowId(conversationId)
+    rowLongPressRef.current = {
+      timer: window.setTimeout(() => {
+        if (rowLongPressRef.current.id === conversationId && !rowLongPressRef.current.moved) {
+          suppressRowClickIdRef.current = conversationId
+          tapHaptic()
+          setPressingRowId(null)
+          openListContextMenu(conversationId, targetEl)
+        }
+      }, 450),
+      id: conversationId,
+      x: touch.clientX,
+      y: touch.clientY,
+      moved: false,
+    }
+  }, [openListContextMenu])
+
+  const moveRowLongPress = useCallback((event: React.TouchEvent<HTMLButtonElement>) => {
+    const state = rowLongPressRef.current
+    if (!state.timer || state.moved) return
+    const touch = event.touches[0]
+    if (!touch) return
+    if (Math.hypot(touch.clientX - state.x, touch.clientY - state.y) > 8) {
+      state.moved = true
+      window.clearTimeout(state.timer)
+      state.timer = null
+      setPressingRowId(null)
+    }
+  }, [])
+
+  const cancelRowLongPress = useCallback(() => {
+    if (rowLongPressRef.current.timer) {
+      window.clearTimeout(rowLongPressRef.current.timer)
+      rowLongPressRef.current.timer = null
+    }
+    rowLongPressRef.current.id = null
+    setPressingRowId(null)
+  }, [])
+
+  /* any scrolling anywhere dismisses transient menus and cancels pending long-presses */
   useEffect(() => {
-    if (!attachMenuOpen && !listMenuId && !actionsFor && !pickerFor) return
+    if (!attachMenuOpen && !listMenuState && !actionsFor && !pickerFor) return
     const closeTransient = () => {
+      cancelRowLongPress()
       setAttachMenuOpen(false)
-      setListMenuId(null)
+      setListMenuState(null)
       setActionsFor(null)
       setPickerFor(null)
     }
     document.addEventListener('scroll', closeTransient, { capture: true, passive: true })
     window.addEventListener('resize', closeTransient)
+    window.visualViewport?.addEventListener('resize', closeTransient)
     return () => {
       document.removeEventListener('scroll', closeTransient, { capture: true } as EventListenerOptions)
       window.removeEventListener('resize', closeTransient)
+      window.visualViewport?.removeEventListener('resize', closeTransient)
     }
-  }, [attachMenuOpen, listMenuId, actionsFor, pickerFor])
+  }, [attachMenuOpen, listMenuState, actionsFor, pickerFor, cancelRowLongPress])
 
   /* Escape closes the topmost modal overlay (transient menus have their own) */
   useEffect(() => {
@@ -1527,12 +1782,18 @@ export default function Chats({
       if (onOpenProfile) onOpenProfile(message.sharedId)
       return
     }
-    const hash = message.sharedKind === 'listing' && message.sharedSlug ? `#m/${message.sharedSlug}`
+    const hash = message.sharedKind === 'td_invite' && message.sharedAvailable
+      ? `#game/td-invite/${message.sharedId}`
+      : message.sharedKind === 'listing' && message.sharedSlug ? `#m/${message.sharedSlug}`
       : message.sharedKind === 'event' && message.sharedSlug ? `#e/${message.sharedSlug}`
       : message.sharedKind === 'reel' || message.sharedKind === 'post' ? `#p/${message.sharedId}`
       : null
-    if (hash && window.location.hash !== hash) {
-      window.location.hash = hash
+    if (hash) {
+      if (window.location.hash === hash) {
+        window.dispatchEvent(new HashChangeEvent('hashchange'))
+      } else {
+        window.location.hash = hash
+      }
     }
   }, [onOpenProfile])
 
@@ -1544,11 +1805,12 @@ export default function Chats({
     if (filter === 'unread') return c.unread > 0
     if (filter === 'groups') return c.kind === 'group'
     return true
-  }).filter(c => {
-    const q = listQuery.trim().toLowerCase()
-    if (!q) return true
-    return c.peerName.toLowerCase().includes(q) || (c.peerUsername ?? '').toLowerCase().includes(q)
   })
+
+  const searchActive = globalQuery.trim().length > 0
+  const menuConversation = listMenuState
+    ? conversations.find(c => c.id === listMenuState.conversationId) ?? null
+    : null
 
   const totalUnread = conversations.reduce((sum, c) => sum + (c.archived ? 0 : c.unread), 0)
 
@@ -1589,42 +1851,130 @@ export default function Chats({
         <div className="chats-global-search">
           <Search size={15}/>
           <input
-            placeholder="Search messages in all your chats…"
+            aria-label="Search people or messages"
+            placeholder="Search people or messages..."
             value={globalQuery}
             maxLength={60}
             onChange={event => setGlobalQuery(event.target.value)}
           />
           {globalQuery && (
-            <button className="icon-button" aria-label="Clear search" onClick={() => setGlobalQuery('')}><X size={13}/></button>
+            <button
+              className="icon-button chats-search-clear"
+              aria-label="Clear search"
+              onClick={() => setGlobalQuery('')}
+            >
+              <X size={14}/>
+            </button>
           )}
         </div>
 
-        {globalHits !== null && (
-          <div className="chats-global-results">
-            {globalSearching && <div className="chats-hint"><span className="mini-spinner"/>Searching…</div>}
-            {!globalSearching && globalError && <div className="chats-hint error">{globalError}</div>}
-            {!globalSearching && !globalError && globalHits.length === 0 && (
-              <div className="chats-hint">No messages match “{globalQuery}”.</div>
+        {searchActive && (
+          <div className="chats-global-results" role="region" aria-label="Search results">
+            <div className="chats-search-section-label">People &amp; Groups</div>
+            {globalPeopleHits && globalPeopleHits.length > 0 ? (
+              globalPeopleHits.map(hit => (
+                <button
+                  key={`${hit.entityType}:${hit.id}`}
+                  type="button"
+                  className="chats-global-hit is-entity"
+                  onClick={() => void openUnifiedEntity(hit)}
+                >
+                  {hit.entityType === 'person' ? (
+                    hit.avatarUrl
+                      ? <img className="avatar small" src={hit.avatarUrl} alt=""/>
+                      : <span className="avatar small">{initialsFor(hit.displayName, hit.username ?? '')}</span>
+                  ) : (
+                    <span className="avatar small group">{initialsFor(hit.displayName, '')}</span>
+                  )}
+                  <span className="chats-global-hit-copy">
+                    <b>
+                      {hit.displayName}
+                      {hit.entityType === 'person' && hit.isVerified && (
+                        <BadgeCheck size={12} className="verified-tick" aria-label="Verified"/>
+                      )}
+                    </b>
+                    <small>
+                      {hit.entityType === 'person'
+                        ? [
+                            hit.username ? `@${hit.username}` : null,
+                            hit.collegeShort,
+                            hit.existingConversation ? 'Open chat' : 'New chat',
+                          ].filter(Boolean).join(' · ')
+                        : `Group · ${hit.memberCount} members`}
+                    </small>
+                  </span>
+                </button>
+              ))
+            ) : (
+              <div className="chats-search-empty-inline">
+                {globalSearching && globalQuery.trim().length >= 2
+                  ? 'Searching people & groups…'
+                  : 'No matching people or groups.'}
+              </div>
             )}
-            {globalHits.map(hit => (
-              <button
-                key={hit.messageId}
-                className="chats-global-hit"
-                onClick={() => {
-                  setGlobalHits(null)
-                  setGlobalQuery('')
-                  pendingJumpRef.current = hit.messageId
-                  void openConversation(hit.conversationId)
-                }}
-              >
-                <span className="avatar small">{initialsFor(hit.senderName, '')}</span>
-                <span className="chats-global-hit-copy">
-                  <b>{hit.conversationTitle}</b>
-                  <small><b>{hit.senderName}</b> {hit.body.slice(0, 80)}</small>
-                </span>
-                <small>{relativeTime(hit.createdAt)}</small>
-              </button>
-            ))}
+
+            <div className="chats-search-section-label">Messages</div>
+            {globalQuery.trim().length < 2 ? (
+              <div className="chats-search-empty-inline">
+                Type 2 or more characters to search messages across your chats.
+              </div>
+            ) : globalSearching && (!globalHits || globalHits.length === 0) ? (
+              <div className="chats-hint"><span className="mini-spinner"/>Searching messages…</div>
+            ) : globalError ? (
+              <div className="chats-hint error">{globalError}</div>
+            ) : globalHits && globalHits.length > 0 ? (
+              <>
+                {globalHits.map(hit => (
+                  <button
+                    key={hit.messageId}
+                    type="button"
+                    className="chats-global-hit is-message"
+                    onClick={() => {
+                      pendingJumpRef.current = hit.messageId
+                      setGlobalQuery('')
+                      setGlobalPeopleHits(null)
+                      setGlobalHits(null)
+                      setGlobalHasMore(false)
+                      void openConversation(hit.conversationId)
+                    }}
+                  >
+                    <span className="avatar small">{initialsFor(hit.senderName, '')}</span>
+                    <span className="chats-global-hit-copy">
+                      <b>{hit.conversationTitle}</b>
+                      <small className="chats-hit-subline">
+                        <span>{hit.senderName}</span>
+                        {' · '}
+                        <span>{hit.kind === 'group' ? 'Group' : 'Personal chat'}</span>
+                      </small>
+                      <small className="chats-hit-excerpt">
+                        “{buildHighlightedExcerpt(hit.body, globalQuery, 96).map((seg, i) =>
+                          seg.match
+                            ? <mark key={i} className="chats-hl">{seg.text}</mark>
+                            : <span key={i}>{seg.text}</span>,
+                        )}”
+                      </small>
+                    </span>
+                    <small>{relativeTime(hit.createdAt)}</small>
+                  </button>
+                ))}
+                {globalHasMore && (
+                  <button
+                    type="button"
+                    className="chats-load-more-hits"
+                    disabled={globalLoadingMore}
+                    onClick={() => void loadMoreGlobalMessages()}
+                  >
+                    {globalLoadingMore ? 'Loading more…' : 'Load more messages'}
+                  </button>
+                )}
+              </>
+            ) : (
+              <div className="chats-search-empty-inline">
+                {(!globalPeopleHits || globalPeopleHits.length === 0)
+                  ? `No results found for “${globalQuery.trim()}”.`
+                  : 'No matching messages.'}
+              </div>
+            )}
           </div>
         )}
 
@@ -1666,105 +2016,131 @@ export default function Chats({
           </div>
         )}
 
-        <div className="chats-filters" role="tablist" aria-label="Conversation filters">
-          {([
-            ['all', `All${totalUnread ? ` (${conversations.filter(c => !c.archived && c.unread > 0).length})` : ''}`],
-            ['unread', 'Unread'],
-            ['groups', 'Groups'],
-            ['archived', 'Archived'],
-          ] as [ListFilter, string][]).map(([key, label]) => (
-            <button key={key} className={`chats-filter-chip ${filter === key ? 'active' : ''}`} onClick={() => setFilter(key)}>{label}</button>
-          ))}
-          <input
-            className="chats-filter-input"
-            placeholder="Find a chat…"
-            value={listQuery}
-            maxLength={40}
-            onChange={event => setListQuery(event.target.value)}
-          />
-        </div>
-
-        {listNotice && (
-          <div className="chats-hint ok" role="status">
-            {listNotice}
-            <button className="link-button" onClick={() => setListNotice(null)}>OK</button>
-          </div>
-        )}
-
-        {loadingList && <div className="chats-hint"><span className="mini-spinner"/>Loading conversations…</div>}
-        {!loadingList && listError && (
-          <div className="chats-hint error">{listError} <button className="link-button" onClick={() => void loadConversations()}>Retry</button></div>
-        )}
-        {!loadingList && !listError && visibleConversations.length === 0 && !groupPanel && globalHits === null && (
-          <div className="chats-empty">
-            <MessageCircle size={34}/>
-            <b>{filter === 'archived' ? 'No archived chats' : filter === 'unread' ? 'Nothing unread' : filter === 'groups' ? 'No group chats yet' : 'No conversations yet'}</b>
-            <p>Open the ⋯ menu on any post and choose “Message author”, send a reel from Discover, or tap New group up top.</p>
-          </div>
-        )}
-
-        <div className="chats-list">
-          {visibleConversations.map(conversation => (
-            <div
-              key={conversation.id}
-              className={`chat-row-wrap ${openId === conversation.id ? 'active' : ''}`}
-            >
-              <button
-                className={`chat-row ${openId === conversation.id ? 'active' : ''}`}
-                onContextMenu={event => { event.preventDefault(); setListMenuId(conversation.id) }}
-                onClick={() => void openConversation(conversation.id)}
-                onAuxClick={event => { if (event.button === 1) { event.preventDefault(); setListMenuId(conversation.id) } }}
-              >
-                {conversation.peerAvatar
-                  ? <img className={`avatar ${conversation.kind === 'group' ? 'group' : ''}`} src={conversation.peerAvatar} alt=""/>
-                  : <span className={`avatar ${conversation.kind === 'group' ? 'group' : ''}`}>{initialsFor(conversation.peerName, conversation.peerUsername)}</span>}
-                <span className="chat-row-copy">
-                  <b>
-                    {conversation.peerName}
-                    {conversation.pinned && <i className="dm-row-flag" title="Pinned">⌐</i>}
-                    {conversation.muted && <BellOff size={11} aria-label="Muted" className="dm-row-muted"/>}
-                  </b>
-                  <small>{previewFor(conversation, myId)}</small>
-                </span>
-                <span className="chat-row-meta">
-                  {conversation.status === 'pending' && <i className="request-tag">{conversation.iRequested ? 'Sent' : 'Request'}</i>}
-                  {conversation.status === 'declined' && <i className="request-tag declined-tag">Declined</i>}
-                  <small>{conversation.lastAt ? relativeTime(conversation.lastAt) : ''}</small>
-                  {conversation.unread > 0 && <i className="unread-pill">{conversation.unread}</i>}
-                </span>
-              </button>
-              <button
-                className="chat-row-menu"
-                aria-label={`Options for ${conversation.peerName}`}
-                onClick={() => setListMenuId(current => current === conversation.id ? null : conversation.id)}
-              >
-                <MoreHorizontal size={14}/>
-              </button>
-              {listMenuId === conversation.id && (
-                <div
-                  className="chat-msg-menu dm-list-menu"
-                  ref={(el) => { listMenuWrapRef.current = (el?.parentElement as HTMLDivElement | null) ?? null }}
-                >
-                  <button onClick={() => { setListMenuId(null); void applyPrefs(conversation.id, conversation.pinned ? 'unpin' : 'pin') }}>
-                    <ChevronsDown size={13}/> {conversation.pinned ? 'Unpin' : 'Pin to top'}
-                  </button>
-                  <button onClick={() => { setListMenuId(null); void applyPrefs(conversation.id, conversation.muted ? 'unmute' : 'mute') }}>
-                    {conversation.muted ? <Bell size={13}/> : <BellOff size={13}/>} {conversation.muted ? 'Unmute' : 'Mute'}
-                  </button>
-                  <button onClick={() => { setListMenuId(null); void applyPrefs(conversation.id, conversation.archived ? 'unarchive' : 'archive') }}>
-                    <Download size={13}/> {conversation.archived ? 'Unarchive' : 'Archive'}
-                  </button>
-                  <button onClick={() => { setListMenuId(null); void applyPrefs(conversation.id, 'mark_unread') }}>
-                    <MessageCircle size={13}/> Mark as unread
-                  </button>
-                  <button className="danger" onClick={() => { setListMenuId(null); setConfirmAsk({ kind: 'clear', conversationId: conversation.id }) }}>
-                    <Trash2 size={13}/> Clear for me
-                  </button>
-                </div>
-              )}
+        {!searchActive && (
+          <>
+            <div className="chats-filters" role="tablist" aria-label="Conversation filters">
+              {([
+                ['all', `All${totalUnread ? ` (${conversations.filter(c => !c.archived && c.unread > 0).length})` : ''}`],
+                ['unread', 'Unread'],
+                ['groups', 'Groups'],
+                ['archived', 'Archived'],
+              ] as [ListFilter, string][]).map(([key, label]) => (
+                <button key={key} className={`chats-filter-chip ${filter === key ? 'active' : ''}`} onClick={() => setFilter(key)}>{label}</button>
+              ))}
             </div>
-          ))}
-        </div>
+
+            {listNotice && (
+              <div className="chats-hint ok" role="status">
+                {listNotice}
+                <button className="link-button" onClick={() => setListNotice(null)}>OK</button>
+              </div>
+            )}
+
+            {loadingList && <div className="chats-hint"><span className="mini-spinner"/>Loading conversations…</div>}
+            {!loadingList && listError && (
+              <div className="chats-hint error">{listError} <button className="link-button" onClick={() => void loadConversations()}>Retry</button></div>
+            )}
+            {!loadingList && !listError && visibleConversations.length === 0 && !groupPanel && (
+              <div className="chats-empty">
+                <MessageCircle size={34}/>
+                <b>{filter === 'archived' ? 'No archived chats' : filter === 'unread' ? 'Nothing unread' : filter === 'groups' ? 'No group chats yet' : 'No conversations yet'}</b>
+                <p>Use the search bar above to find classmates, open the ⋯ menu on a post to message its author, or tap New group.</p>
+              </div>
+            )}
+
+            <div className="chats-list" ref={chatListScrollRef}>
+              {visibleConversations.map(conversation => {
+                const isRowOnline = Boolean(
+                  conversation.kind === 'dm' &&
+                  conversation.peerId &&
+                  onlineIds.includes(conversation.peerId),
+                )
+                const isMenuTarget = listMenuState?.conversationId === conversation.id
+                const isPressing = pressingRowId === conversation.id
+                return (
+                  <div
+                    key={conversation.id}
+                    className={`chat-row-wrap ${openId === conversation.id ? 'active' : ''} ${isPressing ? 'is-pressing' : ''} ${isMenuTarget ? 'is-menu-open' : ''}`}
+                  >
+                    <button
+                      type="button"
+                      className={`chat-row ${openId === conversation.id ? 'active' : ''}`}
+                      onTouchStart={event => startRowLongPress(conversation.id, event)}
+                      onTouchMove={moveRowLongPress}
+                      onTouchEnd={cancelRowLongPress}
+                      onTouchCancel={cancelRowLongPress}
+                      onContextMenu={event => {
+                        event.preventDefault()
+                        cancelRowLongPress()
+                        openListContextMenu(conversation.id, event.currentTarget)
+                      }}
+                      onClick={() => {
+                        if (suppressRowClickIdRef.current === conversation.id) {
+                          suppressRowClickIdRef.current = null
+                          return
+                        }
+                        void openConversation(conversation.id)
+                      }}
+                      onAuxClick={event => {
+                        if (event.button === 1) {
+                          event.preventDefault()
+                          openListContextMenu(conversation.id, event.currentTarget)
+                        }
+                      }}
+                    >
+                      <span className="chat-row-avatar-wrap">
+                        {conversation.peerAvatar
+                          ? <img className={`avatar ${conversation.kind === 'group' ? 'group' : ''}`} src={conversation.peerAvatar} alt=""/>
+                          : <span className={`avatar ${conversation.kind === 'group' ? 'group' : ''}`}>{initialsFor(conversation.peerName, conversation.peerUsername)}</span>}
+                        {isRowOnline && <span className="chat-row-online-dot" aria-label="Online"/>}
+                      </span>
+                      <span className="chat-row-copy">
+                        <b>
+                          <span className="chat-row-title">{conversation.peerName}</span>
+                          {conversation.kind === 'dm' && conversation.peerUsername && (
+                            <span className="chat-row-handle">@{conversation.peerUsername}</span>
+                          )}
+                          {conversation.kind === 'group' && (
+                            <span className="chat-row-handle">{conversation.memberCount} members</span>
+                          )}
+                          {conversation.pinned && <Pin size={11} aria-label="Pinned" className="dm-row-flag"/>}
+                          {conversation.muted && <BellOff size={11} aria-label="Muted" className="dm-row-muted"/>}
+                        </b>
+                        <small>{previewFor(conversation, myId)}</small>
+                      </span>
+                      <span className="chat-row-meta">
+                        <span className="chat-row-time-row">
+                          {conversation.status === 'pending' && (
+                            <i className="request-tag">{conversation.iRequested ? 'Sent' : 'Request'}</i>
+                          )}
+                          {conversation.status === 'declined' && (
+                            <i className="request-tag declined-tag">Declined</i>
+                          )}
+                          <small>{conversation.lastAt ? relativeTime(conversation.lastAt) : ''}</small>
+                        </span>
+                        {conversation.unread > 0 && <i className="unread-pill">{conversation.unread}</i>}
+                      </span>
+                    </button>
+                    {!isNativeApp && (
+                      <button
+                        type="button"
+                        className="chat-row-menu"
+                        aria-label={`Options for ${conversation.peerName}`}
+                        onClick={event => {
+                          event.stopPropagation()
+                          const rowBtn = event.currentTarget.previousElementSibling as HTMLElement | null
+                          openListContextMenu(conversation.id, rowBtn ?? event.currentTarget)
+                        }}
+                      >
+                        <MoreHorizontal size={15}/>
+                      </button>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+          </>
+        )}
       </div>
 
       <div
@@ -1854,7 +2230,9 @@ export default function Chats({
                     <span className="avatar small">{initialsFor(hit.senderName, '')}</span>
                     <span className="chat-search-hit-copy">
                       <b>{hit.senderName}</b>
-                      <small>{hit.body || `Sent ${hit.sharedKind ?? 'an attachment'}`}</small>
+                      <small>
+                        {hit.body || (hit.sharedKind === 'td_invite' ? 'Sent a Truth or Dare invite' : `Sent ${hit.sharedKind ?? 'an attachment'}`)}
+                      </small>
                     </span>
                     <small>{relativeTime(hit.createdAt)}</small>
                   </button>
@@ -2426,6 +2804,142 @@ export default function Chats({
           </div>
         </div>
       )}
+
+      {/* Portal-anchored contextual menu for conversation rows (viewport-safe on Android & desktop) */}
+      {listMenuState && menuConversation && typeof document !== 'undefined' && createPortal(
+        <div
+          className="chat-list-context-backdrop"
+          onMouseDown={event => {
+            if (event.target === event.currentTarget) setListMenuState(null)
+          }}
+          onTouchStart={event => {
+            if (event.target === event.currentTarget) {
+              event.preventDefault()
+              setListMenuState(null)
+            }
+          }}
+          onContextMenu={event => {
+            event.preventDefault()
+            setListMenuState(null)
+          }}
+        >
+          <div
+            ref={listMenuRef}
+            className={`chat-list-context-menu origin-${listMenuPos?.originY ?? 'top'}`}
+            role="menu"
+            aria-label={`Actions for ${menuConversation.peerName}`}
+            style={{
+              left: `${listMenuPos?.left ?? -9999}px`,
+              top: `${listMenuPos?.top ?? -9999}px`,
+              visibility: listMenuPos ? 'visible' : 'hidden',
+            }}
+          >
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setListMenuState(null)
+                void openConversation(menuConversation.id)
+              }}
+            >
+              <MessageCircle size={15}/> <span>Open conversation</span>
+            </button>
+            {menuConversation.unread > 0 ? (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setListMenuState(null)
+                  void applyPrefs(menuConversation.id, 'mark_read')
+                }}
+              >
+                <Check size={15}/> <span>Mark as read</span>
+              </button>
+            ) : menuConversation.status === 'accepted' ? (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setListMenuState(null)
+                  void applyPrefs(menuConversation.id, 'mark_unread')
+                }}
+              >
+                <MessageCircle size={15}/> <span>Mark as unread</span>
+              </button>
+            ) : null}
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setListMenuState(null)
+                void applyPrefs(menuConversation.id, menuConversation.pinned ? 'unpin' : 'pin')
+              }}
+            >
+              <Pin size={15}/> <span>{menuConversation.pinned ? 'Unpin conversation' : 'Pin conversation'}</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setListMenuState(null)
+                void applyPrefs(menuConversation.id, menuConversation.muted ? 'unmute' : 'mute')
+              }}
+            >
+              {menuConversation.muted ? <Bell size={15}/> : <BellOff size={15}/>}
+              <span>{menuConversation.muted ? 'Unmute conversation' : 'Mute conversation'}</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setListMenuState(null)
+                void applyPrefs(menuConversation.id, menuConversation.archived ? 'unarchive' : 'archive')
+              }}
+            >
+              <Download size={15}/> <span>{menuConversation.archived ? 'Unarchive' : 'Archive conversation'}</span>
+            </button>
+            {menuConversation.kind === 'dm' && menuConversation.peerId && onOpenProfile && (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const pid = menuConversation.peerId!
+                  setListMenuState(null)
+                  onOpenProfile(pid)
+                }}
+              >
+                <UserRound size={15}/> <span>View profile</span>
+              </button>
+            )}
+            {menuConversation.kind === 'group' && (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const cid = menuConversation.id
+                  setListMenuState(null)
+                  void openConversation(cid).then(() => setDetailsOpen(true))
+                }}
+              >
+                <Users size={15}/> <span>View group info</span>
+              </button>
+            )}
+            <button
+              type="button"
+              role="menuitem"
+              className="danger"
+              onClick={() => {
+                const cid = menuConversation.id
+                setListMenuState(null)
+                setConfirmAsk({ kind: 'clear', conversationId: cid })
+              }}
+            >
+              <Trash2 size={15}/> <span>Delete conversation</span>
+            </button>
+          </div>
+        </div>,
+        document.body,
+      )}
     </section>
   )
 }
@@ -2444,7 +2958,11 @@ function fillThreadRows(base: ChatMessage[], rows: ChatMessage[]): ChatMessage[]
 function lastPreviewFor(message: ChatMessage): string {
   if (message.deletedAt) return 'Message unsent'
   if (message.isSystem) return message.body
-  if (message.sharedKind) return `Sent a ${message.sharedKind}`
+  if (message.sharedKind) {
+    return message.sharedKind === 'td_invite'
+      ? 'Sent a Truth or Dare invite'
+      : `Sent a ${message.sharedKind}`
+  }
   const att0 = message.attachments[0]
   const mime = att0?.mime ?? ''
   if (message.attachments.length > 0 && !message.body) {
@@ -3283,7 +3801,9 @@ function ChatVideoCell({ attachment }: { attachment: ChatAttachment }) {
 
 function composeQuote(message: ChatMessage): string {
   if (message.deletedAt) return 'Unsent message'
-  if (message.sharedKind) return message.sharedTitle ?? `Sent a ${message.sharedKind}`
+  if (message.sharedKind) {
+    return message.sharedTitle ?? (message.sharedKind === 'td_invite' ? 'Truth or Dare Invite' : `Sent a ${message.sharedKind}`)
+  }
   const attachment = message.attachments[0]
   if (attachment) {
     if (attachment.viewOnce || attachment.view_once) {

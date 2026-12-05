@@ -1,16 +1,21 @@
-import { Play } from 'lucide-react'
+import { Clock, Play, Sparkles } from 'lucide-react'
 import type { ChatMessage } from '../../lib/db'
 
 /**
  * A shared-content message: renders a REFERENCE to existing CAMPUS content
- * (reel / post / profile / listing / event) that the message row carries
+ * (reel / post / profile / listing / event / td_invite) that the message row carries
  * as {kind, id}. Nothing is duplicated — the card shows the live, server-
  * resolved preview and hands navigation back to the caller. Styled like a
  * normal message bubble, not a product tile: thumbnail + one caption line +
  * attribution, no interface chrome.
  */
 const KIND_WORD: Record<string, string> = {
-  reel: 'reel', post: 'post', profile: 'profile', listing: 'listing', event: 'event',
+  reel: 'reel',
+  post: 'post',
+  profile: 'profile',
+  listing: 'listing',
+  event: 'event',
+  td_invite: 'Truth or Dare invite',
 }
 
 export default function ChatSharedCard({
@@ -24,11 +29,43 @@ export default function ChatSharedCard({
   if (!kind) return null
 
   if (!message.sharedAvailable) {
+    if (kind === 'td_invite') {
+      return (
+        <div className="dm-share-card unavailable td_invite" role="note">
+          <div className="dm-share-td-head">
+            <Clock size={14} aria-hidden="true" />
+            <b>{message.sharedTitle ?? 'Truth or Dare Invite Expired'}</b>
+          </div>
+          <small>{message.sharedSubtitle ?? 'This room has closed or the game has ended.'}</small>
+        </div>
+      )
+    }
     return (
       <div className="dm-share-card unavailable" role="note">
         <b>This {KIND_WORD[kind]} is no longer available</b>
         <small>It may have been deleted, unpublished or is restricted.</small>
       </div>
+    )
+  }
+
+  if (kind === 'td_invite') {
+    return (
+      <button
+        type="button"
+        className="dm-share-card td_invite"
+        onClick={() => onOpen?.(message)}
+        aria-label={`Open Truth or Dare invite${message.sharedSubtitle ? `: ${message.sharedSubtitle}` : ''}`}
+      >
+        <span className="dm-share-media dm-share-td-emblem" aria-hidden="true">
+          <Sparkles size={20} />
+        </span>
+        <span className="dm-share-copy">
+          <b>{message.sharedTitle ?? 'Truth or Dare Invite'}</b>
+          <small className="dm-share-sub">
+            {message.sharedSubtitle ?? 'Tap to preview and join the circle'}
+          </small>
+        </span>
+      </button>
     )
   }
 

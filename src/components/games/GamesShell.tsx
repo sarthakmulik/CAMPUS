@@ -18,6 +18,7 @@ import {
   xpProgressInLevel,
 } from '../../lib/games/registry'
 import { clearActiveGameSession } from '../../lib/games/sessionStore'
+import type { TdLaunchIntent } from '../../features/truth-or-dare/api/tdOnlineTypes'
 import type {
   GameArena,
   GameLeaderboardScope,
@@ -34,6 +35,21 @@ import LiveMatchHud from './LiveMatchHud'
 import '../../styles.games.css'
 
 const TacticalMap3D = lazyWithRetry(() => import('./TacticalMap3D'))
+const TruthOrDareRoot = lazyWithRetry(() => import('../../features/truth-or-dare/TruthOrDareRoot'))
+
+const LOCAL_TRUTH_OR_DARE_ENTRY: NonNullable<GamesHomeSummary['catalog']>[number] = {
+  key: 'truth_or_dare',
+  title: 'Truth or Dare',
+  tagline: 'Spin the emerald bottle, pick your challenge, pass the turn around the circle.',
+  description: '2–12 player social party game with curated campus decks, custom questions, and zero GPS required.',
+  category: 'party',
+  minPlayers: 2,
+  maxPlayers: 12,
+  supportsGps: false,
+  supports3d: false,
+  status: 'live',
+  config: { mode: 'pass_play' },
+}
 
 type Identity = { id: string; name: string; username: string; initials: string }
 
@@ -46,6 +62,9 @@ type Props = {
   onOpenProfile: (profileId: string) => void
   initialRoomCode?: string | null
   onRoomCodeConsumed?: () => void
+  pendingTdLaunch?: TdLaunchIntent | null
+  onConsumeTdLaunch?: () => void
+  onSharePost?: (body: string) => boolean
 }
 
 type GamesTab = 'home' | 'arenas' | 'leaderboards' | 'profile'
@@ -75,6 +94,9 @@ export default function GamesShell({
   onOpenProfile,
   initialRoomCode,
   onRoomCodeConsumed,
+  pendingTdLaunch,
+  onConsumeTdLaunch,
+  onSharePost,
 }: Props) {
   const [tab, setTab] = useState<GamesTab>('home')
   /** Level 1 ('null') shows the multi-game CAMPUS GAMES Hub; Level 2 ('manhunt') opens that game's dedicated view. */
@@ -286,13 +308,59 @@ export default function GamesShell({
       .catch(() => undefined)
   }, [tab, selectedArena])
 
+  useEffect(() => {
+    if (!pendingTdLaunch || !configured || !isMember || !identity) return
+    setSelectedGameKey('truth_or_dare')
+    setTab('home')
+  }, [pendingTdLaunch, configured, isMember, identity])
+
+  if (selectedGameKey === 'truth_or_dare' && tab === 'home') {
+    const tdCatalogOnlineEnabled = Boolean(
+      configured &&
+        isMember &&
+        identity &&
+        summary?.catalog?.find(g => g.key === 'truth_or_dare')?.config?.onlineEnabled,
+    )
+    return (
+      <div className="games-page games-page-td" data-no-page-swipe="true">
+        <Suspense
+          fallback={
+            <div className="games-stack" aria-busy="true">
+              <div className="games-skel games-skel-hero" />
+            </div>
+          }
+        >
+          <TruthOrDareRoot
+            hostIdentity={identity}
+            onlineEnabled={tdCatalogOnlineEnabled}
+            pendingLaunch={pendingTdLaunch}
+            onConsumeLaunch={onConsumeTdLaunch}
+            notify={notify}
+            onSharePost={onSharePost}
+            onExitToHub={() => setSelectedGameKey(null)}
+          />
+        </Suspense>
+      </div>
+    )
+  }
+
   if (!configured) {
     return (
       <div className="games-page">
         <div className="games-card games-empty">
           <Gamepad2 size={26} />
           <h2>CAMPUS Games</h2>
-          <p>CAMPUS is offline right now — reconnect to enter multiplayer games and 3D GPS maps.</p>
+          <p>CAMPUS is offline right now — reconnect for 3D GPS maps, or launch offline Pass &amp; Play below.</p>
+          <button
+            type="button"
+            className="games-cta-primary"
+            onClick={() => {
+              setSelectedGameKey('truth_or_dare')
+              setTab('home')
+            }}
+          >
+            <Play size={15} /> Play Truth or Dare (Offline)
+          </button>
         </div>
       </div>
     )
@@ -318,7 +386,20 @@ export default function GamesShell({
   }
 
   const featured = summary?.catalog.find(g => g.key === 'manhunt') ?? summary?.catalog[0] ?? null
-  const catalogGames = summary?.catalog ?? []
+  const rawCatalog = summary?.catalog ?? []
+  const catalogGames = rawCatalog.some(g => g.key === 'truth_or_dare')
+    ? rawCatalog
+    : (() => {
+        const idx = rawCatalog.findIndex(g => g.key === 'manhunt')
+        if (idx >= 0) {
+          return [
+            ...rawCatalog.slice(0, idx + 1),
+            LOCAL_TRUTH_OR_DARE_ENTRY,
+            ...rawCatalog.slice(idx + 1),
+          ]
+        }
+        return [LOCAL_TRUTH_OR_DARE_ENTRY, ...rawCatalog]
+      })()
   const stats = summary?.stats
   const xpProg = xpProgressInLevel(stats?.xp ?? 0)
   const winRate = stats && stats.gamesPlayed > 0
@@ -334,8 +415,13 @@ export default function GamesShell({
   }
 
   const handleOpenGameCard = (gameKey: string, gameStatus: string) => {
+    if (gameKey === 'truth_or_dare') {
+      setSelectedGameKey('truth_or_dare')
+      setTab('home')
+      return
+    }
     if (gameStatus !== 'live') {
-      notify('This game mode is coming soon — Real-World Manhunt is live now!')
+      notify('This game mode is coming soon — Real-World Manhunt & Truth or Dare are live now!')
       return
     }
     void ensureCompulsoryGps(() => {
@@ -529,9 +615,21 @@ export default function GamesShell({
         <div className="games-card games-error-card" role="alert">
           <b>Could not load CAMPUS Games</b>
           <p>{error}</p>
-          <button type="button" className="games-cta-secondary" onClick={() => void loadHome()}>
-            <RefreshCw size={14} /> Try again
-          </button>
+          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', justifyContent: 'center' }}>
+            <button type="button" className="games-cta-secondary" onClick={() => void loadHome()}>
+              <RefreshCw size={14} /> Try again
+            </button>
+            <button
+              type="button"
+              className="games-cta-primary"
+              onClick={() => {
+                setSelectedGameKey('truth_or_dare')
+                setTab('home')
+              }}
+            >
+              <Play size={14} /> Play Truth or Dare Offline
+            </button>
+          </div>
         </div>
       ) : gpsGate ? (
         <GpsRequiredGate
@@ -967,7 +1065,10 @@ export default function GamesShell({
                     <b>{game.title}</b>
                     <p>{game.tagline}</p>
                     <div className="games-catalog-foot">
-                      <small>{game.minPlayers}–{game.maxPlayers} players · GPS {game.supports3d ? '+ 3D Map' : ''}</small>
+                      <small>
+                        {game.minPlayers}–{game.maxPlayers} players ·{' '}
+                        {game.supportsGps ? `GPS${game.supports3d ? ' + 3D Map' : ''}` : 'Pass & Play'}
+                      </small>
                       {isLive && <ChevronRight size={16} />}
                     </div>
                   </button>

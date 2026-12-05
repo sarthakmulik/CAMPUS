@@ -21,6 +21,8 @@ import { initNativePush, reconcileNativePush } from './platform/nativePush'
 import { onAppResume } from './platform/lifecycle'
 import * as navHistory from './lib/navHistory'
 import { subscribeActiveGameSession, type ActiveGameSession } from './lib/games/sessionStore'
+import { parseTdHashLaunch, readPendingTdLaunch, savePendingTdLaunch } from './features/truth-or-dare/api/tdLaunchStorage'
+import type { TdLaunchIntent } from './features/truth-or-dare/api/tdOnlineTypes'
 import * as db from './lib/db'
 import { uploadPostMedia, type StorageProvider } from './services/mediaUploadService'
 import WelcomeScreen from './components/WelcomeScreen'
@@ -489,6 +491,7 @@ function CAMPUSApp() {
   const [openEventSlug, setOpenEventSlug] = useState<string | null>(null)
   const [openListingSlug, setOpenListingSlug] = useState<string | null>(null)
   const [pendingGameCode, setPendingGameCode] = useState<string | null>(null)
+  const [pendingTdLaunch, setPendingTdLaunch] = useState<TdLaunchIntent | null>(() => readPendingTdLaunch())
   const [activeGameSession, setActiveGameSession] = useState<ActiveGameSession | null>(null)
   useEffect(
     () =>
@@ -512,6 +515,14 @@ function CAMPUSApp() {
     [user?.id],
   )
   const handleConsumeGameCode = useCallback(() => setPendingGameCode(null), [])
+  const handleConsumeTdLaunch = useCallback(() => setPendingTdLaunch(null), [])
+
+  useEffect(() => {
+    if (status === 'member' && pendingTdLaunch) {
+      setExplored(true)
+      setActiveNav('Campus Games')
+    }
+  }, [status, pendingTdLaunch])
   const [chatDraft, setChatDraft] = useState<string | null>(null)
   const [clubs, setClubs] = useState<db.Club[]>([])
   const openCommunityIdRef = useRef<string | null>(null)
@@ -1665,8 +1676,14 @@ function CAMPUSApp() {
         markWelcomeSeen()
         setExplored(true)
         if (window.location.hash.startsWith('#game/')) {
-          const code = window.location.hash.slice('#game/'.length).trim()
-          if (code) setPendingGameCode(code)
+          const tdIntent = parseTdHashLaunch(window.location.hash)
+          if (tdIntent) {
+            savePendingTdLaunch(tdIntent)
+            setPendingTdLaunch(tdIntent)
+          } else {
+            const code = window.location.hash.slice('#game/'.length).trim()
+            if (code) setPendingGameCode(code)
+          }
         }
         setActiveNav('Campus Games')
         navHistory.preserveCurrentEntry()
@@ -3816,6 +3833,12 @@ function CAMPUSApp() {
                     onOpenProfile={openMentionProfile}
                     initialRoomCode={pendingGameCode}
                     onRoomCodeConsumed={handleConsumeGameCode}
+                    pendingTdLaunch={pendingTdLaunch}
+                    onConsumeTdLaunch={handleConsumeTdLaunch}
+                    onSharePost={body => {
+                      setDraft(body)
+                      return openComposer('post')
+                    }}
                   />
                 : <SectionPage name={activeNav} onCreate={openComposer} onSignIn={() => setAuthMode('signup')} isMember={status === 'member'} displayName={identity.name} />}
         </PageSuspense>

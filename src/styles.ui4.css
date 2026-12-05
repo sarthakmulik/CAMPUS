@@ -782,7 +782,6 @@ textarea:disabled {
   .chat-compose input { min-height: 44px }
   .chat-send { min-width: 44px; min-height: 44px }
   .chats-global-search input { min-height: 44px }
-  .chats-filter-input { min-height: 44px }
 }
 /* post-menu material: light layer must paint EXACTLY as before (literal white <-> #ffffff
    token), so the override must not be viewport-gated; the dark swap rides the media. */
@@ -2724,7 +2723,8 @@ textarea:disabled {
      nav. Erase them to the one canvas tone; the white surfaces live on
      cards/sheets. The reels stage also stops carrying the old reservation
      arithmetic and simply fills its scroll container. */
-  .chats-page, .section-page { background: var(--soft) }
+  .chats-page { background: var(--surface) }
+  .section-page { background: var(--soft) }
   .reels-stage { height: 100% }
 
   /* ---- post-detail sheet variant ------------------------------------------
@@ -4055,4 +4055,524 @@ html.native-app .chat-msg-menu button {
   background: rgba(102, 84, 245, 0.13);
   border-color: rgba(102, 84, 245, 0.42);
   color: var(--brand);
+}
+
+/* ---- Instagram-style cardless Home Feed (scoped to Home .feed-list only) ---- */
+.main-column:has(> .feed-list:not(.conf-feed)) {
+  background: var(--surface);
+}
+
+/* Uniform 4th composer tool tint (Event) matching Camera/Image/Poll */
+.composer-tools button:nth-child(4):not(.post-button) {
+  color: var(--good);
+  background: var(--good-bg);
+}
+
+/* Clean, readable campus activity row on all viewports */
+.campus-presence {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--ink-secondary);
+}
+
+.campus-presence::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+  background: #16a085;
+  box-shadow: 0 0 0 3px #16a08522;
+}
+
+/* Home Feed container & cardless post rhythm */
+.feed-list:not(.conf-feed) {
+  gap: 0;
+  padding: 0 0 20px;
+  background: var(--surface);
+}
+
+.feed-list:not(.conf-feed) > .post-card:not(.preview) {
+  --feed-gutter: 16px;
+  position: relative;
+  margin: 0;
+  padding: 16px var(--feed-gutter) 14px;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  overflow-x: clip;
+}
+
+.feed-list:not(.conf-feed) > .post-card:not(.preview):hover {
+  border-color: var(--line);
+  background: transparent;
+  box-shadow: none;
+}
+
+.feed-list:not(.conf-feed) > .post-card:not(.preview):last-child {
+  border-bottom: 0;
+}
+
+/* Ensure opened 3-dot post dropdown always stacks above sibling cards (including Android contain: layout style) */
+.feed-list:not(.conf-feed) > .post-card:not(.preview):has(.post-menu) {
+  z-index: 25;
+}
+
+.feed-list:not(.conf-feed) > .post-card:not(.preview) .post-head {
+  gap: 10px;
+  align-items: center;
+}
+
+.feed-list:not(.conf-feed) > .post-card:not(.preview) .post-avatar {
+  width: 38px;
+  height: 38px;
+}
+
+.feed-list:not(.conf-feed) > .post-card:not(.preview) .post-namerow b {
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  color: var(--ink-strong);
+}
+
+.feed-list:not(.conf-feed) > .post-card:not(.preview) .post-idline {
+  font-size: 12px;
+  color: var(--ink-secondary);
+  gap: 4px;
+}
+
+.feed-list:not(.conf-feed) > .post-card:not(.preview) .more-button {
+  margin-right: -8px;
+}
+
+.feed-list:not(.conf-feed) > .post-card:not(.preview) .post-content {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  min-width: 0;
+}
+
+.feed-list:not(.conf-feed) > .post-card:not(.preview) .post-badges,
+.feed-list:not(.conf-feed) > .post-card:not(.preview) .post-body,
+.feed-list:not(.conf-feed) > .post-card:not(.preview) .poll-block {
+  margin: 0;
+}
+
+.feed-list:not(.conf-feed) > .post-card:not(.preview) .post-body {
+  font-size: 14.5px;
+  line-height: 1.5;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.feed-list:not(.conf-feed) > .post-card:not(.preview) .post-caption {
+  padding: 0;
+  font-size: 14px;
+  line-height: 1.48;
+}
+
+/* Media slot stays full content width on desktop and breaks edge-to-edge on mobile */
+.feed-list:not(.conf-feed) > .post-card:not(.preview) .post-media-slot {
+  width: 100%;
+  min-width: 0;
+}
+
+.feed-list:not(.conf-feed) > .post-card:not(.preview) .post-media,
+.feed-list:not(.conf-feed) > .post-card:not(.preview) .carousel,
+.feed-list:not(.conf-feed) > .post-card:not(.preview) .reel-player {
+  margin-top: 0;
+  width: 100%;
+  max-width: 100%;
+  border-radius: 12px;
+}
+
+.feed-list:not(.conf-feed) > .post-card:not(.preview) img.post-media {
+  width: 100%;
+  height: auto;
+  max-height: min(580px, 72dvh);
+  object-fit: contain;
+  border: 0;
+  background: var(--soft);
+  display: block;
+}
+
+.feed-list:not(.conf-feed) > .post-card:not(.preview) .carousel {
+  margin-top: 0;
+  border: 0;
+  max-height: min(560px, 70dvh);
+  background: var(--soft);
+}
+
+.feed-list:not(.conf-feed) > .post-card:not(.preview) .carousel-track {
+  border-radius: 12px;
+  max-height: min(560px, 70dvh);
+}
+
+.feed-list:not(.conf-feed) > .post-card:not(.preview) .carousel-track img {
+  width: 100%;
+  max-height: min(560px, 70dvh);
+  object-fit: cover;
+  background: var(--soft);
+  display: block;
+}
+
+.feed-list:not(.conf-feed) > .post-card:not(.preview) .reel-player {
+  background: #0d0a18;
+  max-height: min(560px, 72dvh);
+}
+
+.feed-list:not(.conf-feed) > .post-card:not(.preview) .reel-player .reel-video {
+  width: 100%;
+  height: auto;
+  max-height: min(560px, 72dvh);
+  object-fit: contain;
+  display: block;
+}
+
+/* Subtle ReelPlayer scrubber/button touch ergonomics */
+.feed-list:not(.conf-feed) > .post-card:not(.preview) .reel-bar {
+  padding: 20px 12px 10px;
+}
+
+.feed-list:not(.conf-feed) > .post-card:not(.preview) .reel-bar-button {
+  width: 34px;
+  height: 34px;
+}
+
+/* Sponsored card dark-mode contrast fix + clean integration in cardless feed */
+@media (prefers-color-scheme: dark) {
+  .ad-sponsored-badge {
+    background: var(--brand-soft);
+    color: var(--brand-ink);
+  }
+}
+
+.feed-list:not(.conf-feed) > .post-card.ad-card:not(.preview) .post-media.ad-media {
+  margin: 2px 0 4px;
+  max-height: min(520px, 68dvh);
+  object-fit: contain;
+}
+
+/* ---- Poll refinement (clean status hierarchy, multi-line labels, crisp bars) ---- */
+.poll-block {
+  margin-top: 6px;
+  gap: 10px;
+}
+
+.poll-status-row {
+  gap: 6px;
+  align-items: center;
+}
+
+.poll-chip {
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 650;
+  line-height: 1.35;
+  border: 1px solid var(--line);
+}
+
+.poll-chip.multi { border-color: var(--brand-line); color: var(--brand-ink); }
+.poll-chip.time { border-color: var(--warn-line); }
+.poll-chip.ended { border-color: var(--danger-line); }
+.poll-chip.recorded { border-color: var(--good-line); }
+.poll-chip.results { border-color: var(--line); background: transparent; color: var(--ink-secondary); }
+
+.poll-options {
+  gap: 8px;
+}
+
+.poll-option {
+  padding: 10px 14px;
+  min-height: 44px;
+  border-radius: 12px;
+  border-width: 1px;
+}
+
+.poll-option-label {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  word-break: break-word;
+  line-height: 1.35;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.poll-mine-tick {
+  position: relative;
+  z-index: 1;
+  flex: none;
+  color: var(--brand-ink);
+}
+
+.poll-option.result {
+  padding: 10px 14px;
+}
+
+.poll-option.result .poll-option-line {
+  padding: 0;
+  gap: 12px;
+  align-items: center;
+}
+
+.poll-bar {
+  border-radius: 0;
+  background: rgba(102, 84, 245, 0.09);
+  transition: width .35s var(--ease-out);
+}
+
+.poll-option.result.mine .poll-bar {
+  background: linear-gradient(90deg, rgba(102, 84, 245, 0.2), rgba(141, 92, 246, 0.13));
+}
+
+@media (prefers-color-scheme: dark) {
+  .poll-bar {
+    background: rgba(143, 123, 255, 0.14);
+  }
+  .poll-option.result.mine .poll-bar {
+    background: linear-gradient(90deg, rgba(143, 123, 255, 0.28), rgba(143, 123, 255, 0.16));
+  }
+}
+
+.poll-figures {
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.poll-submit,
+.poll-change {
+  border-radius: 999px;
+  min-height: 44px;
+  padding: 8px 18px;
+  font-size: 13px;
+}
+
+.poll-hint {
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+/* ---- Mobile Home Feed polish (header tabs, widgets, flat composer, action bar) ---- */
+@media (max-width: 650px) {
+  .campus-hero-banner {
+    margin: 12px 16px 0;
+    border-radius: 16px;
+  }
+
+  .feed-tabs {
+    margin-top: 10px;
+    padding: 0 12px;
+    gap: 2px;
+    height: 44px;
+    justify-content: flex-start;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+    background: var(--chrome-glass);
+    -webkit-backdrop-filter: saturate(160%) blur(12px);
+    backdrop-filter: saturate(160%) blur(12px);
+    border-bottom: 1px solid var(--line);
+  }
+
+  .feed-tabs::-webkit-scrollbar {
+    display: none;
+  }
+
+  .feed-tabs button {
+    flex: 0 0 auto;
+    min-height: 44px;
+    padding: 0 12px;
+    font-size: 13px;
+    font-weight: 550;
+  }
+
+  .feed-tabs button.selected {
+    font-weight: 700;
+  }
+
+  .feed-tabs button.selected::after {
+    left: 10px;
+    right: 10px;
+    height: 2.5px;
+    border-radius: 2px 2px 0 0;
+  }
+
+  .feature-row {
+    padding: 12px 16px 0;
+    gap: 10px;
+  }
+
+  .feature-card {
+    min-height: 74px;
+    padding: 11px 12px;
+    border-radius: 16px;
+    gap: 3px;
+  }
+
+  .feature-card b {
+    font-size: 13px;
+  }
+
+  .feature-card span {
+    font-size: 11px;
+    line-height: 1.3;
+  }
+
+  .campus-presence {
+    margin: 10px 16px 8px;
+    text-align: left;
+    font-size: 12px;
+    font-weight: 550;
+  }
+
+  .composer-inline {
+    margin: 0;
+    padding: 12px 16px;
+    gap: 11px;
+    border: 0;
+    border-top: 1px solid var(--line);
+    border-bottom: 1px solid var(--line);
+    border-radius: 0;
+    background: var(--surface);
+  }
+
+  .composer-inline .campus-avatar {
+    width: 36px;
+    height: 36px;
+    font-size: 12px;
+  }
+
+  .composer-prompt {
+    font-size: 14px;
+    min-height: 38px;
+    padding: 0 0 8px;
+  }
+
+  .composer-tools {
+    gap: 7px;
+  }
+
+  .composer-tools button:not(.post-button) {
+    position: relative;
+    width: 34px;
+    height: 34px;
+    padding: 0;
+    border-radius: 10px;
+    justify-content: center;
+  }
+
+  .composer-tools button:not(.post-button)::after {
+    content: "";
+    position: absolute;
+    inset: -5px;
+  }
+
+  .composer-tools button:not(.post-button) svg {
+    width: 16px;
+    height: 16px;
+  }
+
+  .composer-tools .post-button {
+    position: relative;
+    margin-left: auto;
+    min-height: 38px;
+    padding: 0 16px;
+    border-radius: 999px;
+    font-size: 12.5px;
+    font-weight: 700;
+  }
+
+  .composer-tools .post-button::after {
+    content: "";
+    position: absolute;
+    inset: -3px 0;
+  }
+
+  /* Balanced, overflow-safe post action row from 320px to 430px */
+  .feed-list:not(.conf-feed) > .post-card:not(.preview) {
+    padding: 14px var(--feed-gutter) 12px;
+  }
+
+  /* Escape horizontal post padding so images, carousels & videos span edge-to-edge */
+  .feed-list:not(.conf-feed) > .post-card:not(.preview) .post-media-slot {
+    margin: 1px calc(var(--feed-gutter) * -1);
+    width: calc(100% + var(--feed-gutter) * 2);
+    max-width: none;
+  }
+
+  .feed-list:not(.conf-feed) > .post-card:not(.preview) .post-media-slot .post-media,
+  .feed-list:not(.conf-feed) > .post-card:not(.preview) .post-media-slot .carousel,
+  .feed-list:not(.conf-feed) > .post-card:not(.preview) .post-media-slot .carousel-track,
+  .feed-list:not(.conf-feed) > .post-card:not(.preview) .post-media-slot .reel-player {
+    margin-top: 0;
+    border-radius: 0;
+    width: 100%;
+    max-width: 100%;
+  }
+
+  .feed-list:not(.conf-feed) > .post-card:not(.preview) .post-media-slot img.post-media {
+    max-height: min(640px, 78dvh);
+    object-fit: cover;
+  }
+
+  .feed-list:not(.conf-feed) > .post-card:not(.preview) .post-media-slot .reel-player,
+  .feed-list:not(.conf-feed) > .post-card:not(.preview) .post-media-slot .reel-player .reel-video {
+    max-height: min(620px, 76dvh);
+  }
+
+  .feed-list:not(.conf-feed) > .post-card:not(.preview) .post-actions {
+    margin: 2px 0 0;
+    gap: 2px;
+    flex-wrap: nowrap;
+    min-width: 0;
+  }
+
+  .feed-list:not(.conf-feed) > .post-card:not(.preview) .post-actions button {
+    position: relative;
+    min-width: 38px;
+    min-height: 38px;
+    padding: 0 8px;
+    gap: 5px;
+    font-size: 12px;
+  }
+
+  .feed-list:not(.conf-feed) > .post-card:not(.preview) .post-actions button::after {
+    content: "";
+    position: absolute;
+    inset: -3px;
+  }
+
+  .feed-list:not(.conf-feed) > .post-card:not(.preview) .post-actions button:has(svg:only-child) {
+    width: 36px;
+    min-width: 36px;
+    height: 36px;
+    padding: 0;
+  }
+}
+
+@media (max-width: 360px) {
+  .feed-list:not(.conf-feed) > .post-card:not(.preview) .post-actions button {
+    min-width: 34px;
+    padding: 0 6px;
+    gap: 4px;
+    font-size: 11.5px;
+  }
+
+  .feed-list:not(.conf-feed) > .post-card:not(.preview) .post-actions button:has(svg:only-child) {
+    width: 34px;
+    min-width: 34px;
+    height: 34px;
+  }
+}
+
+html.native-app .feed-tabs {
+  background: var(--surface);
 }

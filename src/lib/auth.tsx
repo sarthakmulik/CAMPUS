@@ -14,6 +14,8 @@ import { cleanupNativePushOnLogout } from '../platform/nativePush'
 import { disablePush as disableWebPush } from './webPush'
 import { applyNativeRefreshedTokens, clearNativeAuthSession, syncNativeAuthSession } from '../platform/nativeAuthSync'
 import { onAppResume } from '../platform/lifecycle'
+import { clearOnlineTdRoomRef } from '../features/truth-or-dare/api/tdApi'
+import { clearPendingTdLaunch } from '../features/truth-or-dare/api/tdLaunchStorage'
 import * as db from './db'
 
 /**
@@ -316,6 +318,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       !isNativeApp ? disableWebPush().catch(() => undefined) : Promise.resolve(),
     ])
     clearNativeAuthSession()
+    clearPendingTdLaunch()
+    clearOnlineTdRoomRef()
     const previous = lastUserId.current
     lastUserId.current = null
     db.setCacheScope(null)
