@@ -56,7 +56,8 @@ import { tapHaptic } from './platform/haptics'
 import type { CampusPost, PollState, PostKind } from './types'
 import * as media from './lib/media'
 import { REEL_WINDOW_SECONDS } from './lib/media'
-import { prefetchSignedMedia } from './lib/signedMedia'
+import { prefetchFeedWindow } from './lib/feedPrefetcher'
+import { getScrollDirection, setPlaybackSuspended } from './lib/videoPlaybackManager'
 import { attachSheetDismiss } from './lib/sheetDismiss'
 
 /*
@@ -1092,16 +1093,17 @@ function CAMPUSApp() {
       // The database is the truth — an empty feed shows the empty state, not
       // the sample posts, so a live-but-empty campus is never misrepresented.
       setPosts(rows)
-      // Warm the next page and the first few images after the UI is idle.
-      // Never on the critical path: a metered connection should not pay for
-      // content the member may not scroll to.
+      // Warm initial visible cards + lightweight video posters right away;
+      // defer page-2 pagination fetch until the UI settles on full feeds.
       const warmKey = `${rows.length}:${rows[0]?.id ?? ''}`
-      if (rows.length >= 50 && warmedFeedRef.current !== warmKey) {
+      if (warmedFeedRef.current !== warmKey) {
         warmedFeedRef.current = warmKey
         window.setTimeout(() => {
-          void db.prefetchFeedPage(50, 20)
-          prefetchSignedMedia(rows.slice(0, 10).flatMap(post => post.media ?? []), 6)
-        }, 1200)
+          prefetchFeedWindow(rows, 0)
+          if (rows.length >= 50) {
+            void db.prefetchFeedPage(50, 20)
+          }
+        }, 120)
       }
       // refresh the authoritative poll snapshots for this page in one call;
       // ids the RPC does not answer for (e.g. un-created poll meta) resolve
@@ -1432,6 +1434,13 @@ function CAMPUSApp() {
     return result
   }, [posts, feedTab, following, blockedHandles, mutedHandles, profile?.college_id, profile?.academic?.collegeName, profile?.academic?.collegeShortName, consentState.personalizationEnabled, algoVersion, user?.id])
 
+  // Warm the top slice whenever the active Home tab slice changes.
+  useEffect(() => {
+    if (activeNav === 'Home' && visiblePosts.length > 0) {
+      prefetchFeedWindow(visiblePosts, 0)
+    }
+  }, [activeNav, feedTab, visiblePosts])
+
   /* ---- first-party sponsored placements ---------------------------------- */
   /* Admin-managed ads. The SERVER decides who sees an ad (college targeting,
    * schedule, creative, frequency) — the client just renders what it gets,
@@ -1645,6 +1654,35 @@ function CAMPUSApp() {
     if (!requireAuth('share content')) return
     setOpenShareTarget(target)
   }
+
+  // Pause background feed videos whenever a covering sheet or modal opens.
+  useEffect(() => {
+    const covered = Boolean(
+      composer
+      || trimOpen
+      || postCameraOpen
+      || editingPost
+      || deleteTarget
+      || (commentTarget && !detailOpen)
+      || reportTarget
+      || openShareTarget
+      || searchOpen
+      || consentModalOpen
+    )
+    setPlaybackSuspended('overlay', covered)
+  }, [
+    composer,
+    trimOpen,
+    postCameraOpen,
+    editingPost,
+    deleteTarget,
+    commentTarget,
+    detailOpen,
+    reportTarget,
+    openShareTarget,
+    searchOpen,
+    consentModalOpen,
+  ])
   /** null = no deep-linked reel pending; id = Discover should land on it */
   const [reelAutoOpen, setReelAutoOpen] = useState<string | null>(null)
   // deep links (#p/<id>) from shared posts: reels open in Discover, posts in
@@ -3553,7 +3591,7 @@ function CAMPUSApp() {
               </div>
             )}
             {feedLoading && <p className="feed-status" role="status">Loading the campus feed…</p>}
-            {feedItems.length ? feedItems.map(item => item.kind === 'sponsored'
+            {feedItems.length ? feedItems.map((item, idx) => item.kind === 'sponsored'
               ? <SponsoredCard
                   key={`ad-${item.ad.id}`}
                   ad={item.ad}
@@ -3563,6 +3601,19 @@ function CAMPUSApp() {
               : <PostCard
               key={item.post.id}
               post={item.post}
+              eager={idx < 4}
+              onNearViewport={() => {
+                const visibleIdx = visiblePosts.findIndex(p => p.id === item.post.id)
+                if (visibleIdx >= 0) {
+                  const dir = getScrollDirection()
+                  prefetchFeedWindow(
+                    visiblePosts,
+                    dir === 'down' ? visibleIdx + 1 : Math.max(0, visibleIdx - 1),
+                    undefined,
+                    dir,
+                  )
+                }
+              }}
               isOwn={Boolean(user && item.post.authorId && item.post.authorId === user.id && !item.post.anonymous)}
               poll={pollStateMap[item.post.id]}
               onVote={optionIds => votePoll(item.post, optionIds)}

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { useSavedFlag } from '../lib/bookmarks'
 import {
   BadgeCheck, BookOpen, Bookmark, Building2, ChartNoAxesColumn, Check, EyeOff, Flag, Heart,
@@ -8,6 +8,14 @@ import { relativeTime } from '../lib/db'
 import { useMenuDismiss } from '../lib/menuDismiss'
 import { extractPostFeatures } from '../lib/algorithm/features'
 import * as telemetry from '../lib/telemetry'
+import {
+  defaultAspectRatioForPost,
+  getCachedMediaDims,
+  isPortrait9x16,
+  type MediaDimSource,
+  recordMediaDims,
+  subscribeMediaDims,
+} from '../lib/mediaAspect'
 import { useSignedMedia, useSignedMediaUrl } from '../lib/signedMedia'
 import type { CampusPost, PollState } from '../types'
 import RichText from './RichText'
@@ -36,6 +44,151 @@ export interface PostCardProps {
   poll?: PollState | null
   /** submits the whole selection; resolves success so the UI can roll back */
   onVote?: (optionIds: string[]) => Promise<boolean>
+  /** Above-the-fold priority hint (disables observer delay for top cards). */
+  eager?: boolean
+  /** Triggered once when the post enters the lookahead band (~900px). */
+  onNearViewport?: () => void
+}
+
+const VIDEO_URL_RE = /\.(mp4|webm|mov|m4v|ogv)(?:[?#]|$)/i
+
+function PostHeader({
+  post,
+  isOwn,
+  canActOnAuthor,
+  menuOpen,
+  setMenuOpen,
+  menuWrapRef,
+  onOpenMention,
+  onEdit,
+  onDelete,
+  onPin,
+  onReport,
+  onShare,
+  onMute,
+  onBlock,
+  onMessage,
+}: {
+  post: CampusPost
+  isOwn: boolean
+  canActOnAuthor: boolean
+  menuOpen: boolean
+  setMenuOpen: (next: boolean | ((v: boolean) => boolean)) => void
+  menuWrapRef: RefObject<HTMLDivElement>
+  onOpenMention: (profileId: string) => void
+  onEdit: () => void
+  onDelete: () => void
+  onPin?: () => void
+  onReport: () => void
+  onShare: () => void
+  onMute: () => void
+  onBlock: () => void
+  onMessage: () => void
+}) {
+  return (
+    <div className="post-head">
+      <button
+        className={`post-author-link${post.anonymous || !post.authorId ? ' static' : ''}`}
+        onClick={() => { if (!post.anonymous && post.authorId) onOpenMention(post.authorId) }}
+        aria-label={post.anonymous ? 'Anonymous confession' : `Open ${post.author}'s profile`}
+        tabIndex={post.anonymous || !post.authorId ? -1 : 0}
+      >
+        <span className={`avatar post-avatar ${post.anonymous ? 'anonymous-avatar' : ''}`}>
+          {post.anonymous ? <BookOpen size={21}/> : post.initials}
+        </span>
+        <span className="post-id">
+          <span className="post-namerow">
+            <b>{post.author}</b>
+            {post.authorVerified && <BadgeCheck size={15} className="verified-tick" aria-label="Verified"/>}
+          </span>
+          <span className="post-idline">
+            {post.handle && <span>{post.handle}</span>}
+            <i>·</i>
+            <span>{post.time}</span>
+            {post.editedAt && <><i>·</i><span className="edited-marker">edited {relativeTime(post.editedAt)}</span></>}
+            {post.college && <><i>·</i><span>{post.college}</span></>}
+          </span>
+        </span>
+      </button>
+      <div ref={menuWrapRef} className="post-menu-wrap" style={{ display: 'contents' }}>
+        <button className="icon-button more-button" onClick={() => setMenuOpen(v => !v)} aria-label="More options">
+          <MoreHorizontal size={20}/>
+        </button>
+        {menuOpen && (
+          <div className="post-menu">
+            {isOwn && <button onClick={() => { onEdit(); setMenuOpen(false) }}><Pencil size={15}/> Edit post</button>}
+            {isOwn && <button className="danger" onClick={() => { onDelete(); setMenuOpen(false) }}><Trash2 size={15}/> Delete post</button>}
+            {onPin && <button onClick={() => { onPin(); setMenuOpen(false) }}>{post.isPinned ? <><Pin size={15}/> Unpin from top</> : <><Pin size={15}/> Pin to top</>}</button>}
+            <button onClick={() => { onReport(); setMenuOpen(false) }}><Flag size={15}/> Report post</button>
+            <button onClick={() => { onShare(); setMenuOpen(false) }}><Share2 size={15}/> Copy post text</button>
+            {canActOnAuthor && !isOwn && <button onClick={() => { onMute(); setMenuOpen(false) }}><VolumeX size={15}/> Mute {post.handle}</button>}
+            {canActOnAuthor && !isOwn && <button onClick={() => { onBlock(); setMenuOpen(false) }}><EyeOff size={15}/> Block {post.handle}</button>}
+            {canActOnAuthor && !isOwn && <button onClick={() => { onMessage(); setMenuOpen(false) }}><MessageCircle size={15}/> Message {post.handle}</button>}
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
+
+function PostMedia({ children }: { children: ReactNode }) {
+  return <div className="post-media-slot">{children}</div>
+}
+
+function PostActions({
+  post,
+  saved,
+  onLike,
+  onComment,
+  onRepost,
+  onShare,
+  onSave,
+  onReport,
+}: {
+  post: CampusPost
+  saved: boolean
+  onLike: () => void
+  onComment: () => void
+  onRepost: () => void
+  onShare: () => void
+  onSave: () => void
+  onReport: () => void
+}) {
+  return (
+    <div className="post-actions" onMouseDown={e => { if ((e.target as HTMLElement).closest('button')) e.preventDefault() }}>
+      <button className={post.liked ? 'liked' : ''} onClick={onLike} aria-label={`Like post (${post.likes})`}>
+        <Heart size={19} fill={post.liked ? 'currentColor' : 'none'}/><span>{post.likes}</span>
+      </button>
+      <button onClick={onComment} aria-label={`Comment (${post.comments})`}>
+        <MessageCircle size={19}/><span>{post.comments}</span>
+      </button>
+      <button className={post.reposted ? 'reposted' : ''} onClick={onRepost} aria-label={`Repost (${post.reposts})`}>
+        <Repeat2 size={19}/><span>{post.reposts}</span>
+      </button>
+      <button onClick={onShare} aria-label="Share">
+        <Share2 size={18}/>
+      </button>
+      <span className="action-spacer"/>
+      <button className={saved ? 'saved' : ''} onClick={onSave} aria-label={saved ? 'Remove saved post' : 'Save post'}>
+        <Bookmark size={19} fill={saved ? 'currentColor' : 'none'}/>
+      </button>
+      <button onClick={onReport} aria-label="Report">
+        <Flag size={18}/>
+      </button>
+    </div>
+  )
+}
+
+function PostBadges({ post }: { post: CampusPost }) {
+  if (!post.trending && !post.anonymous && !post.tag && post.audience !== 'college') return null
+  return (
+    <div className="post-badges">
+      {post.trending && <span className="badge trending-badge"><Sparkles size={12}/> Trending</span>}
+      {post.anonymous && <span className="badge confession-badge">😳 Confession</span>}
+      {post.tag && <span className="badge college-badge">{post.tag}</span>}
+      {post.audience === 'college' && <span className="badge audience-badge"><Building2 size={12}/> My College</span>}
+    </div>
+  )
 }
 
 /** "Ends in 2 days 5 hours" / "Ended 3 hours ago" — derived from the DB's
@@ -190,27 +343,89 @@ export function PollBlock({ poll, onVote }: { poll: PollState; onVote?: (optionI
 export function PostCard({
   post, isOwn, onLike, onSave, onComment, onShare, onReport, onRepost,
   onBlock, onMute, onEdit, onDelete, onMessage, onPin, onOpenMention, onOpenTag,
-  poll, onVote,
+  poll, onVote, eager = false, onNearViewport,
 }: PostCardProps) {
   const [menuOpen, setMenuOpen] = useState(false)
-  const menuWrapRef = useRef<HTMLDivElement | null>(null)
+  const menuWrapRef = useRef<HTMLDivElement>(null)
   useMenuDismiss(menuOpen, () => setMenuOpen(false), () => [menuWrapRef.current])
   const [slide, setSlide] = useState(0)
-  // Reel cards defer their video until the card nears the viewport: a long
-  // feed would otherwise mint + preload video bytes for every reel loaded.
-  // Latches once seen so scrolling back never re-mints or re-buffers.
-  const [seen, setSeen] = useState(post.kind !== 'reel')
-  const cardRef = useRef<HTMLElement | null>(null)
+  const rawMediaList = post.media?.filter(Boolean) ?? []
+  const rawMediaCount = rawMediaList.length
+  const isVideoPost = rawMediaCount === 1 && (post.kind === 'reel' || VIDEO_URL_RE.test(rawMediaList[0]))
+  const aspectSources = [...rawMediaList, post.thumbnailUrl]
+  const [dims, setDims] = useState(() => getCachedMediaDims(aspectSources))
+  const [imgLoaded, setImgLoaded] = useState(false)
+
+  // Reset image opacity fade & sync aspect cache when post changes.
   useEffect(() => {
-    if (seen) return
+    setImgLoaded(false)
+    setDims(getCachedMediaDims([...(post.media?.filter(Boolean) ?? []), post.thumbnailUrl]))
+  }, [post.id, post.media, post.thumbnailUrl])
+
+  // Subscribe to offscreen lookahead decoder so exact dimensions arrive BEFORE viewport entry.
+  useEffect(() => {
+    if (!rawMediaCount) return
+    const sync = () => {
+      const next = getCachedMediaDims([...(post.media?.filter(Boolean) ?? []), post.thumbnailUrl])
+      if (next) setDims(prev => (prev && prev.width === next.width && prev.height === next.height && prev.source === next.source ? prev : next))
+    }
+    sync()
+    return subscribeMediaDims(sync)
+  }, [rawMediaCount, post.media, post.thumbnailUrl])
+
+  // Mount media URL resolution smoothly ~950px before entering the viewport
+  // (eagerly on the top above-the-fold cards), and activate video readiness
+  // once near the viewport (~320px).
+  const [seen, setSeen] = useState(() => Boolean(eager))
+  const [nearVideo, setNearVideo] = useState(() => Boolean(eager && isVideoPost))
+  const cardRef = useRef<HTMLElement | null>(null)
+  const onNearRef = useRef(onNearViewport)
+  onNearRef.current = onNearViewport
+  const nearFiredRef = useRef(false)
+
+  useEffect(() => {
+    nearFiredRef.current = false
+  }, [post.id])
+
+  useEffect(() => {
+    if (seen && (!isVideoPost || nearVideo) && nearFiredRef.current) return
     const node = cardRef.current
-    if (!node || typeof IntersectionObserver === 'undefined') { setSeen(true); return }
-    const observer = new IntersectionObserver(entries => {
-      if (entries.some(entry => entry.isIntersecting)) { setSeen(true); observer.disconnect() }
-    }, { rootMargin: '400px' })
-    observer.observe(node)
-    return () => observer.disconnect()
-  }, [seen])
+    if (!node || typeof IntersectionObserver === 'undefined') {
+      setSeen(true)
+      setNearVideo(true)
+      if (!nearFiredRef.current) {
+        nearFiredRef.current = true
+        onNearRef.current?.()
+      }
+      return
+    }
+    const cleanups: Array<() => void> = []
+    if (!seen || !nearFiredRef.current) {
+      const lookaheadObserver = new IntersectionObserver(entries => {
+        if (!entries.some(entry => entry.isIntersecting)) return
+        setSeen(true)
+        if (!nearFiredRef.current) {
+          nearFiredRef.current = true
+          onNearRef.current?.()
+        }
+        lookaheadObserver.disconnect()
+      }, { rootMargin: '950px 0px' })
+      lookaheadObserver.observe(node)
+      cleanups.push(() => lookaheadObserver.disconnect())
+    }
+    if (isVideoPost && !nearVideo) {
+      const videoObserver = new IntersectionObserver(entries => {
+        if (!entries.some(entry => entry.isIntersecting)) return
+        setNearVideo(true)
+        videoObserver.disconnect()
+      }, { rootMargin: '320px 0px' })
+      videoObserver.observe(node)
+      cleanups.push(() => videoObserver.disconnect())
+    }
+    return () => {
+      for (const cleanup of cleanups) cleanup()
+    }
+  }, [seen, nearVideo, isVideoPost, post.id])
 
   // Behavioral dwell / impression / skip tracking for the ranking engine.
   // Respects user consent internally inside telemetry.recordBehavioralSignal.
@@ -261,7 +476,7 @@ export function PostCard({
   // 0051 + 0080 + 0081: media sources, private B2 videos, and restricted thumbnails
   // mint short-lived signed URLs per caller; hold a skeleton until resolution settles.
   const media = useSignedMedia(seen ? post.media ?? null : null, post.id)
-  const thumb = useSignedMediaUrl(seen && post.kind === 'reel' ? post.thumbnailUrl ?? null : null, post.id)
+  const thumb = useSignedMediaUrl(seen && isVideoPost ? post.thumbnailUrl ?? null : null, post.id)
   const mediaRetriedRef = useRef(false)
   useEffect(() => { mediaRetriedRef.current = false }, [post.id])
   const slides = media.urls.filter(Boolean)
@@ -281,27 +496,92 @@ export function PostCard({
     const track = trackRef.current
     if (track) track.scrollTo({ left: index * track.clientWidth, behavior: 'smooth' })
   }
-  const mediaBlock = !seen ? (
-    <div className="reel-player reel-player-deferred" aria-hidden="true"><Play size={26}/></div>
-  ) : !media.ready ? (
-    <div className="post-media media-loading" aria-label="Loading media"/>
-  ) : slides.length === 1 ? (
-    post.kind === 'reel'
-      ? <ReelPlayer
-          src={slides[0]}
-          poster={thumb.url}
-          onMediaError={() => {
-            if (!mediaRetriedRef.current && post.media?.[0]) {
-              mediaRetriedRef.current = true
-              void media.refresh(post.media[0])
-            }
+  const reservedRatio = dims?.ratio ?? defaultAspectRatioForPost(isVideoPost ? 'reel' : post.kind, rawMediaCount)
+  const handleReelDimensions = useCallback((width: number, height: number, sourceKind: MediaDimSource = 'video') => {
+    const updated = recordMediaDims([post.thumbnailUrl, post.media?.[0]], width, height, sourceKind)
+    if (updated) setDims(updated)
+  }, [post.thumbnailUrl, post.media])
+
+  const hasVisibleMedia = rawMediaCount > 0 && !(media.ready && slides.length === 0)
+  const mediaBlock = rawMediaCount === 0 ? null : !seen || !media.ready ? (
+    <div
+      className={`post-media-box media-loading${isVideoPost ? ' is-reel' : rawMediaCount > 1 ? ' is-carousel' : ''}`}
+      style={{ aspectRatio: String(reservedRatio) }}
+      aria-label={seen ? 'Loading media' : undefined}
+      aria-hidden={!seen ? 'true' : undefined}
+    >
+      {isVideoPost && thumb.url && (
+        <img
+          className="post-media-poster"
+          src={thumb.url}
+          alt=""
+          aria-hidden="true"
+          decoding="async"
+          onLoad={e => {
+            const img = e.currentTarget
+            handleReelDimensions(img.naturalWidth, img.naturalHeight, 'poster')
           }}
         />
-      : <img className="post-media" src={slides[0]} alt="" loading="lazy"/>
+      )}
+      {isVideoPost && (
+        <span className="reel-deferred-badge" aria-hidden="true"><Play size={26}/></span>
+      )}
+    </div>
+  ) : slides.length === 1 ? (
+    isVideoPost
+      ? <div className="post-media-box is-reel" style={{ aspectRatio: String(reservedRatio) }}>
+          <ReelPlayer
+            src={slides[0]}
+            poster={thumb.url}
+            aspectRatio={reservedRatio}
+            preloadMode={nearVideo || !dims ? 'metadata' : 'none'}
+            playbackKey={post.id}
+            onDimensions={handleReelDimensions}
+            onMediaError={() => {
+              if (!mediaRetriedRef.current && post.media?.[0]) {
+                mediaRetriedRef.current = true
+                void media.refresh(post.media[0])
+              }
+            }}
+          />
+        </div>
+      : <div
+          className={`post-media-box${imgLoaded ? ' is-loaded' : ' is-loading'}`}
+          style={{ aspectRatio: String(reservedRatio) }}
+        >
+          <img
+            className={`post-media${imgLoaded ? ' loaded' : ''}`}
+            src={slides[0]}
+            alt=""
+            loading={eager ? 'eager' : 'lazy'}
+            decoding="async"
+            fetchPriority={eager ? 'high' : 'auto'}
+            onLoad={e => {
+              const img = e.currentTarget
+              const recorded = recordMediaDims([post.media?.[0], slides[0]], img.naturalWidth, img.naturalHeight, 'image')
+              if (recorded) setDims(recorded)
+              setImgLoaded(true)
+            }}
+          />
+        </div>
   ) : slides.length > 1 ? (
     <div className="carousel" role="group" aria-label="Image carousel">
       <div className="carousel-track" data-no-page-swipe="true" ref={trackRef} onScroll={onTrackScroll}>
-        {slides.map(url => <img key={url} src={url} alt="" loading="lazy" draggable={false}/>)}
+        {slides.map((url, idx) => (
+          <img
+            key={url}
+            src={url}
+            alt=""
+            loading={eager && idx === 0 ? 'eager' : 'lazy'}
+            decoding="async"
+            draggable={false}
+            onLoad={e => {
+              if (idx !== 0) return
+              const img = e.currentTarget
+              recordMediaDims([post.media?.[0], url], img.naturalWidth, img.naturalHeight)
+            }}
+          />
+        ))}
       </div>
       {slides.length > 1 && <div className="carousel-dots">{slides.map((url, index) => <button key={url} className={index === slide ? 'on' : ''} onClick={() => goSlide(index)} aria-label={`Image ${index + 1} of ${slides.length}`}/>)}</div>}
       {slides.length > 1 && <>
@@ -317,34 +597,76 @@ export function PostCard({
         ? <p className="poll-hint">Poll results are unavailable right now.</p>
         : <PollBlock poll={poll} onVote={onVote}/>
   ) : null
-  return <article className="post-card" ref={cardRef}>
-    <div className="post-head">
-      <button
-        className={`post-author-link${post.anonymous || !post.authorId ? ' static' : ''}`}
-        onClick={() => { if (!post.anonymous && post.authorId) onOpenMention(post.authorId) }}
-        aria-label={post.anonymous ? 'Anonymous confession' : `Open ${post.author}'s profile`}
-        tabIndex={post.anonymous || !post.authorId ? -1 : 0}
-      >
-        <span className={`avatar post-avatar ${post.anonymous?'anonymous-avatar':''}`}>{post.anonymous?<BookOpen size={21}/>:post.initials}</span>
-        <span className="post-id">
-          <span className="post-namerow"><b>{post.author}</b>{post.authorVerified&&<BadgeCheck size={15} className="verified-tick" aria-label="Verified"/>}</span>
-          <span className="post-idline">{post.handle&&<span>{post.handle}</span>}<i>·</i><span>{post.time}</span>{post.editedAt&&<><i>·</i><span className="edited-marker">edited {relativeTime(post.editedAt)}</span></>}{post.college&&<><i>·</i><span>{post.college}</span></>}</span>
-        </span>
-      </button>
-      <div ref={menuWrapRef} className="post-menu-wrap" style={{ display: 'contents' }}><button className="icon-button more-button" onClick={() => setMenuOpen(v=>!v)} aria-label="More options"><MoreHorizontal size={20}/></button>{menuOpen&&<div className="post-menu">{isOwn&&<button onClick={()=>{onEdit();setMenuOpen(false)}}><Pencil size={15}/> Edit post</button>}{isOwn&&<button className="danger" onClick={()=>{onDelete();setMenuOpen(false)}}><Trash2 size={15}/> Delete post</button>}{onPin&&<button onClick={()=>{onPin();setMenuOpen(false)}}>{post.isPinned?<><Pin size={15}/> Unpin from top</>:<><Pin size={15}/> Pin to top</>}</button>}<button onClick={()=>{onReport();setMenuOpen(false)}}><Flag size={15}/> Report post</button><button onClick={()=>{onShare();setMenuOpen(false)}}><Share2 size={15}/> Copy post text</button>{canActOnAuthor&&!isOwn&&<button onClick={()=>{onMute();setMenuOpen(false)}}><VolumeX size={15}/> Mute {post.handle}</button>}{canActOnAuthor&&!isOwn&&<button onClick={()=>{onBlock();setMenuOpen(false)}}><EyeOff size={15}/> Block {post.handle}</button>}{canActOnAuthor&&!isOwn&&<button onClick={()=>{onMessage();setMenuOpen(false)}}><MessageCircle size={15}/> Message {post.handle}</button>}</div>}</div>
-    </div>
-    <div className="post-content">
-      {/* meaningful scope chip only: a college-scoped post announces exactly
-          who can see it (0049). Ordinary public posts get no label. */}
-      {(post.trending || post.anonymous || post.tag || post.audience === 'college') && <div className="post-badges">{post.trending&&<span className="badge trending-badge"><Sparkles size={12}/> Trending</span>}{post.anonymous&&<span className="badge confession-badge">😳 Confession</span>}{post.tag&&<span className="badge college-badge">{post.tag}</span>}{post.audience === 'college'&&<span className="badge audience-badge"><Building2 size={12}/> My College</span>}</div>}
-      {(slides.length === 0 && post.kind !== 'poll') && <p className="post-body"><RichText text={post.body} onMention={onOpenMention} onHashtag={onOpenTag}/></p>}
-      {post.kind === 'poll' && <p className="post-body poll-question">{slides.length === 0 ? <RichText text={post.body} onMention={onOpenMention} onHashtag={onOpenTag}/> : post.body}</p>}
-      {mediaBlock && <div className="post-media-slot">{mediaBlock}</div>}
-      {pollBlock}
-      <div className="post-actions" onMouseDown={e => { if ((e.target as HTMLElement).closest('button')) e.preventDefault() }}><button className={post.liked?'liked':''} onClick={onLike} aria-label={`Like post (${post.likes})`}><Heart size={19} fill={post.liked?'currentColor':'none'}/><span>{post.likes}</span></button><button onClick={onComment} aria-label={`Comment (${post.comments})`}><MessageCircle size={19}/><span>{post.comments}</span></button><button className={post.reposted?'reposted':''} onClick={onRepost} aria-label={`Repost (${post.reposts})`}><Repeat2 size={19}/><span>{post.reposts}</span></button><button onClick={onShare} aria-label="Share"><Share2 size={18}/></button><span className="action-spacer"/><button className={saved?'saved':''} onClick={onSave} aria-label={saved ? 'Remove saved post' : 'Save post'}><Bookmark size={19} fill={saved?'currentColor':'none'}/></button><button onClick={onReport} aria-label="Report"><Flag size={18}/></button></div>
-      {(slides.length > 0 && post.kind !== 'poll') && <p className="post-body post-caption"><RichText text={post.body} onMention={onOpenMention} onHashtag={onOpenTag}/></p>}
-    </div>
-  </article>
+  const isVideo9x16 = isVideoPost && isPortrait9x16(dims)
+  const headerEl = (
+    <PostHeader
+      post={post}
+      isOwn={isOwn}
+      canActOnAuthor={canActOnAuthor}
+      menuOpen={menuOpen}
+      setMenuOpen={setMenuOpen}
+      menuWrapRef={menuWrapRef}
+      onOpenMention={onOpenMention}
+      onEdit={onEdit}
+      onDelete={onDelete}
+      onPin={onPin}
+      onReport={onReport}
+      onShare={onShare}
+      onMute={onMute}
+      onBlock={onBlock}
+      onMessage={onMessage}
+    />
+  )
+  const actionsEl = (
+    <PostActions
+      post={post}
+      saved={saved}
+      onLike={onLike}
+      onComment={onComment}
+      onRepost={onRepost}
+      onShare={onShare}
+      onSave={onSave}
+      onReport={onReport}
+    />
+  )
+
+  if (isVideo9x16 && mediaBlock) {
+    return (
+      <article className="post-card is-video-9x16" ref={cardRef}>
+        <PostMedia>
+          {headerEl}
+          {mediaBlock}
+        </PostMedia>
+        <div className="post-content">
+          {actionsEl}
+          {(hasVisibleMedia && post.kind !== 'poll') && (
+            <p className="post-body post-caption">
+              <RichText text={post.body} onMention={onOpenMention} onHashtag={onOpenTag}/>
+            </p>
+          )}
+          <PostBadges post={post}/>
+          {pollBlock}
+        </div>
+      </article>
+    )
+  }
+
+  return (
+    <article className="post-card" ref={cardRef}>
+      {headerEl}
+      <div className="post-content">
+        {/* meaningful scope chip only: a college-scoped post announces exactly
+            who can see it (0049). Ordinary public posts get no label. */}
+        <PostBadges post={post}/>
+        {(!hasVisibleMedia && post.kind !== 'poll') && <p className="post-body"><RichText text={post.body} onMention={onOpenMention} onHashtag={onOpenTag}/></p>}
+        {post.kind === 'poll' && <p className="post-body poll-question">{!hasVisibleMedia ? <RichText text={post.body} onMention={onOpenMention} onHashtag={onOpenTag}/> : post.body}</p>}
+        {mediaBlock && <PostMedia>{mediaBlock}</PostMedia>}
+        {pollBlock}
+        {actionsEl}
+        {(hasVisibleMedia && post.kind !== 'poll') && <p className="post-body post-caption"><RichText text={post.body} onMention={onOpenMention} onHashtag={onOpenTag}/></p>}
+      </div>
+    </article>
+  )
 }
 
 export default PostCard

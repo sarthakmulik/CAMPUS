@@ -3503,15 +3503,39 @@ export function postLink(postId: string): string {
   return `${publicWebOrigin()}${window.location.pathname}#p/${postId}`
 }
 
-/** Copy text to the clipboard; returns an error message or null. */
+/** Copy text to the clipboard with Android WebView fallback; returns an error message or null. */
 export async function copyToClipboard(text: string): Promise<string | null> {
-  try {
-    if (!navigator.clipboard?.writeText) return 'Your browser does not offer a clipboard here.'
-    await navigator.clipboard.writeText(text)
-    return null
-  } catch {
-    return 'Your browser blocked the clipboard. Select the text instead.'
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text)
+      return null
+    } catch {
+      /* fall through to legacy textarea copy for Android WebView / restricted contexts */
+    }
   }
+  if (typeof document !== 'undefined') {
+    let textarea: HTMLTextAreaElement | null = null
+    try {
+      textarea = document.createElement('textarea')
+      textarea.value = text
+      textarea.setAttribute('readonly', '')
+      textarea.style.position = 'fixed'
+      textarea.style.left = '-9999px'
+      textarea.style.top = '0'
+      textarea.style.opacity = '0'
+      document.body.appendChild(textarea)
+      textarea.focus()
+      textarea.select()
+      textarea.setSelectionRange(0, text.length)
+      const ok = document.execCommand('copy')
+      document.body.removeChild(textarea)
+      textarea = null
+      if (ok) return null
+    } catch {
+      if (textarea?.parentNode) textarea.parentNode.removeChild(textarea)
+    }
+  }
+  return 'Could not copy to clipboard.'
 }
 
 /**

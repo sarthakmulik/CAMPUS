@@ -204,6 +204,7 @@ export function computeContextMenuPosition(params: {
   topSafeBoundary: number
   bottomSafeBoundary: number
   preferRight?: boolean
+  preferAbove?: boolean
 }): { left: number; top: number; originY: 'top' | 'bottom' } {
   const {
     anchor,
@@ -214,6 +215,7 @@ export function computeContextMenuPosition(params: {
     topSafeBoundary,
     bottomSafeBoundary,
     preferRight = true,
+    preferAbove = false,
   } = params
 
   const minTop = Math.max(8, topSafeBoundary)
@@ -226,7 +228,15 @@ export function computeContextMenuPosition(params: {
   let top: number
   let originY: 'top' | 'bottom' = 'top'
 
-  if (spaceBelow >= menuHeight || spaceBelow >= spaceAbove) {
+  if (preferAbove) {
+    if (spaceAbove >= menuHeight || spaceAbove >= spaceBelow) {
+      top = Math.min(Math.max(anchor.top - menuHeight - 6, minTop), maxTopAllowed)
+      originY = 'bottom'
+    } else {
+      top = Math.min(Math.max(anchor.bottom + 6, minTop), maxTopAllowed)
+      originY = 'top'
+    }
+  } else if (spaceBelow >= menuHeight || spaceBelow >= spaceAbove) {
     top = Math.min(Math.max(anchor.bottom + 6, minTop), maxTopAllowed)
     originY = 'top'
   } else {
@@ -235,8 +245,8 @@ export function computeContextMenuPosition(params: {
   }
 
   const desiredLeft = preferRight
-    ? anchor.right - menuWidth - 10
-    : anchor.left + 12
+    ? anchor.right - menuWidth - 4
+    : anchor.left + 4
   const maxLeft = Math.max(8, viewportWidth - menuWidth - 8)
   const left = Math.min(Math.max(8, desiredLeft), maxLeft)
 

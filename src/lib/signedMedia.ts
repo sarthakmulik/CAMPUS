@@ -337,7 +337,7 @@ export function clearSignedMediaSession(): void {
 /**
  * Warm signed media before it scrolls into view (next feed page, reels strip).
  */
-export function prefetchSignedMedia(sources: string[] | null | undefined, limit = 6): void {
+export function prefetchSignedMedia(sources: string[] | null | undefined, limit = 6, postId?: string): void {
   const list = sources?.filter(Boolean) ?? []
   let queued = 0
   for (const source of list) {
@@ -345,7 +345,7 @@ export function prefetchSignedMedia(sources: string[] | null | undefined, limit 
     if (!requiresSignedMedia(source)) continue
     const hit = store.get(source)
     if (hit && ((hit.url && hit.exp > Date.now()) || hit.pending)) continue
-    void enqueueSignedMedia(source)
+    void enqueueSignedMedia(source, postId)
     queued += 1
   }
 }

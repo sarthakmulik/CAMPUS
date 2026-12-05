@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import {
   Bookmark, Building2, Flag, Heart, MessageCircle, MoreHorizontal,
   Play, Share2, Volume2, VolumeX,
@@ -10,13 +10,30 @@ import {
 import type { CampusPost } from '../types'
 import * as bk from '../lib/bookmarks'
 import { useSavedFlag } from '../lib/bookmarks'
-import { prefetchSignedMedia, useSignedMedia, useSignedMediaUrl } from '../lib/signedMedia'
+import { getCachedMediaDims, probeAndWarmImage, recordMediaDims } from '../lib/mediaAspect'
+import {
+  prefetchSignedMedia,
+  resolveSignedMediaList,
+  useSignedMedia,
+  useSignedMediaUrl,
+} from '../lib/signedMedia'
+import {
+  clearManualPauseForKey,
+  coordinateReelsSlidePlayback,
+  getAdaptivePreloadBudget,
+  getPreferredVideoMuted,
+  registerManagedVideo,
+  setPlaybackSurface,
+  setPreferredVideoMuted,
+  subscribePlaybackResume,
+  subscribeVideoMuted,
+  toggleUserPlayback,
+} from '../lib/videoPlaybackManager'
 import { extractPostFeatures } from '../lib/algorithm/features'
 import { rankReelsFeed } from '../lib/algorithm/ranker'
 import { peekUserModel } from '../lib/algorithm/userModel'
 import * as telemetry from '../lib/telemetry'
 import { tapHaptic } from '../platform/haptics'
-import { onAppPause, onAppResume } from '../platform/lifecycle'
 import CommentsSheet from './CommentsSheet'
 import type { ShareTarget } from './chat/ShareContentSheet'
 
@@ -49,8 +66,27 @@ export default function ReelsFeed({ userId, identity, requireAuth, flash, onRepo
   const [reels, setReels] = useState<CampusPost[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
-  const [muted, setMuted] = useState(true)
+  const [muted, setMuted] = useState(() => getPreferredVideoMuted())
   const [activeIndex, setActiveIndex] = useState(0)
+  const [swipeDir, setSwipeDir] = useState<1 | -1>(1)
+  const prevActiveIndexRef = useRef(0)
+
+  useEffect(() => {
+    if (activeIndex !== prevActiveIndexRef.current) {
+      setSwipeDir(activeIndex >= prevActiveIndexRef.current ? 1 : -1)
+      prevActiveIndexRef.current = activeIndex
+    }
+  }, [activeIndex])
+
+  // Ensure Reels holds exclusive video playback ownership while mounted.
+  useEffect(() => {
+    setPlaybackSurface('reels')
+    const unsubMute = subscribeVideoMuted(setMuted)
+    return () => {
+      unsubMute()
+      setPlaybackSurface('feed')
+    }
+  }, [])
   const [moreMenuFor, setMoreMenuFor] = useState<string | null>(null)
   const [commentsFor, setCommentsFor] = useState<CampusPost | null>(null)
   const stageRef = useRef<HTMLDivElement | null>(null)
@@ -134,18 +170,29 @@ export default function ReelsFeed({ userId, identity, requireAuth, flash, onRepo
     void loadPage()
   }, [userId, loadPage])
 
-  // Next-reel lookahead prefetch: pre-resolve signed URLs for both video media
-  // and thumbnails for the next four slides so rapid vertical swiping paints cleanly.
+  // Direction-aware Reels lookahead prefetch: pre-resolve posters AND upcoming
+  // video signed URLs along the user's swipe direction.
   useEffect(() => {
-    const upcoming: string[] = []
-    for (const offset of [1, 2, 3, 4]) {
+    const budget = getAdaptivePreloadBudget()
+    const offsets = budget.constrained
+      ? [swipeDir * 1, -swipeDir * 1]
+      : [swipeDir * 1, swipeDir * 2, swipeDir * 3, -swipeDir * 1]
+    for (const offset of offsets) {
       const r = reels[activeIndex + offset]
       if (!r) continue
-      if (r.thumbnailUrl) upcoming.push(r.thumbnailUrl)
-      if (r.media?.length) upcoming.push(...r.media)
+      if (r.thumbnailUrl) {
+        const thumbSrc = r.thumbnailUrl
+        const videoSrc = r.media?.[0]
+        void resolveSignedMediaList([thumbSrc], r.id).then(res => {
+          if (res.urls[0]) void probeAndWarmImage(res.urls[0], [thumbSrc, videoSrc], 'poster')
+        }).catch(() => {})
+      }
+      const absOff = Math.abs(offset)
+      if (absOff <= Math.max(1, budget.maxAutoUpcoming + 1) && r.media?.length) {
+        prefetchSignedMedia(r.media, 1, r.id)
+      }
     }
-    if (upcoming.length > 0) prefetchSignedMedia(upcoming, 8)
-  }, [activeIndex, reels])
+  }, [activeIndex, swipeDir, reels])
 
   // Track watch completion / skip when changing active reel or leaving Reels
   useEffect(() => {
@@ -348,27 +395,45 @@ export default function ReelsFeed({ userId, identity, requireAuth, flash, onRepo
     <div className="reels-stage" ref={stageRef} onScroll={onStageScroll}>
       {reels.length === 0
         ? <div className="reels-status"><b>No reels yet</b><span>Be the first to post a reel to your campus.</span><button className="reels-retry" onClick={onCreateReel}>Post a reel</button></div>
-        : reels.map((post, index) =>
-            <ReelSlide
-              key={post.id}
-              post={post}
-              active={index === activeIndex}
-              near={index >= activeIndex - 1 && index <= activeIndex + 2}
-              preloadMode={index === activeIndex || index === activeIndex + 1 ? 'auto' : 'metadata'}
-              muted={muted}
-              onToggleMute={() => setMuted(m => !m)}
-              onLikeTap={forceLike => void likeReel(post, forceLike)}
-              onToggleLike={() => void likeReel(post)}
-              onSave={() => saveReel(post)}
-              onComment={() => openReelComments(post)}
-              onShare={() => shareReel(post)}
-              onReport={() => onReport(post)}
-              menuOpen={moreMenuFor === post.id}
-              onMenu={() => setMoreMenuFor(current => current === post.id ? null : post.id)}
-              onMenuClose={() => setMoreMenuFor(null)}
-              onOpenAuthor={onOpenAuthor}
-            />
-          )}
+        : reels.map((post, index) => {
+            const budget = getAdaptivePreloadBudget()
+            const diff = index - activeIndex
+            const aheadRank = diff * swipeDir
+            const nearWindow = index === activeIndex
+              || (aheadRank > 0 && aheadRank <= 2)
+              || (aheadRank === -1)
+            const slidePreload: 'none' | 'metadata' | 'auto' =
+              index === activeIndex
+                ? 'auto'
+                : aheadRank === 1 && budget.maxAutoUpcoming >= 1
+                  ? 'auto'
+                  : aheadRank === 2 && budget.maxAutoUpcoming >= 2
+                    ? 'auto'
+                    : nearWindow
+                      ? 'metadata'
+                      : 'none'
+            return (
+              <ReelSlide
+                key={post.id}
+                post={post}
+                active={index === activeIndex}
+                near={nearWindow}
+                preloadMode={slidePreload}
+                muted={muted}
+                onToggleMute={() => setPreferredVideoMuted(!muted)}
+                onLikeTap={forceLike => void likeReel(post, forceLike)}
+                onToggleLike={() => void likeReel(post)}
+                onSave={() => saveReel(post)}
+                onComment={() => openReelComments(post)}
+                onShare={() => shareReel(post)}
+                onReport={() => onReport(post)}
+                menuOpen={moreMenuFor === post.id}
+                onMenu={() => setMoreMenuFor(current => current === post.id ? null : post.id)}
+                onMenuClose={() => setMoreMenuFor(null)}
+                onOpenAuthor={onOpenAuthor}
+              />
+            )
+          })}
       {loading && reels.length > 0 && <div className="reels-loading-more"><div className="reels-spinner small" aria-hidden="true"/></div>}
 
       {commentsFor && (
@@ -397,7 +462,7 @@ type ReelSlideProps = {
   active: boolean
   /** 1 above + active + 2 below — only these mount/buffer video */
   near: boolean
-  preloadMode: 'auto' | 'metadata'
+  preloadMode: 'auto' | 'metadata' | 'none'
   muted: boolean
   onToggleMute: () => void
   onLikeTap: (forceLike: boolean) => void
@@ -417,9 +482,14 @@ function ReelSlide({
   post, active, near, preloadMode, muted, onToggleMute, onLikeTap, onToggleLike, onSave,
   onComment, onShare, onReport, menuOpen, onMenu, onMenuClose, onOpenAuthor,
 }: ReelSlideProps) {
+  const frameRef = useRef<HTMLDivElement | null>(null)
   const videoRef = useRef<HTMLVideoElement | null>(null)
+  const instanceId = useId()
+  const slideId = `reels:${post.id}:${instanceId}`
   const [playing, setPlaying] = useState(false)
   const [pausedByUser, setPausedByUser] = useState(false)
+  const [buffering, setBuffering] = useState(false)
+  const [frameReady, setFrameReady] = useState(false)
   const [progress, setProgress] = useState(0)
   const [bursts, setBursts] = useState<{ id: number; x: number; y: number }[]>([])
   const burstId = useRef(0)
@@ -434,13 +504,18 @@ function ReelSlide({
   // Far slides never mint or mount a <video>.
   const mediaSigned = useSignedMedia(near ? post.media ?? null : null, post.id)
   const thumbSigned = useSignedMediaUrl(near ? post.thumbnailUrl ?? null : null, post.id)
+  const [dims, setDims] = useState(() => getCachedMediaDims([post.thumbnailUrl, post.media?.[0]]))
   const [videoFailed, setVideoFailed] = useState(false)
   const retriedRef = useRef(false)
   useEffect(() => {
     retriedRef.current = false
     setVideoFailed(false)
-  }, [post.id])
+    setBuffering(false)
+    setFrameReady(false)
+    setDims(getCachedMediaDims([post.thumbnailUrl, post.media?.[0]]))
+  }, [post.id, post.thumbnailUrl, post.media])
   const src = mediaSigned.ready && mediaSigned.urls.length > 0 ? mediaSigned.urls[0] : ''
+  const isLandscape = Boolean(dims && dims.ratio >= 0.96)
   const initials = post.anonymous ? '' : initialsFor(post.author, post.handle.replace('@', ''))
 
   useEffect(() => {
@@ -448,33 +523,47 @@ function ReelSlide({
   }, [muted])
 
   useEffect(() => {
-    const video = videoRef.current
-    if (active) {
-      setPausedByUser(false)
-      if (!video) return
-      const playback = video.play()
-      if (playback) playback.catch(() => { /* autoplay blocked until the viewer taps */ })
-    } else {
-      setPausedByUser(false)
-      video?.pause()
-    }
-    // src dep: a slide deep-linked straight to active mounts its video only
-    // after the mint settles — autoplay must kick in then, not just on scroll
-  }, [active, src])
-
-  // Pause when the app/tab leaves the foreground, resume the slide in view
-  // when it returns (appStateChange on native, visibilitychange on web).
-  useEffect(() => {
-    const offPause = onAppPause(() => { videoRef.current?.pause() })
-    const offResume = onAppResume(() => {
-      const video = videoRef.current
-      if (!video || !active) return
-      video.muted = muted
-      const playback = video.play()
-      if (playback) playback.catch(() => {})
+    if (!src) return
+    return registerManagedVideo({
+      id: slideId,
+      mediaKey: post.id,
+      surface: 'reels',
+      allowAutoplay: active,
+      getVideo: () => videoRef.current,
+      getContainer: () => frameRef.current,
+      onPlayStateChange: isPlaying => setPlaying(isPlaying),
+      onAutoplayBlocked: () => setPausedByUser(true),
     })
-    return () => { offPause(); offResume() }
-  }, [active, muted])
+  }, [slideId, post.id, src, active])
+
+  useEffect(() => {
+    if (!active) {
+      setPausedByUser(false)
+      clearManualPauseForKey(post.id)
+    }
+  }, [active, post.id])
+
+  useEffect(() => {
+    const video = videoRef.current
+    if (!video || !src || preloadMode === 'none') return
+    video.preload = preloadMode
+    if (video.readyState === 0 && video.networkState !== 2) {
+      try { video.load() } catch { /* ignore */ }
+    }
+  }, [src, preloadMode])
+
+  useEffect(() => {
+    const canPlay = active && Boolean(src) && !videoFailed
+    if (canPlay && !pausedByUser && (videoRef.current?.readyState ?? 0) < 3) {
+      setBuffering(true)
+    } else if (!canPlay || pausedByUser) {
+      setBuffering(false)
+    }
+    coordinateReelsSlidePlayback(slideId, canPlay, pausedByUser)
+    return subscribePlaybackResume(() => {
+      coordinateReelsSlidePlayback(slideId, canPlay, pausedByUser)
+    })
+  }, [slideId, active, src, videoFailed, pausedByUser])
 
   useEffect(() => () => {
     if (tapTimer.current) window.clearTimeout(tapTimer.current)
@@ -483,13 +572,9 @@ function ReelSlide({
   const togglePlay = () => {
     const video = videoRef.current
     if (!video) return
-    if (video.paused) {
-      setPausedByUser(false)
-      void video.play()
-    } else {
-      setPausedByUser(true)
-      video.pause()
-    }
+    const willPause = !video.paused
+    setPausedByUser(willPause)
+    toggleUserPlayback(slideId)
   }
 
   const spawnBurst = (x: number, y: number) => {
@@ -527,6 +612,7 @@ function ReelSlide({
   return (
     <div className="reel-slide" onClick={onMenuClose}>
       <div
+        ref={frameRef}
         className="reel-frame"
         tabIndex={0}
         onKeyDown={event => {
@@ -535,26 +621,40 @@ function ReelSlide({
       >
         {thumbSigned.url && (
           <img
-            className="reel-slide-poster"
+            className={`reel-slide-poster${isLandscape ? ' landscape-backdrop' : ''}`}
             src={thumbSigned.url}
             alt=""
             decoding="async"
             aria-hidden="true"
+            onLoad={e => {
+              const img = e.currentTarget
+              const recorded = recordMediaDims([post.thumbnailUrl, post.media?.[0]], img.naturalWidth, img.naturalHeight, 'poster')
+              if (recorded) setDims(recorded)
+            }}
           />
         )}
         {src && !videoFailed
           ? <video
               ref={videoRef}
-              className="reel-slide-video"
+              className={`reel-slide-video${isLandscape ? ' landscape' : ''}`}
               src={src}
               poster={thumbSigned.url || undefined}
               preload={preloadMode}
               loop
               playsInline
               muted={muted}
+              onLoadedMetadata={e => {
+                const v = e.currentTarget
+                const recorded = recordMediaDims([post.thumbnailUrl, post.media?.[0]], v.videoWidth, v.videoHeight, 'video')
+                if (recorded) setDims(recorded)
+              }}
               onTimeUpdate={onTimeUpdate}
+              onLoadedData={() => { setFrameReady(true); setBuffering(false) }}
+              onCanPlay={() => { setFrameReady(true); setBuffering(false) }}
+              onWaiting={() => { if (active && !pausedByUser) setBuffering(true) }}
+              onPlaying={() => { setPlaying(true); setPausedByUser(false); setFrameReady(true); setBuffering(false) }}
               onPlay={() => { setPlaying(true); setPausedByUser(false) }}
-              onPause={() => setPlaying(false)}
+              onPause={() => { setPlaying(false); setBuffering(false) }}
               onClick={onVideoTap}
               onError={() => {
                 if (!retriedRef.current && post.media?.[0]) {
@@ -569,6 +669,9 @@ function ReelSlide({
             ? <div className="reel-video-missing"><span>This reel is unavailable right now.</span></div>
             : null}
 
+        {active && !pausedByUser && buffering && !videoFailed && !frameReady && (
+          <span className="reel-buffering-pill" aria-label="Loading reel"><span className="reels-spinner small" aria-hidden="true"/></span>
+        )}
         {active && pausedByUser && src && <span className="reel-big-play" aria-hidden="true"><Play size={30}/></span>}
 
         {bursts.map(burst => (

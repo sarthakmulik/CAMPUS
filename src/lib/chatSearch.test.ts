@@ -117,3 +117,50 @@ test('0100 migration escapes LIKE wildcards, honors user_blocks, and preserves s
   assert.ok(sql.includes('revoke all on function public.search_all_chats(text, integer, integer) from public, anon'))
   assert.ok(sql.includes('grant execute on function public.search_all_chats(text, integer, integer) to authenticated'))
 })
+
+test('Message context menu prefers above bubble, falls back below near header, and clears soft keyboard + composer', () => {
+  // Normal bubble near middle/bottom of thread: prefers above bubble
+  const midPos = computeContextMenuPosition({
+    anchor: { top: 410, bottom: 458, left: 160, right: 374 },
+    menuWidth: 186,
+    menuHeight: 220,
+    viewportWidth: 390,
+    viewportHeight: 844,
+    topSafeBoundary: 64,
+    bottomSafeBoundary: 92,
+    preferRight: true,
+    preferAbove: true,
+  })
+  assert.equal(midPos.originY, 'bottom')
+  assert.ok(midPos.top + 220 <= 410, `expected menu above bubble top 410, got bottom ${midPos.top + 220}`)
+
+  // Top bubble directly under thread header: insufficient space above -> flips below header-safe line
+  const topBubblePos = computeContextMenuPosition({
+    anchor: { top: 72, bottom: 118, left: 48, right: 240 },
+    menuWidth: 186,
+    menuHeight: 220,
+    viewportWidth: 390,
+    viewportHeight: 844,
+    topSafeBoundary: 64,
+    bottomSafeBoundary: 92,
+    preferRight: false,
+    preferAbove: true,
+  })
+  assert.equal(topBubblePos.originY, 'top')
+  assert.ok(topBubblePos.top >= 118, `expected menu below bubble bottom 118, got ${topBubblePos.top}`)
+
+  // Keyboard open (visualViewport shrunk to 490px, composer at 420px -> bottomSafeBoundary = 76)
+  const kbPos = computeContextMenuPosition({
+    anchor: { top: 360, bottom: 406, left: 160, right: 374 },
+    menuWidth: 186,
+    menuHeight: 220,
+    viewportWidth: 390,
+    viewportHeight: 490,
+    topSafeBoundary: 64,
+    bottomSafeBoundary: 76,
+    preferRight: true,
+    preferAbove: true,
+  })
+  assert.ok(kbPos.top >= 64, `clamped above header: ${kbPos.top}`)
+  assert.ok(kbPos.top + 220 <= 490 - 76, `clamped above composer/keyboard: ${kbPos.top + 220} <= ${490 - 76}`)
+})

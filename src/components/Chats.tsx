@@ -16,7 +16,7 @@ import { initialsFor, relativeTime } from '../lib/db'
 import {
   decodeVoiceMeta, pauseOtherVoices, unlinkVoiceAudio, voiceDurationLabel,
 } from '../lib/voiceAudio'
-import { useMenuDismiss } from '../lib/menuDismiss'
+import { useEscapeKey, useMenuDismiss } from '../lib/menuDismiss'
 import { onAppPause, onAppResume } from '../platform/lifecycle'
 import { isNativeApp } from '../platform/platform'
 import { hasNativeCamera, openNativeCamera } from '../platform/nativeCamera'
@@ -128,6 +128,7 @@ export default function Chats({
     moved: boolean
   }>({ timer: null, id: null, x: 0, y: 0, moved: false })
   const suppressRowClickIdRef = useRef<string | null>(null)
+  const suppressRowClickTimerRef = useRef<number | null>(null)
 
   /* group creation panel */
   const [groupPanel, setGroupPanel] = useState(false)
@@ -137,9 +138,22 @@ export default function Chats({
   const [groupBusy, setGroupBusy] = useState(false)
   const [groupError, setGroupError] = useState<string | null>(null)
 
-  /* message actions + v2 features */
-  const [actionsFor, setActionsFor] = useState<string | null>(null)
-  const [pickerFor, setPickerFor] = useState<string | null>(null)
+  /* message actions + v2 features (portaled above contain/overflow layers) */
+  const [msgMenuState, setMsgMenuState] = useState<{
+    messageId: string
+    mode: 'actions' | 'picker'
+    anchorRect: RectBox
+    mine: boolean
+  } | null>(null)
+  const [msgMenuPos, setMsgMenuPos] = useState<{
+    left: number
+    top: number
+    originY: 'top' | 'bottom'
+  } | null>(null)
+  const actionsFor = msgMenuState?.mode === 'actions' ? msgMenuState.messageId : null
+  const pickerFor = msgMenuState?.mode === 'picker' ? msgMenuState.messageId : null
+  const [threadNotice, setThreadNotice] = useState<string | null>(null)
+  const threadNoticeTimerRef = useRef<number | null>(null)
   const [editing, setEditing] = useState<{ id: string; original: string } | null>(null)
   const [replyTo, setReplyTo] = useState<ChatMessage | null>(null)
   const [highlightId, setHighlightId] = useState<string | null>(null)
@@ -248,6 +262,7 @@ export default function Chats({
   useOverlayBackGuard(!!forwardFor, () => setForwardFor(null))
   useOverlayBackGuard(detailsOpen, () => setDetailsOpen(false))
   useOverlayBackGuard(!!listMenuState, () => setListMenuState(null))
+  useOverlayBackGuard(!!msgMenuState, () => setMsgMenuState(null))
   const [members, setMembers] = useState<ConversationMember[]>([])
   const [membersLoading, setMembersLoading] = useState(false)
   const [detailsError, setDetailsError] = useState<string | null>(null)
@@ -289,7 +304,14 @@ export default function Chats({
   /** transient windows announce themselves for the scroll-dismiss listener */
   const attachMenuRootRef = useRef<HTMLDivElement | null>(null)
   const chatListScrollRef = useRef<HTMLDivElement | null>(null)
+  const listFiltersRef = useRef<HTMLDivElement | null>(null)
   const listMenuRef = useRef<HTMLDivElement | null>(null)
+  const listMenuOpenedAtRef = useRef(0)
+  const msgMenuRef = useRef<HTMLDivElement | null>(null)
+  const msgMenuOpenedAtRef = useRef(0)
+  const threadHeadRef = useRef<HTMLDivElement | null>(null)
+  const composeBarRef = useRef<HTMLDivElement | null>(null)
+  const lastVvHeightRef = useRef(typeof window !== 'undefined' ? (window.visualViewport?.height ?? window.innerHeight) : 844)
   const voiceSecondsRef = useRef(0)
   const voicePreviewRef = useRef<VoicePreview | null>(null)
   const voiceBusyRef = useRef(false)
@@ -390,6 +412,14 @@ export default function Chats({
         window.clearTimeout(scheduledRefreshRef.current)
         scheduledRefreshRef.current = null
       }
+      if (suppressRowClickTimerRef.current) {
+        window.clearTimeout(suppressRowClickTimerRef.current)
+        suppressRowClickTimerRef.current = null
+      }
+      if (threadNoticeTimerRef.current) {
+        window.clearTimeout(threadNoticeTimerRef.current)
+        threadNoticeTimerRef.current = null
+      }
     }
   }, [])
 
@@ -406,6 +436,9 @@ export default function Chats({
     setPeerName('')
     setLoadingThread(false)
     setThreadError(null)
+    setListMenuState(null)
+    setMsgMenuState(null)
+    setThreadNotice(null)
   }, [identity?.id])
 
   useEffect(() => {
@@ -462,8 +495,7 @@ export default function Chats({
     setPendingAttachments([])
     setReplyTo(null)
     setEditing(null)
-    setActionsFor(null)
-    setPickerFor(null)
+    setMsgMenuState(null)
     setDetailsOpen(false)
     setAttachMenuOpen(false)
     setConfirmAsk(null)
@@ -604,8 +636,7 @@ export default function Chats({
     setOpenId(null)
     setMobileThread(false)
     setListMenuState(null)
-    setActionsFor(null)
-    setPickerFor(null)
+    setMsgMenuState(null)
     setAttachMenuOpen(false)
     setGlobalHits(null)
     setGlobalPeopleHits(null)
@@ -765,6 +796,14 @@ export default function Chats({
       if (scheduledRefreshRef.current) {
         window.clearTimeout(scheduledRefreshRef.current)
         scheduledRefreshRef.current = null
+      }
+      if (suppressRowClickTimerRef.current) {
+        window.clearTimeout(suppressRowClickTimerRef.current)
+        suppressRowClickTimerRef.current = null
+      }
+      if (threadNoticeTimerRef.current) {
+        window.clearTimeout(threadNoticeTimerRef.current)
+        threadNoticeTimerRef.current = null
       }
     }
   }, [identity?.id, scheduleRefresh])
@@ -1424,12 +1463,34 @@ export default function Chats({
   }
   useEffect(() => () => voiceTeardownRef.current(), [openId])
 
-  /* one click-away rule for the attach menu and list-row menus (BubbleRow runs
-     its own per-row instance); outside + Escape both close */
+  const showThreadNotice = useCallback((notice: string) => {
+    setThreadNotice(notice)
+    if (threadNoticeTimerRef.current) window.clearTimeout(threadNoticeTimerRef.current)
+    threadNoticeTimerRef.current = window.setTimeout(() => {
+      threadNoticeTimerRef.current = null
+      setThreadNotice(null)
+    }, 1900)
+  }, [])
+
+  const focusComposerSoon = useCallback(() => {
+    window.requestAnimationFrame(() => {
+      composerInputRef.current?.focus()
+    })
+  }, [])
+
+  /* inline attach menu uses useMenuDismiss; portaled context menus own their
+     viewport backdrops + Escape key without competing document pointerdown listeners */
   useMenuDismiss(
-    Boolean(attachMenuOpen || listMenuState),
-    () => { setAttachMenuOpen(false); setListMenuState(null) },
-    () => [attachMenuRootRef.current, listMenuRef.current],
+    attachMenuOpen,
+    () => setAttachMenuOpen(false),
+    () => [attachMenuRootRef.current],
+  )
+  useEscapeKey(
+    Boolean(listMenuState || msgMenuState),
+    () => {
+      setListMenuState(null)
+      setMsgMenuState(null)
+    },
   )
 
   /* Dynamic viewport positioning for the conversation contextual menu — guarantees
@@ -1443,13 +1504,24 @@ export default function Chats({
     const vh = typeof window !== 'undefined'
       ? (window.visualViewport?.height ?? window.innerHeight)
       : 844
+    const filtersBottom = listFiltersRef.current?.getBoundingClientRect().bottom ?? 0
     const listTop = chatListScrollRef.current?.getBoundingClientRect().top ?? 64
     const isNarrow = vw <= 650
-    const safeTopBoundary = Math.max(listTop, isNarrow ? 58 : 64)
+    const mobileHeaderBottom = isNarrow
+      ? (document.querySelector('.mobile-header')?.getBoundingClientRect().bottom ?? 50)
+      : 64
+    const safeTopBoundary = Math.max(filtersBottom + 6, listTop, mobileHeaderBottom + 6)
     const bottomNavVisible = isNarrow && !kbOpen && !mobileThread
-    const safeBottomBoundary = kbOpen ? 10 : bottomNavVisible ? 88 : 14
+    const navRect = bottomNavVisible
+      ? document.querySelector('.mobile-bottom-nav')?.getBoundingClientRect()
+      : null
+    const safeBottomBoundary = kbOpen
+      ? 10
+      : bottomNavVisible
+        ? Math.max(88, navRect && navRect.top > 0 && navRect.top < vh ? Math.ceil(vh - navRect.top + 10) : 88)
+        : 14
     const measured = listMenuRef.current?.getBoundingClientRect()
-    const menuWidth = measured?.width && measured.width > 0 ? measured.width : 210
+    const menuWidth = measured?.width && measured.width > 0 ? measured.width : 216
     const menuHeight = measured?.height && measured.height > 0 ? measured.height : 280
     const next = computeContextMenuPosition({
       anchor: listMenuState.anchorRect,
@@ -1460,6 +1532,7 @@ export default function Chats({
       topSafeBoundary: safeTopBoundary,
       bottomSafeBoundary: safeBottomBoundary,
       preferRight: true,
+      preferAbove: false,
     })
     setListMenuPos(cur =>
       cur && cur.left === next.left && cur.top === next.top && cur.originY === next.originY
@@ -1468,22 +1541,106 @@ export default function Chats({
     )
   }, [listMenuState, kbOpen, mobileThread])
 
-  const openListContextMenu = useCallback((conversationId: string, anchorEl: HTMLElement | null) => {
+  /* Dynamic viewport positioning for the portaled message context menu / reaction picker */
+  useLayoutEffect(() => {
+    if (!msgMenuState) {
+      setMsgMenuPos(null)
+      return
+    }
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 390
+    const vh = typeof window !== 'undefined'
+      ? (window.visualViewport?.height ?? window.innerHeight)
+      : 844
+    const headBottom = threadHeadRef.current?.getBoundingClientRect().bottom ?? 58
+    const composeRect = composeBarRef.current?.getBoundingClientRect()
+    const safeTopBoundary = Math.max(headBottom + 6, 58)
+    const safeBottomBoundary = composeRect && composeRect.top > safeTopBoundary
+      ? Math.max(12, Math.ceil(vh - composeRect.top + 8))
+      : kbOpen ? 10 : 16
+    const measured = msgMenuRef.current?.getBoundingClientRect()
+    const fallbackWidth = msgMenuState.mode === 'picker' ? 284 : 186
+    const fallbackHeight = msgMenuState.mode === 'picker' ? 52 : 240
+    const menuWidth = measured?.width && measured.width > 0 ? measured.width : fallbackWidth
+    const menuHeight = measured?.height && measured.height > 0 ? measured.height : fallbackHeight
+    const next = computeContextMenuPosition({
+      anchor: msgMenuState.anchorRect,
+      menuWidth,
+      menuHeight,
+      viewportWidth: vw,
+      viewportHeight: vh,
+      topSafeBoundary: safeTopBoundary,
+      bottomSafeBoundary: safeBottomBoundary,
+      preferRight: msgMenuState.mine,
+      preferAbove: true,
+    })
+    setMsgMenuPos(cur =>
+      cur && cur.left === next.left && cur.top === next.top && cur.originY === next.originY
+        ? cur
+        : next,
+    )
+  }, [msgMenuState, kbOpen, searchOpen, editing, replyTo])
+
+  const openListContextMenu = useCallback((
+    conversationId: string,
+    anchorEl: HTMLElement | null,
+    mode: 'open' | 'toggle' = 'open',
+  ) => {
     if (!anchorEl) return
     const rect = anchorEl.getBoundingClientRect()
-    setListMenuState(cur =>
-      cur?.conversationId === conversationId
-        ? null
-        : {
-            conversationId,
-            anchorRect: {
-              top: rect.top,
-              bottom: rect.bottom,
-              left: rect.left,
-              right: rect.right,
-            },
-          },
-    )
+    setAttachMenuOpen(false)
+    setMsgMenuState(null)
+    setListMenuState(cur => {
+      if (mode === 'toggle' && cur?.conversationId === conversationId) return null
+      listMenuOpenedAtRef.current = Date.now()
+      return {
+        conversationId,
+        anchorRect: {
+          top: rect.top,
+          bottom: rect.bottom,
+          left: rect.left,
+          right: rect.right,
+        },
+      }
+    })
+  }, [])
+
+  const openMsgContextMenu = useCallback((
+    messageId: string,
+    anchorEl: HTMLElement | null,
+    mine: boolean,
+    mode: 'open' | 'toggle' = 'open',
+  ) => {
+    if (!anchorEl) return
+    const rect = anchorEl.getBoundingClientRect()
+    setAttachMenuOpen(false)
+    setListMenuState(null)
+    setMsgMenuState(cur => {
+      if (mode === 'toggle' && cur?.messageId === messageId && cur.mode === 'actions') return null
+      msgMenuOpenedAtRef.current = Date.now()
+      return {
+        messageId,
+        mode: 'actions',
+        mine,
+        anchorRect: {
+          top: rect.top,
+          bottom: rect.bottom,
+          left: rect.left,
+          right: rect.right,
+        },
+      }
+    })
+  }, [])
+
+  const openMsgPicker = useCallback((messageId: string) => {
+    msgMenuOpenedAtRef.current = Date.now()
+    setAttachMenuOpen(false)
+    setListMenuState(null)
+    setMsgMenuState(cur => {
+      if (cur && cur.messageId === messageId) {
+        return cur.mode === 'picker' ? null : { ...cur, mode: 'picker' }
+      }
+      return null
+    })
   }, [])
 
   const startRowLongPress = useCallback((conversationId: string, event: React.TouchEvent<HTMLButtonElement>) => {
@@ -1491,6 +1648,11 @@ export default function Chats({
     const touch = event.touches[0]
     const targetEl = event.currentTarget
     if (!touch) return
+    suppressRowClickIdRef.current = null
+    if (suppressRowClickTimerRef.current) {
+      window.clearTimeout(suppressRowClickTimerRef.current)
+      suppressRowClickTimerRef.current = null
+    }
     if (rowLongPressRef.current.timer) {
       window.clearTimeout(rowLongPressRef.current.timer)
     }
@@ -1499,11 +1661,16 @@ export default function Chats({
       timer: window.setTimeout(() => {
         if (rowLongPressRef.current.id === conversationId && !rowLongPressRef.current.moved) {
           suppressRowClickIdRef.current = conversationId
-          tapHaptic()
+          if (suppressRowClickTimerRef.current) window.clearTimeout(suppressRowClickTimerRef.current)
+          suppressRowClickTimerRef.current = window.setTimeout(() => {
+            suppressRowClickIdRef.current = null
+            suppressRowClickTimerRef.current = null
+          }, 900)
+          tapHaptic(14)
           setPressingRowId(null)
-          openListContextMenu(conversationId, targetEl)
+          openListContextMenu(conversationId, targetEl, 'open')
         }
-      }, 450),
+      }, 430),
       id: conversationId,
       x: touch.clientX,
       y: touch.clientY,
@@ -1516,7 +1683,7 @@ export default function Chats({
     if (!state.timer || state.moved) return
     const touch = event.touches[0]
     if (!touch) return
-    if (Math.hypot(touch.clientX - state.x, touch.clientY - state.y) > 8) {
+    if (Math.hypot(touch.clientX - state.x, touch.clientY - state.y) > 10) {
       state.moved = true
       window.clearTimeout(state.timer)
       state.timer = null
@@ -1533,25 +1700,45 @@ export default function Chats({
     setPressingRowId(null)
   }, [])
 
-  /* any scrolling anywhere dismisses transient menus and cancels pending long-presses */
+  useEffect(() => () => cancelRowLongPress(), [cancelRowLongPress])
+
+  /* actual scrolling dismisses transient menus and cancels pending long-presses,
+     while ignoring WebView layout-jitter scroll events right at open time */
   useEffect(() => {
-    if (!attachMenuOpen && !listMenuState && !actionsFor && !pickerFor) return
-    const closeTransient = () => {
+    if (!attachMenuOpen && !listMenuState && !msgMenuState) return
+    const onScroll = (event: Event) => {
       cancelRowLongPress()
+      const target = event.target
+      const isChatScroller =
+        target === chatListScrollRef.current
+        || target === scrollRef.current
+        || target === document
+      if (!isChatScroller) return
+      const openedAt = Math.max(listMenuOpenedAtRef.current, msgMenuOpenedAtRef.current)
+      if (Date.now() - openedAt < 240) return
       setAttachMenuOpen(false)
       setListMenuState(null)
-      setActionsFor(null)
-      setPickerFor(null)
+      setMsgMenuState(null)
     }
-    document.addEventListener('scroll', closeTransient, { capture: true, passive: true })
-    window.addEventListener('resize', closeTransient)
-    window.visualViewport?.addEventListener('resize', closeTransient)
+    const onViewportChange = () => {
+      const nextH = window.visualViewport?.height ?? window.innerHeight
+      const delta = Math.abs(nextH - lastVvHeightRef.current)
+      lastVvHeightRef.current = nextH
+      const openedAt = Math.max(listMenuOpenedAtRef.current, msgMenuOpenedAtRef.current)
+      if (Date.now() - openedAt < 240 || delta < 24) return
+      setAttachMenuOpen(false)
+      setListMenuState(null)
+      setMsgMenuState(null)
+    }
+    document.addEventListener('scroll', onScroll, { capture: true, passive: true })
+    window.addEventListener('resize', onViewportChange)
+    window.visualViewport?.addEventListener('resize', onViewportChange)
     return () => {
-      document.removeEventListener('scroll', closeTransient, { capture: true } as EventListenerOptions)
-      window.removeEventListener('resize', closeTransient)
-      window.visualViewport?.removeEventListener('resize', closeTransient)
+      document.removeEventListener('scroll', onScroll, { capture: true } as EventListenerOptions)
+      window.removeEventListener('resize', onViewportChange)
+      window.visualViewport?.removeEventListener('resize', onViewportChange)
     }
-  }, [attachMenuOpen, listMenuState, actionsFor, pickerFor, cancelRowLongPress])
+  }, [attachMenuOpen, listMenuState, msgMenuState, cancelRowLongPress])
 
   /* Escape closes the topmost modal overlay (transient menus have their own) */
   useEffect(() => {
@@ -2018,7 +2205,7 @@ export default function Chats({
 
         {!searchActive && (
           <>
-            <div className="chats-filters" role="tablist" aria-label="Conversation filters">
+            <div className="chats-filters" ref={listFiltersRef} role="tablist" aria-label="Conversation filters">
               {([
                 ['all', `All${totalUnread ? ` (${conversations.filter(c => !c.archived && c.unread > 0).length})` : ''}`],
                 ['unread', 'Unread'],
@@ -2048,7 +2235,7 @@ export default function Chats({
               </div>
             )}
 
-            <div className="chats-list" ref={chatListScrollRef}>
+            <div className="chats-list" ref={chatListScrollRef} onScroll={cancelRowLongPress}>
               {visibleConversations.map(conversation => {
                 const isRowOnline = Boolean(
                   conversation.kind === 'dm' &&
@@ -2072,11 +2259,15 @@ export default function Chats({
                       onContextMenu={event => {
                         event.preventDefault()
                         cancelRowLongPress()
-                        openListContextMenu(conversation.id, event.currentTarget)
+                        openListContextMenu(conversation.id, event.currentTarget, 'open')
                       }}
                       onClick={() => {
                         if (suppressRowClickIdRef.current === conversation.id) {
                           suppressRowClickIdRef.current = null
+                          if (suppressRowClickTimerRef.current) {
+                            window.clearTimeout(suppressRowClickTimerRef.current)
+                            suppressRowClickTimerRef.current = null
+                          }
                           return
                         }
                         void openConversation(conversation.id)
@@ -2084,7 +2275,7 @@ export default function Chats({
                       onAuxClick={event => {
                         if (event.button === 1) {
                           event.preventDefault()
-                          openListContextMenu(conversation.id, event.currentTarget)
+                          openListContextMenu(conversation.id, event.currentTarget, 'open')
                         }
                       }}
                     >
@@ -2129,7 +2320,7 @@ export default function Chats({
                         onClick={event => {
                           event.stopPropagation()
                           const rowBtn = event.currentTarget.previousElementSibling as HTMLElement | null
-                          openListContextMenu(conversation.id, rowBtn ?? event.currentTarget)
+                          openListContextMenu(conversation.id, rowBtn ?? event.currentTarget, 'toggle')
                         }}
                       >
                         <MoreHorizontal size={15}/>
@@ -2170,7 +2361,7 @@ export default function Chats({
           </div>
         ) : (
           <>
-            <div className="chat-thread-head">
+            <div className="chat-thread-head" ref={threadHeadRef}>
               <button
                 className="icon-button chat-back"
                 aria-label="Back to chats"
@@ -2278,10 +2469,8 @@ export default function Chats({
                     peerName={peerName}
                     actionsFor={actionsFor}
                     pickerFor={pickerFor}
-                    onOpenContextMenu={(id) => { setActionsFor(id); setPickerFor(null) }}
-                    onTogglePicker={(id) => { setPickerFor(current => current === id ? null : id); setActionsFor(null) }}
-                    onMenuClose={() => { setActionsFor(null); setPickerFor(null) }}
-                    onReply={(m) => { setReplyTo(m); setActionsFor(null) }}
+                    onOpenContextMenu={(id, anchorEl, isMine, mode) => openMsgContextMenu(id, anchorEl, isMine, mode)}
+                    onReply={(m) => { setEditing(null); setReplyTo(m); setMsgMenuState(null); focusComposerSoon() }}
                     onReact={react}
                     onDoubleTapHeart={m => {
                       tapHaptic(8)
@@ -2317,22 +2506,6 @@ export default function Chats({
                         }
                       }
                     }}
-                    onForward={m => setForwardFor(m)}
-                    onEdit={(m) => { setEditing({ id: m.id, original: m.body }); setDraft(m.body); setActionsFor(null) }}
-                    onUnsend={(id) => { setActionsFor(null); setConfirmAsk({ kind: 'unsend', messageId: id }) }}
-                    onReport={(m) => {
-                      setActionsFor(null)
-                      setReportTarget({
-                        label: m.senderId === myId ? 'this message' : `this message from ${m.senderName}`,
-                        reportedUserId: m.senderId ?? '',
-                        excerpt: m.body.slice(0, 200),
-                      })
-                    }}
-                    onCopy={async (text) => {
-                      const failure = await db.copyToClipboard(text)
-                      if (failure) setThreadError(failure)
-                      else setThreadError(null)
-                    }}
                     onOpen={m => void jumpToMessage(m.id)}
                     onOpenShared={openSharedCard}
                   />
@@ -2365,7 +2538,10 @@ export default function Chats({
               </button>
             )}
 
-            <div className="chat-compose">
+            <div className="chat-compose" ref={composeBarRef}>
+              {threadNotice && (
+                <div className="chat-thread-toast" role="status">{threadNotice}</div>
+              )}
               {requestBannerOpen && (
                 <div className={`chat-request-banner ${openStatus === 'declined' ? 'declined' : ''}`}>
                   {openStatus === 'declined' ? (
@@ -2688,14 +2864,17 @@ export default function Chats({
       {confirmAsk && (
         <ConfirmDialog
           ask={confirmAsk}
-          peerName={peerName}
+          peerName={
+            confirmAsk.kind === 'clear' && confirmAsk.conversationId
+              ? (conversations.find(c => c.id === confirmAsk.conversationId)?.peerName ?? peerName)
+              : peerName
+          }
           onClose={() => setConfirmAsk(null)}
           onConfirm={async () => {
             const ask = confirmAsk
             setConfirmAsk(null)
             if (ask.kind === 'unsend') {
-              setActionsFor(null)
-              setPickerFor(null)
+              setMsgMenuState(null)
               await unsendMessage(ask.messageId)
             } else if (ask.kind === 'clear') {
               const targetId = ask.conversationId ?? openId
@@ -2810,7 +2989,9 @@ export default function Chats({
         <div
           className="chat-list-context-backdrop"
           onMouseDown={event => {
-            if (event.target === event.currentTarget) setListMenuState(null)
+            if (event.target === event.currentTarget && Date.now() - listMenuOpenedAtRef.current > 350) {
+              setListMenuState(null)
+            }
           }}
           onTouchStart={event => {
             if (event.target === event.currentTarget) {
@@ -2820,7 +3001,7 @@ export default function Chats({
           }}
           onContextMenu={event => {
             event.preventDefault()
-            setListMenuState(null)
+            event.stopPropagation()
           }}
         >
           <div
@@ -2829,9 +3010,10 @@ export default function Chats({
             role="menu"
             aria-label={`Actions for ${menuConversation.peerName}`}
             style={{
-              left: `${listMenuPos?.left ?? -9999}px`,
-              top: `${listMenuPos?.top ?? -9999}px`,
-              visibility: listMenuPos ? 'visible' : 'hidden',
+              left: `${listMenuPos?.left ?? 16}px`,
+              top: `${listMenuPos?.top ?? 80}px`,
+              opacity: listMenuPos ? 1 : 0,
+              pointerEvents: listMenuPos ? 'auto' : 'none',
             }}
           >
             <button
@@ -2940,6 +3122,178 @@ export default function Chats({
         </div>,
         document.body,
       )}
+
+      {/* Portal-anchored contextual menu & reaction picker for individual messages
+          (escapes contain:layout, transforms, and scroll containers on Android) */}
+      {msgMenuState && (() => {
+        const targetMsg = messages.find(m => m.id === msgMenuState.messageId)
+        if (!targetMsg || targetMsg.deletedAt || typeof document === 'undefined') return null
+        const mine = targetMsg.senderId === myId
+        const hasText = Boolean(targetMsg.body?.trim())
+        const hasViewOnce = targetMsg.attachments.some(a => a.viewOnce || a.view_once)
+        const canForward = !hasViewOnce && (hasText || targetMsg.attachments.length > 0 || Boolean(targetMsg.sharedKind))
+        const createdMs = Date.parse(targetMsg.createdAt)
+        const withinEditWindow = Number.isNaN(createdMs) || (Date.now() - createdMs) <= 24 * 60 * 60 * 1000
+        const canEdit = mine && hasText && !targetMsg.sharedKind && withinEditWindow
+        return createPortal(
+          <div
+            className="chat-msg-context-backdrop"
+            onMouseDown={event => {
+              if (event.target === event.currentTarget && Date.now() - msgMenuOpenedAtRef.current > 350) {
+                setMsgMenuState(null)
+              }
+            }}
+            onTouchStart={event => {
+              if (event.target === event.currentTarget) {
+                event.preventDefault()
+                setMsgMenuState(null)
+              }
+            }}
+            onContextMenu={event => {
+              event.preventDefault()
+              event.stopPropagation()
+            }}
+          >
+            {msgMenuState.mode === 'actions' ? (
+              <div
+                ref={msgMenuRef}
+                className={`chat-msg-menu anchored portal origin-${msgMenuPos?.originY ?? 'bottom'} ${mine ? 'mine' : 'theirs'}`}
+                role="menu"
+                aria-label="Message actions"
+                style={{
+                  left: `${msgMenuPos?.left ?? 16}px`,
+                  top: `${msgMenuPos?.top ?? 120}px`,
+                  opacity: msgMenuPos ? 1 : 0,
+                  pointerEvents: msgMenuPos ? 'auto' : 'none',
+                }}
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMsgMenuState(null)
+                    setEditing(null)
+                    setReplyTo(targetMsg)
+                    focusComposerSoon()
+                  }}
+                >
+                  <MessageCircle size={14}/> <span>Reply</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => openMsgPicker(targetMsg.id)}
+                >
+                  <span aria-hidden="true">🙂</span> <span>React</span>
+                </button>
+                {canForward && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setMsgMenuState(null)
+                      setForwardFor(targetMsg)
+                    }}
+                  >
+                    <Send size={14}/> <span>Forward</span>
+                  </button>
+                )}
+                {hasText && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      const body = targetMsg.body
+                      setMsgMenuState(null)
+                      void db.copyToClipboard(body).then(failure => {
+                        if (failure) setThreadError(failure)
+                        else {
+                          setThreadError(null)
+                          showThreadNotice('Copied to clipboard')
+                        }
+                      })
+                    }}
+                  >
+                    <FileText size={14}/> <span>Copy text</span>
+                  </button>
+                )}
+                {canEdit && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setMsgMenuState(null)
+                      setReplyTo(null)
+                      setEditing({ id: targetMsg.id, original: targetMsg.body })
+                      setDraft(targetMsg.body)
+                      focusComposerSoon()
+                    }}
+                  >
+                    <Pencil size={14}/> <span>Edit</span>
+                  </button>
+                )}
+                {!mine && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setMsgMenuState(null)
+                      setReportTarget({
+                        label: `this message from ${targetMsg.senderName}`,
+                        reportedUserId: targetMsg.senderId ?? '',
+                        excerpt: targetMsg.body.slice(0, 200),
+                      })
+                    }}
+                  >
+                    <FlagGlyph/> <span>Report</span>
+                  </button>
+                )}
+                {mine && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="danger"
+                    onClick={() => {
+                      setMsgMenuState(null)
+                      setConfirmAsk({ kind: 'unsend', messageId: targetMsg.id })
+                    }}
+                  >
+                    <Trash2 size={14}/> <span>Unsend</span>
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div
+                ref={msgMenuRef}
+                className={`chat-msg-menu dm-reaction-picker anchored portal origin-${msgMenuPos?.originY ?? 'bottom'} ${mine ? 'mine' : 'theirs'}`}
+                role="menu"
+                aria-label="React to message"
+                style={{
+                  left: `${msgMenuPos?.left ?? 16}px`,
+                  top: `${msgMenuPos?.top ?? 120}px`,
+                  opacity: msgMenuPos ? 1 : 0,
+                  pointerEvents: msgMenuPos ? 'auto' : 'none',
+                }}
+              >
+                {REACTIONS.map(emoji => (
+                  <button
+                    key={emoji}
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setMsgMenuState(null)
+                      void react(targetMsg, emoji)
+                    }}
+                  >
+                    {emoji}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>,
+          document.body,
+        )
+      })()}
     </section>
   )
 }
@@ -2995,19 +3349,12 @@ function BubbleRow({
   actionsFor,
   pickerFor,
   onOpenContextMenu,
-  onTogglePicker,
-  onMenuClose,
   onReply,
   onReact,
   onDoubleTapHeart,
   onOpenImage,
   viewOnceReceipts,
   onOpenViewOnce,
-  onForward,
-  onEdit,
-  onUnsend,
-  onReport,
-  onCopy,
   onOpen,
   onOpenShared,
 }: {
@@ -3021,28 +3368,32 @@ function BubbleRow({
   peerName: string
   actionsFor: string | null
   pickerFor: string | null
-  onOpenContextMenu: (id: string) => void
-  onTogglePicker: (id: string) => void
-  onMenuClose: () => void
+  onOpenContextMenu: (id: string, anchorEl: HTMLElement | null, mine: boolean, mode?: 'open' | 'toggle') => void
   onReply: (message: ChatMessage) => void
   onReact: (message: ChatMessage, emoji: string) => Promise<void>
   onDoubleTapHeart?: (message: ChatMessage) => void
   onOpenImage?: (info: { url: string; name: string }) => void
   viewOnceReceipts?: Record<string, string>
   onOpenViewOnce?: (message: ChatMessage, attachment: ChatAttachment) => Promise<void>
-  onForward: (message: ChatMessage) => void
-  onEdit: (message: ChatMessage) => void
-  onUnsend: (id: string) => void
-  onReport: (message: ChatMessage) => void
-  onCopy: (text: string) => Promise<void>
   onOpen: (message: ChatMessage) => void
   onOpenShared: (message: ChatMessage) => void
 }) {
   const rowRef = useRef<HTMLDivElement | null>(null)
   const stackRef = useRef<HTMLDivElement | null>(null)
-  const longPress = useRef<{ timer: number | null; moved: boolean; armed: boolean; x: number; y: number }>({
-    timer: null, moved: false, armed: false, x: 0, y: 0,
+  const bubbleRef = useRef<HTMLDivElement | null>(null)
+  const triggerRef = useRef<HTMLButtonElement | null>(null)
+  const longPress = useRef<{
+    timer: number | null
+    moved: boolean
+    triggered: boolean
+    armed: boolean
+    x: number
+    y: number
+  }>({
+    timer: null, moved: false, triggered: false, armed: false, x: 0, y: 0,
   })
+  const suppressTapRef = useRef(false)
+  const suppressTapTimer = useRef<number | null>(null)
   const lastTapMs = useRef(0)
 
   /* this row scrolls itself into view when a search hit / quote targets it */
@@ -3052,86 +3403,94 @@ function BubbleRow({
     }
   }, [highlightId, message.id])
 
-  /* outside taps + Escape close this row's menu — the ONLY reliable dismissal
-     on touch (hover-leave never fires) and the honest one on desktop too */
-  const [menuAnchor, setMenuAnchor] = useState<{ left: number; top: number } | null>(null)
-  const menuElRef = useRef<HTMLDivElement | null>(null)
-  const triggerRef = useRef<HTMLButtonElement | null>(null)
-  const rowMenuOpen = actionsFor === message.id || pickerFor === message.id
-  useMenuDismiss(rowMenuOpen, onMenuClose, () => [rowRef.current])
-
-  /* viewport-anchored popup: pinned to the ⋯ trigger when visible on desktop,
-     or to the message bubble stack on touch/Android where ⋯ is hidden */
-  useLayoutEffect(() => {
-    if (!rowMenuOpen) { setMenuAnchor(null); return }
-    const triggerBox = triggerRef.current?.getBoundingClientRect()
-    const hasVisibleTrigger = Boolean(triggerBox && triggerBox.width > 0 && triggerBox.height > 0)
-    const anchorRect = hasVisibleTrigger
-      ? triggerBox!
-      : (stackRef.current?.getBoundingClientRect() ?? rowRef.current?.getBoundingClientRect())
-    if (!anchorRect) return
-    const vw = window.innerWidth
-    const vh = window.innerHeight
-    const guessedWidth = pickerFor === message.id ? 300 : 164
-    let left = hasVisibleTrigger
-      ? Math.min(Math.max(anchorRect.left - 4, 8), vw - guessedWidth - 8)
-      : mine
-        ? Math.max(8, Math.min(anchorRect.right - guessedWidth, vw - guessedWidth - 8))
-        : Math.min(Math.max(anchorRect.left, 8), vw - guessedWidth - 8)
-    let top = anchorRect.bottom + 6
-    /* refine with the real rendered menu before the browser paints */
-    const measured = menuElRef.current?.getBoundingClientRect()
-    if (measured && measured.height > 0) {
-      if (top + measured.height > vh - 12) top = Math.max(12, anchorRect.top - measured.height - 6)
-      if (!hasVisibleTrigger && mine) {
-        left = Math.max(8, Math.min(anchorRect.right - measured.width, vw - measured.width - 8))
-      } else if (left + measured.width > vw - 8) {
-        left = Math.max(8, vw - 8 - measured.width)
-      }
+  useEffect(() => () => {
+    if (longPress.current.timer) {
+      window.clearTimeout(longPress.current.timer)
+      longPress.current.timer = null
     }
-    const next = { left: Math.round(left), top: Math.round(top) }
-    setMenuAnchor(current => (current && current.left === next.left && current.top === next.top ? current : next))
-  }, [rowMenuOpen, pickerFor, message.id, mine])
+    if (suppressTapTimer.current) {
+      window.clearTimeout(suppressTapTimer.current)
+      suppressTapTimer.current = null
+    }
+  }, [])
+
+  const rowMenuOpen = actionsFor === message.id || pickerFor === message.id
 
   const [pressing, setPressing] = useState(false)
+  const [swipeDx, setSwipeDx] = useState(0)
+  const [openingOnce, setOpeningOnce] = useState<string | null>(null)
+
+  const markSuppressTap = () => {
+    suppressTapRef.current = true
+    if (suppressTapTimer.current) window.clearTimeout(suppressTapTimer.current)
+    suppressTapTimer.current = window.setTimeout(() => {
+      suppressTapRef.current = false
+      suppressTapTimer.current = null
+    }, 450)
+  }
+
   const startLongPress = (event: React.TouchEvent) => {
-    if (system) return
+    if (system || message.deletedAt || event.touches.length > 1) return
+    const touch = event.touches[0]
+    if (!touch) return
+    if (longPress.current.timer) {
+      window.clearTimeout(longPress.current.timer)
+      longPress.current.timer = null
+    }
+    suppressTapRef.current = false
     setPressing(true)
     longPress.current = {
-      timer: null, moved: false, armed: false,
-      x: event.touches[0]?.clientX ?? 0,
-      y: event.touches[0]?.clientY ?? 0,
+      timer: null,
+      moved: false,
+      triggered: false,
+      armed: false,
+      x: touch.clientX,
+      y: touch.clientY,
     }
     longPress.current.timer = window.setTimeout(() => {
       if (!longPress.current.moved) {
+        longPress.current.triggered = true
+        longPress.current.timer = null
         setPressing(false)
+        markSuppressTap()
         tapHaptic(14)
-        onOpenContextMenu(message.id)
+        onOpenContextMenu(
+          message.id,
+          bubbleRef.current ?? stackRef.current ?? rowRef.current,
+          mine,
+          'open',
+        )
       }
     }, 420)
   }
-  const [swipeDx, setSwipeDx] = useState(0)
-  const [openingOnce, setOpeningOnce] = useState<string | null>(null)
-  const cancelLongPress = () => {
+
+  const cancelLongPress = (allowSwipeReply = true) => {
     setPressing(false)
-    if (longPress.current.timer) { window.clearTimeout(longPress.current.timer); longPress.current.timer = null }
-    if (!system && !message.deletedAt && swipeDx >= 42) {
+    if (longPress.current.timer) {
+      window.clearTimeout(longPress.current.timer)
+      longPress.current.timer = null
+    }
+    if (allowSwipeReply && !longPress.current.triggered && !system && !message.deletedAt && swipeDx >= 42) {
       onReply(message)
     }
     if (swipeDx !== 0) setSwipeDx(0)
   }
+
   const onTouchMove = (event: React.TouchEvent) => {
     const touch = event.touches[0]
     if (!touch) return
     const dx = touch.clientX - longPress.current.x
     const dy = touch.clientY - longPress.current.y
-    if (Math.abs(dx) + Math.abs(dy) > 9) {
+    if (Math.hypot(dx, dy) > 10) {
       setPressing(false)
-      if (longPress.current.timer) { window.clearTimeout(longPress.current.timer); longPress.current.timer = null }
+      if (longPress.current.timer) {
+        window.clearTimeout(longPress.current.timer)
+        longPress.current.timer = null
+      }
       longPress.current.moved = true
     }
     // 1:1 swipe-right reply gesture with smooth rubber-band resistance past 44px
-    if (!system && !message.deletedAt && dx > 10 && Math.abs(dx) > Math.abs(dy) * 1.35) {
+    if (!system && !message.deletedAt && !longPress.current.triggered && dx > 10 && Math.abs(dx) > Math.abs(dy) * 1.35) {
       const raw = dx - 10
       const damped = raw <= 44 ? raw : 44 + (raw - 44) * 0.35
       const clamped = Math.min(72, Math.round(damped * 10) / 10)
@@ -3156,10 +3515,7 @@ function BubbleRow({
 
   const unsent = Boolean(message.deletedAt)
   const hasMenu = !unsent
-  const hasText = Boolean(message.body?.trim())
   const viewOnceAttachments = message.attachments.filter(a => a.viewOnce || a.view_once)
-  const hasViewOnce = viewOnceAttachments.length > 0
-  const canForward = !unsent && !hasViewOnce && (hasText || message.attachments.length > 0 || Boolean(message.sharedKind))
 
   const quote = message.parentAuthorName ? { author: message.parentAuthorName, excerpt: message.parentExcerpt ?? '' } : null
   const reactionRows = Object.entries(message.reactions ?? {}).filter(([, ids]) => ids.length > 0)
@@ -3172,12 +3528,28 @@ function BubbleRow({
   return (
     <div
       ref={rowRef}
-      className={`chat-bubble-row ${mine ? 'mine' : 'theirs'} ${highlightId === message.id ? 'highlighted' : ''}${swipeDx > 0 ? ' swiping-reply' : ''}${pressing ? ' pressing' : ''}`}
+      className={`chat-bubble-row ${mine ? 'mine' : 'theirs'} ${highlightId === message.id ? 'highlighted' : ''}${swipeDx > 0 ? ' swiping-reply' : ''}${pressing ? ' pressing' : ''}${rowMenuOpen ? ' is-menu-open' : ''}`}
       style={swipeDx > 0 ? { transform: `translate3d(${swipeDx}px, 0, 0)` } : undefined}
       onTouchStart={startLongPress}
       onTouchMove={onTouchMove}
-      onTouchEnd={cancelLongPress}
-      onTouchCancel={cancelLongPress}
+      onTouchEnd={() => cancelLongPress(true)}
+      onTouchCancel={() => cancelLongPress(false)}
+      onContextMenu={event => {
+        if (unsent) return
+        event.preventDefault()
+        if (longPress.current.timer) {
+          window.clearTimeout(longPress.current.timer)
+          longPress.current.timer = null
+        }
+        setPressing(false)
+        if (longPress.current.triggered || rowMenuOpen) return
+        onOpenContextMenu(
+          message.id,
+          bubbleRef.current ?? stackRef.current ?? rowRef.current,
+          mine,
+          'open',
+        )
+      }}
     >
       {swipeDx > 6 && (
         <span
@@ -3199,42 +3571,22 @@ function BubbleRow({
           className="chat-msg-actions"
           aria-label="Message options"
           aria-expanded={actionsFor === message.id}
-          onClick={() => onOpenContextMenu(message.id)}
+          onClick={event => onOpenContextMenu(message.id, event.currentTarget, mine, 'toggle')}
         >
           <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="12" cy="5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="19" r="1.8"/></svg>
         </button>
       )}
 
-      {hasMenu && actionsFor === message.id && (
-        <div
-          ref={menuElRef}
-          className={`chat-msg-menu anchored ${mine ? '' : 'theirs'}`}
-          style={menuAnchor ? { left: menuAnchor.left, top: menuAnchor.top } : undefined}
-        >
-          <button onClick={() => { onMenuClose(); onReply(message) }}><MessageCircle size={13}/> Reply</button>
-          <button onClick={() => { onMenuClose(); onTogglePicker(message.id) }}><span>🙂</span> React</button>
-          {canForward && <button onClick={() => { onMenuClose(); onForward(message) }}><Send size={13}/> Forward</button>}
-          {hasText && <button onClick={() => { onMenuClose(); void onCopy(message.body) }}><FileText size={13}/> Copy text</button>}
-          {mine
-            ? <button onClick={() => { onMenuClose(); onEdit(message) }}><Pencil size={13}/> Edit</button>
-            : <button onClick={() => { onMenuClose(); onReport(message) }}><FlagGlyph/> Report</button>}
-          {mine && <button className="danger" onClick={() => { onMenuClose(); onUnsend(message.id) }}><Trash2 size={13}/> Unsend</button>}
-        </div>
-      )}
-
-      {hasMenu && pickerFor === message.id && (
-        <div
-          ref={menuElRef}
-          className={`chat-msg-menu dm-reaction-picker anchored ${mine ? '' : 'theirs'}`}
-          style={menuAnchor ? { left: menuAnchor.left, top: menuAnchor.top } : undefined}
-        >
-          {REACTIONS.map(emoji => (
-            <button key={emoji} type="button" role="menuitem" onClick={() => { onMenuClose(); void onReact(message, emoji) }}>{emoji}</button>
-          ))}
-        </div>
-      )}
-
-      <div className="chat-msg-stack" ref={stackRef}>
+      <div
+        className="chat-msg-stack"
+        ref={stackRef}
+        onClickCapture={event => {
+          if (suppressTapRef.current) {
+            event.preventDefault()
+            event.stopPropagation()
+          }
+        }}
+      >
         {isGroup && !mine && <small className="chat-sender">{message.senderName}</small>}
 
         {quote && (
@@ -3250,10 +3602,16 @@ function BubbleRow({
           </div>
         ) : (
           <div
+            ref={bubbleRef}
             className={`chat-bubble media-bubble ${mine ? 'mine' : 'theirs'}${heartFlash ? ' heart-pop' : ''}`}
             onDoubleClick={() => onDoubleTapHeart?.(message)}
             onTouchEnd={e => {
-              if (longPress.current.moved) return
+              if (
+                longPress.current.moved
+                || longPress.current.triggered
+                || suppressTapRef.current
+                || rowMenuOpen
+              ) return
               // Ignore double-tap checks inside image/video/audio interactive children
               const target = e.target as HTMLElement | null
               if (target?.closest('button, a, video, audio')) return
@@ -3355,7 +3713,7 @@ function BubbleRow({
           className="chat-msg-actions"
           aria-label="Message options"
           aria-expanded={actionsFor === message.id}
-          onClick={() => onOpenContextMenu(message.id)}
+          onClick={event => onOpenContextMenu(message.id, event.currentTarget, mine, 'toggle')}
         >
           <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="12" cy="5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="19" r="1.8"/></svg>
         </button>

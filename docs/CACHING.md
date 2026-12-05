@@ -261,3 +261,33 @@ joining/leaving a community or RSVPing clears the affected `communities:` /
 | `vite.config.ts` | react/supabase vendor chunks |
 | `index.html` | non-blocking font CSS |
 | `capacitor.config.ts` | 600 ms splash |
+| `src/lib/mediaAspect.ts` | stored image/video dimensions by canonical media key |
+| `src/lib/feedPrefetcher.ts` | direction-aware warming for the next scroll window |
+| `src/lib/videoPlaybackManager.ts` | one owner for playback/suspension across cards and reels |
+
+---
+
+## 12. Stable geometry (no scroll jumps)
+
+A feed that paints from cache is only fast if it also stays put. Three rules
+keep the list from jumping under the thumb:
+
+1. **Every media box is reserved before its pixels arrive.** `mediaAspect.ts`
+   stores `{width, height, ratio}` per canonical media key (memory ->
+   localStorage), so a photo or video poster paints into a box of the right
+   shape on the first frame and on every later reload. The signed URL is not
+   part of the key — it rotates; the object path is.
+2. **Prefetch never blocks.** `feedPrefetcher.ts` warms a small window in the
+   direction the member is scrolling (signed URLs, decodes, posters) after the
+   UI is idle. A constrained or metered connection is skipped. Nothing on the
+   critical path waits for it.
+3. **Only one reader may own playback.** `videoPlaybackManager.ts` pauses cards
+   that scrolled away and suspends all feed video while a sheet, modal or the
+   search panel covers the feed.
+
+The mobile chrome follows the same principle. One scroll controller adds
+`.chrome-away` to the shell after sustained downward travel: the header, the
+sticky Home tab row and the floating nav leave together, the shell's top strip
+releases, and the feed owns the full height. Upward travel brings all three
+back before the top of the page. `.chrome-keep` pages (detail screens, search,
+DM threads) never hide chrome.

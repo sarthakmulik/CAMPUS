@@ -2684,8 +2684,10 @@ textarea:disabled {
 
   /* ---- hide states -------------------------------------------------------
      chrome-away frees the 50px header strip (padding-top -> 0 animates the
-     page up in lockstep with the header slide) — sticky page headers like
-     .feed-tabs then take the vacated top edge, exactly as native apps do.
+     page up in lockstep with the header slide). The sticky Home tab row is
+     part of that chrome: it leaves with the header instead of parking at the
+     top edge, so scrolling down really hands the whole screen to the feed
+     (user report: tabs stayed pinned over the content).
      On a cutout device the strip cannot go fully to 0: the camera notch still
      owns that band, so the shell stops at the inset and nothing renders under
      it. 0px on every device that reports no cutout. */
@@ -2693,6 +2695,14 @@ textarea:disabled {
   .app-shell.chrome-away { padding-top: var(--safe-inset-top) }
   .app-shell.chrome-away .mobile-header {
     transform: translateY(-118%);
+    opacity: 0; visibility: hidden; pointer-events: none;
+    transition: transform .26s var(--ease-out), opacity .2s ease, visibility 0s linear .26s;
+  }
+  .feed-tabs {
+    transition: transform .26s var(--ease-out), opacity .2s ease, visibility 0s linear 0s;
+  }
+  .app-shell.chrome-away .feed-tabs {
+    transform: translateY(-100%);
     opacity: 0; visibility: hidden; pointer-events: none;
     transition: transform .26s var(--ease-out), opacity .2s ease, visibility 0s linear .26s;
   }
@@ -2778,10 +2788,9 @@ textarea:disabled {
   }
   .badge.audience-badge { background: #eff3ff; color: #4a5fc4; }
   .badge.audience-badge svg { width: 11px; height: 11px; }
-  /* 0051 signed-media skeletons: hold layout while a signed URL is minted */
+  /* 0051 signed-media skeletons: aspect-locked container holds geometry; remove flat 160px strip */
   .post-media.media-loading {
     background: var(--soft, #f6f5fa);
-    min-height: 160px;
   }
   .bk-fallback.media-loading {
     background: var(--soft, #f6f5fa);
@@ -2795,7 +2804,7 @@ textarea:disabled {
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .mobile-header, .mobile-bottom-nav, .app-shell { transition: none }
+    .mobile-header, .mobile-bottom-nav, .feed-tabs, .app-shell { transition: none }
   }
 
   @media (prefers-reduced-transparency: reduce) {
@@ -4156,6 +4165,110 @@ html.native-app .chat-msg-menu button {
   min-width: 0;
 }
 
+/* Instagram-style overlay top header + full uncropped 9:16 Reel in feed ONLY:
+   Only author header overlays the top of the 9:16 video; actions + caption sit below */
+.post-card.is-video-9x16 .post-media-slot {
+  position: relative;
+  width: 100%;
+  margin-top: 0;
+  min-width: 0;
+}
+
+.post-card.is-video-9x16 .post-media-slot .post-head {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 4;
+  padding: 12px 14px 28px;
+  border-radius: 12px 12px 0 0;
+  background: linear-gradient(180deg, rgba(10, 10, 18, 0.62) 0%, rgba(10, 10, 18, 0.28) 62%, rgba(10, 10, 18, 0) 100%);
+  pointer-events: none;
+}
+
+.post-card.is-video-9x16 .post-media-slot .post-head:has(.post-menu) {
+  z-index: 26;
+}
+
+.post-card.is-video-9x16 .post-media-slot .post-head .post-author-link,
+.post-card.is-video-9x16 .post-media-slot .post-head .more-button,
+.post-card.is-video-9x16 .post-media-slot .post-head .post-menu-wrap,
+.post-card.is-video-9x16 .post-media-slot .post-head .post-menu {
+  pointer-events: auto;
+}
+
+.post-card.is-video-9x16 .post-media-slot .post-head .post-avatar {
+  box-shadow: 0 0 0 1.5px rgba(255, 255, 255, 0.42), 0 2px 8px rgba(0, 0, 0, 0.28);
+}
+
+.post-card.is-video-9x16 .post-media-slot .post-head .post-author-link,
+.post-card.is-video-9x16 .post-media-slot .post-head .post-namerow b {
+  color: #ffffff;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.55);
+}
+
+.post-card.is-video-9x16 .post-media-slot .post-head .verified-tick {
+  color: #ffffff;
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.55));
+}
+
+.post-card.is-video-9x16 .post-media-slot .post-head .post-idline,
+.post-card.is-video-9x16 .post-media-slot .post-head .post-idline span,
+.post-card.is-video-9x16 .post-media-slot .post-head .post-idline i {
+  color: rgba(255, 255, 255, 0.9);
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.55);
+}
+
+.post-card.is-video-9x16 .post-media-slot .post-head .more-button {
+  color: #ffffff;
+  background: transparent;
+}
+
+.post-card.is-video-9x16 .post-media-slot .post-head .more-button svg {
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.55));
+}
+
+.post-card.is-video-9x16 .post-media-slot .post-head .more-button:hover,
+.post-card.is-video-9x16 .post-media-slot .post-head .more-button:active {
+  background: rgba(255, 255, 255, 0.18);
+}
+
+.post-card.is-video-9x16 .post-media-slot .post-head .post-menu {
+  top: 44px;
+  right: 12px;
+  text-shadow: none;
+  z-index: 30;
+}
+
+.post-card.is-video-9x16 .post-media-slot .post-media-box.is-reel,
+.post-card.is-video-9x16 .post-media-slot .reel-player,
+.post-card.is-video-9x16 .post-media-slot .reel-player .reel-video {
+  max-height: none;
+}
+
+.post-card.is-video-9x16 .post-media-slot .reel-player .reel-video,
+.post-card.is-video-9x16 .post-media-slot .reel-player-poster,
+.post-card.is-video-9x16 .post-media-slot .post-media-poster {
+  object-fit: contain;
+}
+
+.post-card.is-video-9x16 .post-content {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.feed-list:not(.conf-feed) > .post-card.is-video-9x16:not(.preview) .post-media-slot {
+  margin-top: 0;
+}
+
+.feed-list:not(.conf-feed) > .post-card.is-video-9x16:not(.preview) .post-content {
+  margin-top: 8px;
+  gap: 6px;
+}
+
 .feed-list:not(.conf-feed) > .post-card:not(.preview) .post-badges,
 .feed-list:not(.conf-feed) > .post-card:not(.preview) .post-body,
 .feed-list:not(.conf-feed) > .post-card:not(.preview) .poll-block {
@@ -4181,6 +4294,120 @@ html.native-app .chat-msg-menu button {
   min-width: 0;
 }
 
+/* Aspect-locked media container prevents CLS jumps across deferred/signing/loaded phases */
+.post-media-box {
+  position: relative;
+  width: 100%;
+  overflow: hidden;
+  border-radius: 14px;
+  background: var(--soft, #f6f5fa);
+  max-height: min(580px, 72dvh);
+}
+
+.post-media-box.is-reel {
+  background: #0d0a18;
+  max-height: min(560px, 72dvh);
+}
+
+.post-media-box.media-loading {
+  background: linear-gradient(
+    110deg,
+    var(--soft, #f4f2fa) 25%,
+    var(--surface-raised, #faf9fe) 45%,
+    var(--soft, #f4f2fa) 65%
+  );
+  background-size: 220% 100%;
+  animation: campus-media-shimmer 1.35s ease-in-out infinite;
+}
+
+.post-media-box.is-reel.media-loading {
+  background: linear-gradient(110deg, #130f22 25%, #1d1833 45%, #130f22 65%);
+  background-size: 220% 100%;
+}
+
+@keyframes campus-media-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+.post-media-box .post-media-poster {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+.reel-deferred-badge {
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  width: 58px;
+  height: 58px;
+  border-radius: 50%;
+  background: rgba(16, 12, 31, 0.72);
+  color: rgba(255, 255, 255, 0.9);
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+}
+
+.reel-player-poster {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+  pointer-events: none;
+  z-index: 0;
+  opacity: 0;
+  transition: opacity 0.16s ease-out;
+}
+
+.reel-player-poster.loaded {
+  opacity: 1;
+}
+
+.reel-player-poster.hidden {
+  opacity: 0;
+}
+
+.post-media-box img.post-media {
+  width: 100%;
+  height: 100%;
+  max-height: inherit;
+  object-fit: contain;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  display: block;
+  opacity: 0;
+  transition: opacity 0.16s ease-out;
+}
+
+.post-media-box img.post-media.loaded {
+  opacity: 1;
+}
+
+.post-media-box .reel-player {
+  height: 100%;
+  max-height: inherit;
+  border-radius: 0;
+}
+
+.post-media-box .reel-player .reel-video {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  max-height: inherit;
+  object-fit: contain;
+}
+
+.feed-list:not(.conf-feed) > .post-card:not(.preview) .post-media-box {
+  border-radius: 12px;
+}
+
 .feed-list:not(.conf-feed) > .post-card:not(.preview) .post-media,
 .feed-list:not(.conf-feed) > .post-card:not(.preview) .carousel,
 .feed-list:not(.conf-feed) > .post-card:not(.preview) .reel-player {
@@ -4188,6 +4415,22 @@ html.native-app .chat-msg-menu button {
   width: 100%;
   max-width: 100%;
   border-radius: 12px;
+}
+
+.feed-list:not(.conf-feed) > .post-card:not(.preview) .post-media-box img.post-media {
+  width: 100%;
+  height: 100%;
+  max-height: inherit;
+  object-fit: contain;
+  border: 0;
+  background: transparent;
+  display: block;
+  opacity: 0;
+  transition: opacity 0.16s ease-out;
+}
+
+.feed-list:not(.conf-feed) > .post-card:not(.preview) .post-media-box img.post-media.loaded {
+  opacity: 1;
 }
 
 .feed-list:not(.conf-feed) > .post-card:not(.preview) img.post-media {
@@ -4222,18 +4465,58 @@ html.native-app .chat-msg-menu button {
 
 .feed-list:not(.conf-feed) > .post-card:not(.preview) .reel-player {
   background: #0d0a18;
+  height: 100%;
   max-height: min(560px, 72dvh);
 }
 
 .feed-list:not(.conf-feed) > .post-card:not(.preview) .reel-player .reel-video {
+  position: relative;
+  z-index: 1;
   width: 100%;
-  height: auto;
+  height: 100%;
   max-height: min(560px, 72dvh);
   object-fit: contain;
   display: block;
 }
 
-/* Subtle ReelPlayer scrubber/button touch ergonomics */
+/* Preserve natural horizontal framing on square/landscape Reels in Discover */
+.reel-slide-poster.landscape-backdrop {
+  object-fit: cover;
+  filter: blur(22px) brightness(0.45);
+  transform: scale(1.08);
+}
+
+.reel-slide-video.landscape {
+  object-fit: contain;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .post-media-box.media-loading { animation: none; }
+  .post-media-box img.post-media,
+  .reel-player-poster { transition: none; }
+}
+
+/* Subtle ReelPlayer scrubber/button stacking & buffering pill */
+.reel-big-play,
+.reel-bar {
+  z-index: 3;
+}
+
+.reel-buffering-pill {
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  background: rgba(16, 12, 31, 0.65);
+  backdrop-filter: blur(6px);
+  display: grid;
+  place-items: center;
+  z-index: 3;
+  pointer-events: none;
+}
+
 .feed-list:not(.conf-feed) > .post-card:not(.preview) .reel-bar {
   padding: 20px 12px 10px;
 }
@@ -4258,21 +4541,28 @@ html.native-app .chat-msg-menu button {
 }
 
 /* ---- Poll refinement (clean status hierarchy, multi-line labels, crisp bars) ---- */
+.poll-question {
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.4;
+  color: var(--ink-strong);
+}
+
 .poll-block {
-  margin-top: 6px;
-  gap: 10px;
+  margin-top: 4px;
+  gap: 8px;
 }
 
 .poll-status-row {
-  gap: 6px;
+  gap: 5px;
   align-items: center;
 }
 
 .poll-chip {
-  padding: 3px 9px;
+  padding: 2px 8px;
   border-radius: 999px;
   font-size: 11px;
-  font-weight: 650;
+  font-weight: 600;
   line-height: 1.35;
   border: 1px solid var(--line);
 }
@@ -4281,16 +4571,22 @@ html.native-app .chat-msg-menu button {
 .poll-chip.time { border-color: var(--warn-line); }
 .poll-chip.ended { border-color: var(--danger-line); }
 .poll-chip.recorded { border-color: var(--good-line); }
-.poll-chip.results { border-color: var(--line); background: transparent; color: var(--ink-secondary); }
+.poll-chip.results {
+  border-color: transparent;
+  background: transparent;
+  color: var(--ink-secondary);
+  padding-inline: 2px;
+  margin-left: auto;
+}
 
 .poll-options {
-  gap: 8px;
+  gap: 7px;
 }
 
 .poll-option {
-  padding: 10px 14px;
+  padding: 9px 12px;
   min-height: 44px;
-  border-radius: 12px;
+  border-radius: 10px;
   border-width: 1px;
 }
 
@@ -4312,12 +4608,16 @@ html.native-app .chat-msg-menu button {
 }
 
 .poll-option.result {
-  padding: 10px 14px;
+  padding: 9px 12px;
+}
+
+.poll-option.result.mine {
+  border-width: 1.5px;
 }
 
 .poll-option.result .poll-option-line {
   padding: 0;
-  gap: 12px;
+  gap: 10px;
   align-items: center;
 }
 
@@ -4341,34 +4641,135 @@ html.native-app .chat-msg-menu button {
 }
 
 .poll-figures {
+  margin-left: auto;
   white-space: nowrap;
   font-size: 12px;
-  font-weight: 700;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
 }
 
 .poll-submit,
 .poll-change {
   border-radius: 999px;
-  min-height: 44px;
-  padding: 8px 18px;
+  min-height: 42px;
+  padding: 7px 16px;
   font-size: 13px;
 }
 
 .poll-hint {
-  font-size: 12px;
+  margin-top: 2px;
+  font-size: 11.5px;
   line-height: 1.45;
+  color: var(--ink-secondary);
 }
 
-/* ---- Mobile Home Feed polish (header tabs, widgets, flat composer, action bar) ---- */
+/* ---- Mobile Home Feed & Chrome precision (header, tabs, tiles, composer, posts, nav) ---- */
 @media (max-width: 650px) {
+  .app-shell {
+    padding-top: calc(52px + var(--safe-inset-top));
+  }
+
+  .mobile-header {
+    height: calc(52px + var(--safe-inset-top));
+    padding-left: max(6px, var(--safe-inset-left));
+    padding-right: max(6px, var(--safe-inset-right));
+    box-shadow: none;
+  }
+
+  .mobile-header-left {
+    gap: 2px;
+  }
+
+  .mobile-header .icon-button {
+    width: 44px;
+    height: 44px;
+    background: transparent;
+  }
+
+  .mobile-header .icon-button:hover {
+    background: var(--soft);
+  }
+
+  .mobile-header .brand-mini {
+    gap: 8px;
+    font-size: 16px;
+    font-weight: 800;
+    letter-spacing: -0.4px;
+  }
+
+  .mobile-header .notification-dot {
+    top: 9px;
+    right: 9px;
+    width: 8px;
+    height: 8px;
+    border-width: 2px;
+  }
+
+  .mobile-bottom-nav {
+    height: 60px;
+    border-radius: 20px;
+    padding: 4px 6px;
+  }
+
+  .mobile-bottom-nav button {
+    flex: 1 1 0;
+    min-width: 0;
+    height: 50px;
+    padding: 4px 2px;
+    gap: 3px;
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1;
+    white-space: nowrap;
+    border-radius: 14px;
+  }
+
+  .mobile-bottom-nav button.active {
+    font-weight: 700;
+  }
+
+  .mobile-bottom-nav button.active:before {
+    inset: 4px 6px;
+    border-radius: 14px;
+  }
+
+  .mobile-bottom-nav .mobile-create {
+    flex: 0 0 auto;
+    width: 48px;
+    height: 48px;
+    min-width: 48px;
+    margin: -18px 4px 0;
+    border: 3px solid var(--surface);
+    box-shadow: 0 6px 18px rgba(102, 84, 245, .34);
+  }
+
+  .mobile-bottom-nav .unread-dot {
+    top: 6px;
+    right: calc(50% - 14px);
+  }
+
+  .main-column::after {
+    height: calc(84px + var(--safe-inset-bottom));
+  }
+
   .campus-hero-banner {
-    margin: 12px 16px 0;
+    margin: 10px 14px 0;
     border-radius: 16px;
   }
 
+  .campus-hero-banner .college-pill {
+    max-width: min(176px, 52%);
+    padding: 6px 9px;
+    box-shadow: 0 6px 18px rgba(5, 15, 40, 0.28);
+  }
+
+  .campus-hero-banner .college-pill small {
+    max-width: 116px;
+  }
+
   .feed-tabs {
-    margin-top: 10px;
-    padding: 0 12px;
+    margin-top: 8px;
+    padding: 0 2px;
     gap: 2px;
     height: 44px;
     justify-content: flex-start;
@@ -4388,54 +4789,71 @@ html.native-app .chat-msg-menu button {
 
   .feed-tabs button {
     flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     min-height: 44px;
     padding: 0 12px;
-    font-size: 13px;
+    font-size: 13.5px;
     font-weight: 550;
+    letter-spacing: -0.01em;
+    color: var(--ink-secondary);
   }
 
   .feed-tabs button.selected {
+    color: var(--ink-strong);
     font-weight: 700;
   }
 
   .feed-tabs button.selected::after {
-    left: 10px;
-    right: 10px;
+    left: 12px;
+    right: 12px;
     height: 2.5px;
     border-radius: 2px 2px 0 0;
+    background: var(--brand);
   }
 
   .feature-row {
-    padding: 12px 16px 0;
+    padding: 12px 14px 0;
     gap: 10px;
   }
 
   .feature-card {
-    min-height: 74px;
-    padding: 11px 12px;
-    border-radius: 16px;
+    min-width: 0;
+    min-height: 76px;
+    padding: 12px 14px;
+    border-radius: 14px;
+    justify-content: space-between;
     gap: 3px;
   }
 
   .feature-card b {
-    font-size: 13px;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 13.5px;
+    line-height: 1.2;
   }
 
   .feature-card span {
-    font-size: 11px;
+    max-width: 100%;
+    font-size: 11.5px;
     line-height: 1.3;
+    opacity: 0.92;
   }
 
   .campus-presence {
-    margin: 10px 16px 8px;
+    margin: 10px 14px 8px;
     text-align: left;
     font-size: 12px;
     font-weight: 550;
   }
 
   .composer-inline {
+    align-items: flex-start;
     margin: 0;
-    padding: 12px 16px;
+    padding: 11px 14px;
     gap: 11px;
     border: 0;
     border-top: 1px solid var(--line);
@@ -4451,17 +4869,20 @@ html.native-app .chat-msg-menu button {
   }
 
   .composer-prompt {
-    font-size: 14px;
-    min-height: 38px;
-    padding: 0 0 8px;
+    font-size: 14.5px;
+    color: var(--ink-secondary);
+    min-height: 36px;
+    padding: 0 0 6px;
   }
 
   .composer-tools {
-    gap: 7px;
+    gap: 8px;
   }
 
   .composer-tools button:not(.post-button) {
     position: relative;
+    min-width: 0;
+    min-height: 0;
     width: 34px;
     height: 34px;
     padding: 0;
@@ -4483,7 +4904,8 @@ html.native-app .chat-msg-menu button {
   .composer-tools .post-button {
     position: relative;
     margin-left: auto;
-    min-height: 38px;
+    min-width: 0;
+    min-height: 34px;
     padding: 0 16px;
     border-radius: 999px;
     font-size: 12.5px;
@@ -4493,12 +4915,61 @@ html.native-app .chat-msg-menu button {
   .composer-tools .post-button::after {
     content: "";
     position: absolute;
-    inset: -3px 0;
+    inset: -5px 0;
   }
 
   /* Balanced, overflow-safe post action row from 320px to 430px */
   .feed-list:not(.conf-feed) > .post-card:not(.preview) {
+    --feed-gutter: 14px;
     padding: 14px var(--feed-gutter) 12px;
+  }
+
+  /* Remove desktop-column 1px side borders on mobile so media goes true 100vw edge-to-edge */
+  .main-column {
+    border-left: 0;
+    border-right: 0;
+  }
+
+  /* 9:16 vertical Reel videos ONLY: author header overlaid on top of full uncropped 9:16 video;
+     engagement actions + caption remain cleanly below */
+  .post-card.is-video-9x16 .post-media-slot .post-head {
+    padding: 12px 14px 28px;
+    border-radius: 0;
+  }
+
+  .feed-list:not(.conf-feed) > .post-card.is-video-9x16:not(.preview) {
+    padding: 0 0 12px;
+  }
+
+  .feed-list:not(.conf-feed) > .post-card.is-video-9x16:not(.preview) .post-head {
+    padding: 12px var(--feed-gutter) 28px;
+    border-radius: 0;
+  }
+
+  .feed-list:not(.conf-feed) > .post-card.is-video-9x16:not(.preview) .post-media-slot {
+    margin: 0;
+    width: 100%;
+    max-width: 100%;
+  }
+
+  .feed-list:not(.conf-feed) > .post-card.is-video-9x16:not(.preview) .post-media-slot .post-media-box.is-reel,
+  .feed-list:not(.conf-feed) > .post-card.is-video-9x16:not(.preview) .post-media-slot .reel-player,
+  .feed-list:not(.conf-feed) > .post-card.is-video-9x16:not(.preview) .post-media-slot .reel-player .reel-video {
+    max-height: none;
+    width: 100%;
+    height: 100%;
+  }
+
+  .feed-list:not(.conf-feed) > .post-card.is-video-9x16:not(.preview) .reel-player .reel-video,
+  .feed-list:not(.conf-feed) > .post-card.is-video-9x16:not(.preview) .reel-player-poster,
+  .feed-list:not(.conf-feed) > .post-card.is-video-9x16:not(.preview) .post-media-poster {
+    object-fit: contain;
+  }
+
+  .feed-list:not(.conf-feed) > .post-card.is-video-9x16:not(.preview) .post-content {
+    margin-top: 6px;
+    padding: 0 var(--feed-gutter);
+    gap: 6px;
   }
 
   /* Escape horizontal post padding so images, carousels & videos span edge-to-edge */
@@ -4508,6 +4979,7 @@ html.native-app .chat-msg-menu button {
     max-width: none;
   }
 
+  .feed-list:not(.conf-feed) > .post-card:not(.preview) .post-media-slot .post-media-box,
   .feed-list:not(.conf-feed) > .post-card:not(.preview) .post-media-slot .post-media,
   .feed-list:not(.conf-feed) > .post-card:not(.preview) .post-media-slot .carousel,
   .feed-list:not(.conf-feed) > .post-card:not(.preview) .post-media-slot .carousel-track,
@@ -4518,14 +4990,47 @@ html.native-app .chat-msg-menu button {
     max-width: 100%;
   }
 
-  .feed-list:not(.conf-feed) > .post-card:not(.preview) .post-media-slot img.post-media {
-    max-height: min(640px, 78dvh);
+  .feed-list:not(.conf-feed) > .post-card:not(.preview) .post-media-slot .post-media-box {
+    max-height: min(680px, 82dvh);
+  }
+
+  .feed-list:not(.conf-feed) > .post-card:not(.preview) .post-media-slot .post-media-box img.post-media {
+    width: 100%;
+    height: 100%;
+    max-height: min(680px, 82dvh);
     object-fit: cover;
   }
 
+  .feed-list:not(.conf-feed) > .post-card:not(.preview) .post-media-slot img.post-media {
+    max-height: min(680px, 82dvh);
+    object-fit: cover;
+  }
+
+  .feed-list:not(.conf-feed) > .post-card.ad-card:not(.preview) .post-media.ad-media {
+    margin: 2px calc(var(--feed-gutter) * -1) 4px;
+    width: calc(100% + var(--feed-gutter) * 2);
+    max-width: none;
+    border-radius: 0;
+    max-height: min(540px, 70dvh);
+    object-fit: cover;
+  }
+
+  .feed-list:not(.conf-feed) > .post-card:not(.preview) .post-media-slot .post-media-box.is-reel,
   .feed-list:not(.conf-feed) > .post-card:not(.preview) .post-media-slot .reel-player,
   .feed-list:not(.conf-feed) > .post-card:not(.preview) .post-media-slot .reel-player .reel-video {
-    max-height: min(620px, 76dvh);
+    max-height: min(680px, 80dvh);
+  }
+
+  /* Discover Reels: strict full-bleed mobile viewport with zero side gaps */
+  .reels-stage,
+  .reel-slide,
+  .reel-frame {
+    width: 100%;
+    max-width: 100%;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
   }
 
   .feed-list:not(.conf-feed) > .post-card:not(.preview) .post-actions {
@@ -4575,4 +5080,138 @@ html.native-app .chat-msg-menu button {
 
 html.native-app .feed-tabs {
   background: var(--surface);
+}
+
+/* ---- Android Chats Interaction Stabilization (portal menus, highlight, callout kill) ---- */
+html.native-app .chat-row-wrap,
+html.native-app .chat-row *,
+html.native-app .chat-bubble-row *,
+html.native-app .chat-list-context-menu,
+html.native-app .chat-msg-menu {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+
+.chat-list-context-backdrop,
+.chat-msg-context-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 95;
+  background: rgba(15, 23, 42, 0.14);
+  touch-action: none;
+}
+
+.chat-msg-menu.anchored.portal {
+  position: fixed;
+  z-index: 96;
+  margin-top: 0;
+  right: auto;
+  bottom: auto;
+  min-width: 178px;
+  max-width: min(240px, calc(100vw - 20px));
+  padding: 6px;
+  border-radius: 16px;
+  background: var(--surface-raised, var(--surface));
+  border: 1px solid var(--line);
+  box-shadow: 0 16px 40px rgba(15, 23, 42, 0.24);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  animation: campus-pop-in 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.chat-msg-menu.anchored.portal.origin-top { transform-origin: top center; }
+.chat-msg-menu.anchored.portal.origin-bottom { transform-origin: bottom center; }
+
+.chat-msg-menu.anchored.portal button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 42px;
+  padding: 8px 12px;
+  border: 0;
+  background: transparent;
+  border-radius: 11px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink);
+  text-align: left;
+  white-space: nowrap;
+}
+
+.chat-msg-menu.anchored.portal button:hover,
+.chat-msg-menu.anchored.portal button:active {
+  background: var(--soft);
+}
+
+.chat-msg-menu.anchored.portal button.danger {
+  color: var(--danger);
+}
+
+.chat-msg-menu.anchored.portal button.danger:hover,
+.chat-msg-menu.anchored.portal button.danger:active {
+  background: var(--danger-bg);
+}
+
+.chat-msg-menu.dm-reaction-picker.anchored.portal {
+  min-width: 0;
+  width: max-content;
+  max-width: calc(100vw - 16px);
+  flex-direction: row;
+  flex-wrap: nowrap;
+  gap: 2px;
+  padding: 6px 8px;
+}
+
+.chat-msg-menu.dm-reaction-picker.anchored.portal button {
+  width: auto;
+  min-width: 34px;
+  min-height: 38px;
+  padding: 4px;
+  justify-content: center;
+  font-size: 19px;
+  border-radius: 10px;
+}
+
+.chat-bubble-row.is-menu-open .chat-bubble {
+  box-shadow: 0 0 0 2px var(--brand, #6654f5), 0 8px 22px rgba(102, 84, 245, 0.18);
+}
+
+.chat-thread-toast {
+  position: absolute;
+  bottom: calc(100% + 10px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 8;
+  padding: 7px 14px;
+  border-radius: 999px;
+  background: var(--ink);
+  color: var(--soft);
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+  pointer-events: none;
+  box-shadow: 0 8px 22px rgba(15, 23, 42, 0.22);
+  animation: toast-rise var(--motion-moderate) var(--ease-spring);
+}
+
+@media (prefers-color-scheme: dark) {
+  .chat-list-context-backdrop,
+  .chat-msg-context-backdrop {
+    background: rgba(2, 6, 23, 0.45);
+  }
+  .chat-list-context-menu,
+  .chat-msg-menu.anchored.portal {
+    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.56);
+    border-color: var(--line-strong);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-msg-menu.anchored.portal,
+  .chat-thread-toast {
+    animation: none;
+  }
 }
