@@ -8,6 +8,7 @@ import * as cm from '../lib/communities'
 import { friendlyMessage, initialsFor, relativeTime } from '../lib/db'
 import type { ChatAttachment, ChatMessage } from '../lib/db'
 import RichText from './RichText'
+import AvatarImage from './AvatarImage'
 import ReportDialog, { type ReportTarget } from './ReportDialog'
 import ChatSharedCard from './chat/ChatSharedCard'
 import { useMenuDismiss } from '../lib/menuDismiss'
@@ -83,6 +84,7 @@ export default function CommunityChat({ communityId, identity, isModerator, noti
   const [menuFor, setMenuFor] = useState<string | null>(null)
   const [pickerFor, setPickerFor] = useState<string | null>(null)
   const [ccSwipe, setCcSwipe] = useState<{ id: string; dx: number } | null>(null)
+  const ccSwipeRef = useRef<{ id: string; dx: number } | null>(null)
   const [ccPressingId, setCcPressingId] = useState<string | null>(null)
   const ccTouchRef = useRef<{ id: string | null; timer: number | null; moved: boolean; armed: boolean; x: number; y: number }>({
     id: null, timer: null, moved: false, armed: false, x: 0, y: 0,
@@ -892,19 +894,25 @@ export default function CommunityChat({ communityId, identity, isModerator, noti
         } else if (clamped < 40) {
           ccTouchRef.current.armed = false
         }
-        setCcSwipe({ id: message.id, dx: clamped })
+        const nextSwipe = { id: message.id, dx: clamped }
+        ccSwipeRef.current = nextSwipe
+        setCcSwipe(nextSwipe)
       }
     }
-    const endCcTouch = () => {
+    const endCcTouch = (allowSwipeReply = true) => {
       setCcPressingId(cur => (cur === message.id ? null : cur))
       if (ccTouchRef.current.timer) { window.clearTimeout(ccTouchRef.current.timer); ccTouchRef.current.timer = null }
-      if (!deleted && ccSwipe?.id === message.id && ccSwipe.dx >= 42) {
+      const finalSwipe = ccSwipeRef.current
+      if (allowSwipeReply && !deleted && finalSwipe?.id === message.id && finalSwipe.dx >= 42) {
         setReplyTo(message)
         setEditing(null)
         setMenuFor(null)
         requestAnimationFrame(() => inputRef.current?.focus())
       }
-      if (ccSwipe?.id === message.id) setCcSwipe(null)
+      if (finalSwipe?.id === message.id) {
+        ccSwipeRef.current = null
+        setCcSwipe(null)
+      }
     }
 
     return (
@@ -922,8 +930,8 @@ export default function CommunityChat({ communityId, identity, isModerator, noti
         style={swipingDx > 0 ? { transform: `translate3d(${swipingDx}px, 0, 0)` } : undefined}
         onTouchStart={startCcTouch}
         onTouchMove={moveCcTouch}
-        onTouchEnd={endCcTouch}
-        onTouchCancel={endCcTouch}
+        onTouchEnd={() => endCcTouch(true)}
+        onTouchCancel={() => endCcTouch(false)}
       >
         {swipingDx > 6 && (
           <span
@@ -939,9 +947,7 @@ export default function CommunityChat({ communityId, identity, isModerator, noti
         )}
         {!mine && (
           <span className="avatar small" title={message.senderName}>
-            {message.senderAvatarUrl
-              ? <img src={message.senderAvatarUrl} alt="" loading="lazy"/>
-              : initialsFor(message.senderName, '')}
+            <AvatarImage src={message.senderAvatarUrl} fallback={initialsFor(message.senderName, '')} />
           </span>
         )}
         <div className="chat-msg-stack">
@@ -1199,9 +1205,9 @@ export default function CommunityChat({ communityId, identity, isModerator, noti
             {searchResults.map(hit => (
               <button key={hit.id} type="button" className="cc-search-hit"
                 onClick={() => { setSearchOpen(false); setSearchInput(''); setSearchTag(''); void jumpToMessage(hit.id) }}>
-                {hit.senderAvatarUrl
-                  ? <img className="avatar small" src={hit.senderAvatarUrl} alt=""/>
-                  : <span className="avatar small">{initialsFor(hit.senderName, '')}</span>}
+                <span className="avatar small">
+                  <AvatarImage src={hit.senderAvatarUrl} fallback={initialsFor(hit.senderName, '')} />
+                </span>
                 <span className="cc-hit-main">
                   <b>{hit.senderName} <i>{relativeTime(hit.createdAt)}</i></b>
                   <em>{hit.body || (hit.attachments.length ? '(attachment)' : '')}</em>
@@ -1309,9 +1315,9 @@ export default function CommunityChat({ communityId, identity, isModerator, noti
                 className={`cc-mention-row ${index === mentionIndex ? 'on' : ''}`}
                 onMouseEnter={() => setMentionIndex(index)}
                 onClick={() => applyMention(target)}>
-                {target.avatarUrl
-                  ? <img className="avatar small" src={target.avatarUrl} alt=""/>
-                  : <span className="avatar small">{initialsFor(target.displayName, '')}</span>}
+                <span className="avatar small">
+                  <AvatarImage src={target.avatarUrl} fallback={initialsFor(target.displayName, '')} />
+                </span>
                 <span className="cc-mention-name"><b>{target.displayName}</b><i>@{target.username}</i></span>
               </button>
             ))}

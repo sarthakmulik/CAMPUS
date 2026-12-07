@@ -906,3 +906,117 @@ test('get-media-url enforces chat member auth, view-once 120s TTL cap, and block
   assert.equal((await anonHandler(new Request('https://edge.local', { method: 'POST', body: JSON.stringify({ mediaUrl: chatIkUrl }) }))).status, 404)
   assert.equal((await anonHandler(new Request('https://edge.local', { method: 'POST', body: JSON.stringify({ mediaUrl: chatB2Url }) }))).status, 404)
 })
+
+test('get-media-url supports parallel batch signing with single auth, per-item authorization, and batch bounds', async () => {
+  const b2Allowed = `https://s3.us-west-004.backblazeb2.com/campus-reels-private/posts/public/${USER_A}/clip.mp4`
+  const b2Denied = `https://s3.us-west-004.backblazeb2.com/campus-reels-private/posts/college/${USER_B}/hidden.mp4`
+  const ikAllowed = `${BASE_ENV.IMAGEKIT_URL_ENDPOINT}/campus/restricted/thumbs/${USER_A}/poster.webp`
+  let authCalls = 0
+
+  const handler = createGetMediaUrlHandler({
+    env: makeEnv(),
+    verifyAuth: async () => {
+      authCalls += 1
+      return { id: USER_A, jwt: 'jwt-a', apikey: 'anon-test-key' }
+    },
+    lookupPost: async ({ canonicalUrl }) => (
+      canonicalUrl === b2Denied ? null : { id: POST_COLLEGE, media_urls: [canonicalUrl] }
+    ),
+    nowMs: () => 1_795_000_000_000,
+  })
+
+  // Empty or oversized batch is rejected with 400
+  const emptyRes = await handler(new Request('https://edge.local', {
+    method: 'POST',
+    body: JSON.stringify({ items: [] }),
+  }))
+  assert.equal(emptyRes.status, 400)
+  const overRes = await handler(new Request('https://edge.local', {
+    method: 'POST',
+    body: JSON.stringify({ items: Array.from({ length: 13 }, () => ({ mediaUrl: b2Allowed })) }),
+  }))
+  assert.equal(overRes.status, 400)
+
+  // Mixed batch: verifies auth ONCE while failing only the unauthorized item cleanly
+  authCalls = 0
+  const batchRes = await handler(new Request('https://edge.local', {
+    method: 'POST',
+    body: JSON.stringify({
+      items: [
+        { mediaUrl: b2Allowed, postId: POST_COLLEGE },
+        { mediaUrl: b2Denied, postId: POST_OTHER },
+        { mediaUrl: ikAllowed, postId: POST_COLLEGE },
+      ],
+    }),
+  }))
+  assert.equal(batchRes.status, 200)
+  assert.equal(authCalls, 1)
+
+  const bodyText = await batchRes.text()
+  assert.equal(bodyText.includes(BASE_ENV.IMAGEKIT_PRIVATE_KEY), false)
+  assert.equal(bodyText.includes(BASE_ENV.B2_APPLICATION_KEY), false)
+  const parsed = JSON.parse(bodyText) as {
+    ok: boolean
+    results: Array<{ mediaUrl: string; ok: boolean; provider?: string; url?: string; error?: string }>
+  }
+  assert.equal(parsed.ok, true)
+  assert.equal(parsed.results.length, 3)
+  assert.equal(parsed.results[0].ok, true)
+  assert.equal(parsed.results[0].provider, 'b2')
+  assert.ok(parsed.results[0].url?.includes('X-Amz-Signature='))
+  assert.equal(parsed.results[1].ok, false)
+  assert.equal(parsed.results[1].error, 'not_available')
+  assert.equal(parsed.results[1].url, undefined)
+  assert.equal(parsed.results[2].ok, true)
+  assert.equal(parsed.results[2].provider, 'imagekit')
+  assert.ok(parsed.results[2].url?.includes('ik-s='))
+})
+
+test('verifySupabaseCaller validates HS256 JWTs locally without calling /auth/v1/user and blocks bad tokens', async () => {
+  const secret = 'super-secret-hs256-jwt-test-key-32-chars'
+  const signHs256 = (payload: Record<string, unknown>) => {
+    const enc = (obj: unknown) => Buffer.from(JSON.stringify(obj)).toString('base64url')
+    const head = enc({ alg: 'HS256', typ: 'JWT' })
+    const body = enc(payload)
+    const sig = createHmac('sha256', secret).update(`${head}.${body}`).digest('base64url')
+    return `${head}.${body}.${sig}`
+  }
+
+  let fetchCalls = 0
+  const origFetch = globalThis.fetch
+  try {
+    globalThis.fetch = (async () => {
+      fetchCalls += 1
+      return new Response('{}', { status: 401 })
+    }) as typeof fetch
+
+    const env = makeEnv({ SUPABASE_JWT_SECRET: secret })
+    const now = Math.floor(Date.now() / 1000)
+
+    const validJwt = signHs256({ sub: USER_A, role: 'authenticated', exp: now + 300 })
+    const caller = await verifySupabaseCaller(new Request('https://x', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${validJwt}`, apikey: 'anon-test-key' },
+    }), env)
+    assert.deepEqual(caller, { id: USER_A, jwt: validJwt, apikey: 'anon-test-key' })
+    assert.equal(fetchCalls, 0)
+
+    // Expired token -> rejected locally without HTTP
+    const expiredJwt = signHs256({ sub: USER_A, role: 'authenticated', exp: now - 60 })
+    assert.equal(await verifySupabaseCaller(new Request('https://x', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${expiredJwt}`, apikey: 'anon-test-key' },
+    }), env), null)
+    assert.equal(fetchCalls, 0)
+
+    // Wrong role (e.g. service_role / anon) -> rejected strictly
+    const wrongRoleJwt = signHs256({ sub: USER_A, role: 'service_role', exp: now + 300 })
+    assert.equal(await verifySupabaseCaller(new Request('https://x', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${wrongRoleJwt}`, apikey: 'anon-test-key' },
+    }), env), null)
+    assert.equal(fetchCalls, 0)
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})

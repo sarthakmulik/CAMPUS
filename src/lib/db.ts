@@ -1,10 +1,19 @@
 import { supabase } from './supabase'
 import { compressImage } from './media'
+import { createPresenceCoordinator, type PresenceChannelLike } from './onlinePresence'
+import { onAppPause, onAppResume } from '../platform/lifecycle'
 import { publicWebOrigin } from '../platform/platform'
 import * as clientCache from './cache'
 import { cachedMediaUrl, warmMedia } from './mediaCache'
 import { clearSignedMediaSession, isRestrictedExternalMediaUrl, signExternalMediaUrl } from './signedMedia'
 import { computeCompatibleForYouScore } from './algorithm/ranker'
+import {
+  normalizeNickname,
+  normalizeThemeId,
+  normalizeWallpaperId,
+  type ChatThemeId,
+  type ChatWallpaperId,
+} from './chatCustomPrefs'
 import {
   isHybridMediaEnabled,
   normalizeMediaMime,
@@ -1396,7 +1405,7 @@ export async function loadMyReports(): Promise<ReportRow[]> {
   return (data ?? []) as ReportRow[]
 }
 
-export type BlockedRow = { blocked_id: string; created_at: string; display_name: string | null; username: string | null }
+export type BlockedRow = { blocked_id: string; created_at: string; display_name: string | null; username: string | null; avatar_url: string | null }
 
 /** Resolve a public handle to a profile id (null when it cannot be read). */
 export async function findProfileIdByUsername(username: string): Promise<string | null> {
@@ -1406,7 +1415,7 @@ export async function findProfileIdByUsername(username: string): Promise<string 
   return (data as { id: string } | null)?.id ?? null
 }
 
-export type RelationRow = { id: string; username: string | null; display_name: string | null }
+export type RelationRow = { id: string; username: string | null; display_name: string | null; avatar_url: string | null }
 
 /** Remove a block or mute relation of the signed-in member. */
 export async function unsetUserRelation(
@@ -1441,17 +1450,22 @@ export async function loadUserRelation(
   if (!supabase) return []
   const { data, error } = await supabase
     .from(table)
-    .select('blocked_id, profiles:blocked_id ( username, display_name )')
+    .select('blocked_id, profiles:blocked_id ( username, display_name, avatar_url )')
     .eq('blocker_id', blockerId)
     .order('created_at', { ascending: false })
   if (error) return []
   const rows = (data ?? []) as unknown as {
     blocked_id: string
-    profiles: { username: string; display_name: string } | { username: string; display_name: string }[] | null
+    profiles: { username: string; display_name: string; avatar_url?: string | null } | { username: string; display_name: string; avatar_url?: string | null }[] | null
   }[]
   return rows.map(row => {
     const target = Array.isArray(row.profiles) ? row.profiles[0] : row.profiles
-    return { id: row.blocked_id, username: target?.username ?? null, display_name: target?.display_name ?? null }
+    return {
+      id: row.blocked_id,
+      username: target?.username ?? null,
+      display_name: target?.display_name ?? null,
+      avatar_url: target?.avatar_url ?? null,
+    }
   })
 }
 
@@ -1459,14 +1473,20 @@ export async function loadBlocked(userId: string): Promise<BlockedRow[]> {
   if (!supabase) return []
   const { data, error } = await supabase
     .from('user_blocks')
-    .select('blocked_id, created_at, profiles:blocked_id ( display_name, username )')
+    .select('blocked_id, created_at, profiles:blocked_id ( display_name, username, avatar_url )')
     .eq('blocker_id', userId)
     .order('created_at', { ascending: false })
   if (error) return []
-  const rows = (data ?? []) as unknown as { blocked_id: string; created_at: string; profiles: { display_name: string; username: string } | { display_name: string; username: string }[] | null }[]
+  const rows = (data ?? []) as unknown as { blocked_id: string; created_at: string; profiles: { display_name: string; username: string; avatar_url?: string | null } | { display_name: string; username: string; avatar_url?: string | null }[] | null }[]
   return rows.map(row => {
     const profile = Array.isArray(row.profiles) ? row.profiles[0] : row.profiles
-    return { blocked_id: row.blocked_id, created_at: row.created_at, display_name: profile?.display_name ?? null, username: profile?.username ?? null }
+    return {
+      blocked_id: row.blocked_id,
+      created_at: row.created_at,
+      display_name: profile?.display_name ?? null,
+      username: profile?.username ?? null,
+      avatar_url: profile?.avatar_url ?? null,
+    }
   })
 }
 
@@ -1628,6 +1648,7 @@ export function mapFeedRow(row: FeedRow): CampusPost {
     collegeId: row.college_id ?? null,
     createdAt: row.created_at,
     initials: anonymous ? '' : initialsFor(name, username),
+    authorAvatar: anonymous ? null : (row.author_avatar_url ?? null),
     college: row.college_short_name ?? '',
     time: relativeTime(row.created_at),
     body: row.body ?? '',
@@ -1693,6 +1714,24 @@ export function subscribeFeed(cb: (posts: CampusPost[]) => void, limit = 50): ()
   return clientCache.subscribe<CampusPost[]>(feedKey(limit), cb, cacheScope)
 }
 
+export type FeedCursor = { createdAt: string; id: string }
+
+const cursorEnvEnabled = (() => {
+  try {
+    return (import.meta as { env?: Record<string, string | undefined> }).env?.VITE_CURSOR_PAGINATION_ENABLED === 'true'
+  } catch {
+    return false
+  }
+})()
+
+let postsCursorRpcAvailable: boolean = cursorEnvEnabled
+let reelsCursorRpcAvailable: boolean = cursorEnvEnabled
+
+function isMissingRpcError(err: { code?: string; message?: string } | null | undefined): boolean {
+  if (!err) return false
+  return err.code === 'PGRST202' || /Could not find the function/i.test(err.message ?? '')
+}
+
 /**
  * Fetch the next page into the cache without touching the UI. Used on idle so
  * "load more" (and the Discovery page) has data ready before the tap.
@@ -1706,16 +1745,29 @@ export async function prefetchFeedPage(offset: number, limit = 20): Promise<void
 }
 
 /**
- * Server-side page of the SAME public feed RPC (list_public_posts) used by the
- * Home feed — offset pagination over the RPC's one consistent ordering.
- * My College keeps its own page buffer so tab switches never refetch; the
- * Home `fetchFeed` call stays the page-0 buffer consumers already rely on.
+ * Server-side page of the public feed. Uses keyset cursor pagination
+ * (`list_public_posts_cursor`) when enabled & deployed, falling back cleanly
+ * to offset pagination (`list_public_posts`) otherwise.
  */
-export async function fetchFeedPage(offset = 0, limit = 20): Promise<CampusPost[]> {
+export async function fetchFeedPage(offset = 0, limit = 20, cursor?: FeedCursor | null): Promise<CampusPost[]> {
   const page = Math.max(offset, 0)
   const size = Math.min(Math.max(limit, 1), 50)
-  return clientCache.cached(`feed:page:${page}:${size}`, async () => {
+  const cacheKey = cursor ? `feed:cur:${cursor.createdAt}:${cursor.id}:${size}` : `feed:page:${page}:${size}`
+  return clientCache.cached(cacheKey, async () => {
     if (!supabase) throw new Error('CAMPUS is not connected.')
+    if (postsCursorRpcAvailable && (cursor || page === 0)) {
+      const { data, error } = await supabase.rpc('list_public_posts_cursor', {
+        p_limit: size,
+        p_before_created_at: cursor?.createdAt ?? null,
+        p_before_id: cursor?.id ?? null,
+      })
+      if (!error) {
+        const rows = (data ?? []) as FeedRow[]
+        return rows.map(row => mapFeedRow(row))
+      }
+      if (!isMissingRpcError(error)) throw new Error(friendlyMessage(error))
+      postsCursorRpcAvailable = false
+    }
     const { data, error } = await supabase.rpc('list_public_posts', {
       p_limit: size,
       p_offset: page,
@@ -1940,6 +1992,12 @@ export type ChatSummary = {
   archived: boolean
   /** "clear chat" cutoff — messages at/before this are hidden from MY view (0024) */
   clearedAt: string | null
+  /** synced conversation bubble theme & wallpaper across participants (0101) */
+  chatTheme?: ChatThemeId
+  chatWallpaper?: ChatWallpaperId
+  chatWallpaperPath?: string | null
+  /** per-user DM nickname stored in Postgres across devices (0101) */
+  peerNickname?: string | null
 }
 
 export type ChatAttachment = {
@@ -2094,6 +2152,10 @@ function mapConversationRow(row: Record<string, unknown>): ChatSummary {
     muted: Boolean(row.muted),
     archived: Boolean(row.archived),
     clearedAt: ((row.cleared_at as string | null) ?? null),
+    chatTheme: normalizeThemeId(row.chat_theme),
+    chatWallpaper: normalizeWallpaperId(row.chat_wallpaper),
+    chatWallpaperPath: ((row.chat_wallpaper_path as string | null) ?? null),
+    peerNickname: kind === 'dm' ? (normalizeNickname(row.peer_nickname) || null) : null,
   }
 }
 
@@ -3063,37 +3125,113 @@ export function subscribeChatActivity(
         onChange((row?.conversation_id as string) ?? '')
       },
     )
+    .on(
+      'postgres_changes',
+      { event: 'UPDATE', schema: 'public', table: 'conversations' },
+      payload => {
+        const row = payload.new as Record<string, unknown>
+        onChange((row?.id as string) ?? '')
+      },
+    )
     .subscribe(status => { onStatus?.(status) })
   return () => {
     void client.removeChannel(channel)
   }
 }
 
+/**
+ * Live appearance sync for an open conversation: fires immediately whenever
+ * either participant changes the shared theme or wallpaper.
+ */
+export function subscribeConversationAppearance(
+  conversationId: string,
+  onChange: (appearance: {
+    chatTheme: ChatThemeId
+    chatWallpaper: ChatWallpaperId
+    chatWallpaperPath: string | null
+  }) => void,
+): () => void {
+  if (!supabase || !conversationId) return () => {}
+  const client = supabase
+  const channel = client
+    .channel(`chat-appearance:${conversationId}`)
+    .on(
+      'postgres_changes',
+      { event: 'UPDATE', schema: 'public', table: 'conversations', filter: `id=eq.${conversationId}` },
+      payload => {
+        const row = payload.new as Record<string, unknown> | null
+        if (!row) return
+        onChange({
+          chatTheme: normalizeThemeId(row.chat_theme),
+          chatWallpaper: normalizeWallpaperId(row.chat_wallpaper),
+          chatWallpaperPath: (row.chat_wallpaper_path as string | null) ?? null,
+        })
+      },
+    )
+    .subscribe()
+  return () => {
+    void client.removeChannel(channel)
+  }
+}
+
 /* -------------------------------------------------------------------------- */
-/* Presence: who is online RIGHT NOW (live presence channel; nothing persisted)  */
+/* Presence: who is online RIGHT NOW (app-wide singleton; nothing persisted)  */
 /* -------------------------------------------------------------------------- */
 
+const appPresence = createPresenceCoordinator({
+  createChannel: userId => {
+    if (!supabase) return null
+    return supabase.channel('campus-online', {
+      config: { presence: { key: userId } },
+    }) as unknown as PresenceChannelLike
+  },
+  removeChannel: channel => {
+    if (!supabase) return
+    void supabase.removeChannel(channel as unknown as ReturnType<NonNullable<typeof supabase>['channel']>)
+  },
+  attachLifecycle: ({ onResume, onPause, onVisibilityOrOnline, onNetworkChange }) => {
+    const offResume = onAppResume(onResume)
+    const offPause = onAppPause(onPause)
+    const handleOnline = () => (onNetworkChange ? onNetworkChange(true) : onVisibilityOrOnline())
+    const handleOffline = () => (onNetworkChange ? onNetworkChange(false) : onPause())
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', handleOnline)
+      window.addEventListener('offline', handleOffline)
+      window.addEventListener('pagehide', onPause)
+      window.addEventListener('beforeunload', onPause)
+      window.addEventListener('pageshow', onVisibilityOrOnline)
+    }
+    return () => {
+      offResume()
+      offPause()
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('online', handleOnline)
+        window.removeEventListener('offline', handleOffline)
+        window.removeEventListener('pagehide', onPause)
+        window.removeEventListener('beforeunload', onPause)
+        window.removeEventListener('pageshow', onVisibilityOrOnline)
+      }
+    }
+  },
+  isDeviceOnline: () => typeof navigator === 'undefined' || navigator.onLine !== false,
+  isDocumentVisible: () => typeof document === 'undefined' || document.visibilityState !== 'hidden',
+})
+
+/** Keep the signed-in member marked online across ALL screens while the app is foregrounded. */
+export function startOnlinePresence(myUserId: string): () => void {
+  return appPresence.startOnlinePresence(myUserId)
+}
+
+/**
+ * Subscribe to the shared online-members list. Delivers the latest known IDs
+ * immediately so Chats never flickers offline before the next Realtime sync,
+ * and leaves the app-wide channel alive when Chats unmounts.
+ */
 export function subscribeOnlinePresence(
   myUserId: string,
   onChange: (onlineUserIds: string[]) => void,
 ): () => void {
-  if (!supabase) return () => {}
-  const client = supabase
-  const channel = client
-    .channel('campus-online', { config: { presence: { key: myUserId } } })
-    .on('presence', { event: 'sync' }, () => {
-      const state = channel.presenceState()
-      onChange(Object.keys(state))
-    })
-    .subscribe(status => {
-      if (status === 'SUBSCRIBED') {
-        void channel.track({ seen_at: new Date().toISOString() })
-      }
-    })
-  return () => {
-    void channel.untrack()
-    void client.removeChannel(channel)
-  }
+  return appPresence.subscribeOnlinePresence(myUserId, onChange)
 }
 
 /* -------------------------------------------------------------------------- */
@@ -3202,6 +3340,75 @@ export async function renameGroup(conversationId: string, title: string): Promis
   return nextTitle
 }
 
+export type ConversationAppearanceResult = {
+  chatTheme: ChatThemeId
+  chatWallpaper: ChatWallpaperId
+  chatWallpaperPath: string | null
+  systemMessageId: string | null
+}
+
+/**
+ * Update shared conversation theme and/or wallpaper for ALL participants,
+ * persisting to Postgres and inserting an Instagram-style system notice.
+ */
+export async function setConversationAppearance(
+  conversationId: string,
+  options: {
+    theme?: ChatThemeId
+    wallpaper?: ChatWallpaperId
+    wallpaperPath?: string | null
+    reset?: boolean
+  },
+): Promise<ConversationAppearanceResult> {
+  if (!supabase) throw new Error('CAMPUS is not connected.')
+  const { data, error } = await supabase.rpc('set_conversation_appearance', {
+    p_conversation: conversationId,
+    p_theme: options.theme ?? null,
+    p_wallpaper: options.wallpaper ?? null,
+    p_wallpaper_path: options.wallpaperPath ?? null,
+    p_reset: Boolean(options.reset),
+  })
+  if (error) throw new Error(friendlyMessage(error))
+  const row = (Array.isArray(data) ? data[0] : data) as Record<string, unknown> | null
+  const result: ConversationAppearanceResult = {
+    chatTheme: normalizeThemeId(row?.chat_theme ?? options.theme),
+    chatWallpaper: normalizeWallpaperId(row?.chat_wallpaper ?? options.wallpaper),
+    chatWallpaperPath: (row?.chat_wallpaper_path as string | null) ?? (options.wallpaper === 'custom' ? (options.wallpaperPath ?? null) : null),
+    systemMessageId: (row?.system_message_id as string | null) ?? null,
+  }
+  void patchCachedChatInbox(list => list.map(c => c.id === conversationId
+    ? {
+        ...c,
+        chatTheme: result.chatTheme,
+        chatWallpaper: result.chatWallpaper,
+        chatWallpaperPath: result.chatWallpaperPath,
+      }
+    : c))
+  return result
+}
+
+/**
+ * Save (or clear with blank string) this member's DM nickname for a
+ * conversation in Postgres so it persists across every login and device.
+ */
+export async function setConversationNickname(
+  conversationId: string,
+  nickname: string,
+): Promise<string | null> {
+  if (!supabase) throw new Error('CAMPUS is not connected.')
+  const clean = normalizeNickname(nickname)
+  const { data, error } = await supabase.rpc('set_conversation_nickname', {
+    p_conversation: conversationId,
+    p_nickname: clean || null,
+  })
+  if (error) throw new Error(friendlyMessage(error))
+  const saved = normalizeNickname(data) || null
+  void patchCachedChatInbox(list => list.map(c => c.id === conversationId
+    ? { ...c, peerNickname: saved }
+    : c))
+  return saved
+}
+
 /**
  * Send one CAMPUS content reference into a chat: the message row carries
  * kind + id only — the reel/post/profile/listing/event record stays the
@@ -3226,6 +3433,7 @@ export type AllChatsSearchHit = {
   conversationTitle: string
   senderId: string | null
   senderName: string
+  senderAvatarUrl: string | null
   body: string
   createdAt: string
 }
@@ -3247,6 +3455,7 @@ export async function searchAllChats(query: string, limit = 30, offset = 0): Pro
     conversationTitle: ((row.conversation_title as string) ?? 'Conversation'),
     senderId: (row.sender_id as string | null) ?? null,
     senderName: ((row.sender_name as string) ?? 'Student'),
+    senderAvatarUrl: ((row.sender_avatar_url ?? row.avatar_url) as string | null) ?? null,
     body: ((row.body as string) ?? ''),
     createdAt: ((row.created_at as string) ?? ''),
   }))
@@ -3358,54 +3567,123 @@ export async function copyChatAttachments(
  * the indicator expire (no stale "typing…" survives 3.5 seconds).
  * Returns a `ping()` for the sender + an unsubscribe.
  */
-export type TypingPing = { userId: string; at: number }
+export type TypingPing = {
+  userId: string
+  name?: string
+  typing?: boolean
+  at: number
+}
+
+export type TypingMember = {
+  userId: string
+  name: string
+}
 
 export function subscribeTyping(
   conversationId: string,
   myUserId: string,
-  onTypingChange: (typingUserIds: string[]) => void,
-): { ping: () => Promise<void>; unsubscribe: () => void } {
+  onTypingChange: (typers: TypingMember[]) => void,
+): {
+  ping: (name?: string) => Promise<void>
+  stop: () => Promise<void>
+  clearUser: (userId: string) => void
+  unsubscribe: () => void
+} {
   if (!supabase) {
-    return { ping: async () => {}, unsubscribe: () => {} }
+    return {
+      ping: async () => {},
+      stop: async () => {},
+      clearUser: () => {},
+      unsubscribe: () => {},
+    }
   }
   const client = supabase
-  const typing = new Map<string, number>() // userId → last ping (ms epoch)
-  /** The sweeper runs on a timer, but the subscriber callback fires ONLY
-   *  when the set of typers actually changed — an idle open thread stays
-   *  render-silent instead of re-rendering every 1.2 s. */
-  let lastEmittedSig = '' // comma-joined typer ids, '' = nobody
+  const typing = new Map<string, { at: number; name: string }>()
+  let lastEmittedSig = ''
+  let subscribed = false
+  let pendingPingName: string | null = null
+  let unsubscribed = false
+
   const emit = () => {
     const now = Date.now()
-    for (const [userId, at] of [...typing]) {
-      if (now - at > 3500) typing.delete(userId)
+    for (const [userId, info] of [...typing]) {
+      if (now - info.at > 3800) typing.delete(userId)
     }
-    const ids = [...typing.keys()].filter(userId => userId !== myUserId)
-    const sig = ids.join(',')
+    const entries: TypingMember[] = [...typing.entries()]
+      .filter(([userId]) => userId !== myUserId)
+      .map(([userId, info]) => ({ userId, name: info.name }))
+    const sig = entries.map(e => `${e.userId}:${e.name}`).join(',')
     if (sig === lastEmittedSig) return
     lastEmittedSig = sig
-    onTypingChange(ids)
+    onTypingChange(entries)
+  }
+
+  const sendPayload = async (isTyping: boolean, name?: string) => {
+    if (unsubscribed) return
+    try {
+      await channel.send({
+        type: 'broadcast',
+        event: 'typing',
+        payload: {
+          userId: myUserId,
+          ...(name ? { name } : {}),
+          typing: isTyping,
+          at: Date.now(),
+        } satisfies TypingPing,
+      })
+    } catch {
+      /* transient broadcast failures recover on next keystroke */
+    }
   }
 
   const channel = client.channel(`typing:${conversationId}`)
     .on('broadcast', { event: 'typing' }, payload => {
       const ping = (payload.payload ?? {}) as TypingPing
       if (!ping?.userId || ping.userId === myUserId) return
-      typing.set(ping.userId, Date.now())
+      if (ping.typing === false) {
+        typing.delete(ping.userId)
+      } else {
+        const cleanName = typeof ping.name === 'string' && ping.name.trim()
+          ? ping.name.trim().slice(0, 32)
+          : 'Someone'
+        typing.set(ping.userId, { at: Date.now(), name: cleanName })
+      }
       emit()
     })
-    .subscribe()
-  const sweeper = window.setInterval(emit, 1200)
+    .subscribe(status => {
+      if (unsubscribed) return
+      if (status === 'SUBSCRIBED') {
+        subscribed = true
+        if (pendingPingName !== null) {
+          const queued = pendingPingName
+          pendingPingName = null
+          void sendPayload(true, queued || undefined)
+        }
+      } else if (status === 'CLOSED' || status === 'TIMED_OUT' || status === 'CHANNEL_ERROR') {
+        subscribed = false
+      }
+    })
+  const sweeper = window.setInterval(emit, 900)
 
   return {
-    ping: async () => {
-      // send on the SAME subscription — no per-ping channel setup
-      await channel.send({
-        type: 'broadcast',
-        event: 'typing',
-        payload: { userId: myUserId, at: Date.now() } satisfies TypingPing,
-      })
+    ping: async (name?: string) => {
+      if (!subscribed) {
+        pendingPingName = name ?? ''
+        return
+      }
+      await sendPayload(true, name)
+    },
+    stop: async () => {
+      pendingPingName = null
+      if (!subscribed) return
+      await sendPayload(false)
+    },
+    clearUser: (userId: string) => {
+      if (userId && typing.delete(userId)) emit()
     },
     unsubscribe: () => {
+      unsubscribed = true
+      pendingPingName = null
       window.clearInterval(sweeper)
       void client.removeChannel(channel)
     },
@@ -3588,22 +3866,70 @@ export async function fetchFollowSuggestions(
     .filter(s => s.username)
 }
 
+function reelsKey(limit: number, offset = 0): string {
+  return `reels:public:${limit}:${offset}`
+}
+
 /**
- * Load one page of Reel posts for the Discover page via list_public_reels
- * (0052 returns the audience column, so the reel slide can announce a
- * college-only scope exactly like feed posts). Paginated: pass
- * offset = page * limit as the user scrolls; an empty/short page means there
- * are no more reels.
+ * Load one page of Reel posts for the Discover page. Uses keyset cursor pagination
+ * (`list_public_reels_cursor`) when enabled & deployed, falling back cleanly
+ * to `list_public_reels`. Page 0 is persisted so opening Discover paints immediately.
  */
-export async function fetchReels(limit = 8, offset = 0): Promise<CampusPost[]> {
+export async function fetchReels(limit = 8, offset = 0, cursor?: FeedCursor | null): Promise<CampusPost[]> {
   if (!supabase) throw new Error('CAMPUS is not connected.')
-  const { data, error } = await supabase.rpc('list_public_reels', {
-    p_limit: Math.min(Math.max(limit, 1), 50),
-    p_offset: Math.max(offset, 0),
-  })
-  if (error) throw new Error(friendlyMessage(error))
-  const rows = (data ?? []) as FeedRow[]
-  return rows.map(row => mapFeedRow(row))
+  const clampedLimit = Math.min(Math.max(limit, 1), 50)
+  const clampedOffset = Math.max(offset, 0)
+
+  let rows: FeedRow[] | null = null
+  if (reelsCursorRpcAvailable && (cursor || clampedOffset === 0)) {
+    const { data, error } = await supabase.rpc('list_public_reels_cursor', {
+      p_limit: clampedLimit,
+      p_before_created_at: cursor?.createdAt ?? null,
+      p_before_id: cursor?.id ?? null,
+    })
+    if (!error) {
+      rows = (data ?? []) as FeedRow[]
+    } else if (!isMissingRpcError(error)) {
+      throw new Error(friendlyMessage(error))
+    } else {
+      reelsCursorRpcAvailable = false
+    }
+  }
+
+  if (rows === null) {
+    const { data, error } = await supabase.rpc('list_public_reels', {
+      p_limit: clampedLimit,
+      p_offset: clampedOffset,
+    })
+    if (error) throw new Error(friendlyMessage(error))
+    rows = (data ?? []) as FeedRow[]
+  }
+
+  const posts = rows.map(row => mapFeedRow(row))
+  if (clampedOffset === 0 && !cursor) {
+    void clientCache.set(reelsKey(clampedLimit, 0), posts, cacheScope)
+  }
+  return posts
+}
+
+/** Synchronous memory read of page-0 Reels for zero-spinner tab switching. */
+export function peekCachedReels(limit = 8): CampusPost[] | null {
+  return clientCache.peek<CampusPost[]>(reelsKey(limit, 0), cacheScope)?.value ?? null
+}
+
+/** Durable disk read of page-0 Reels — survives cold app restart. */
+export async function readCachedReels(limit = 8): Promise<CampusPost[]> {
+  const hit = await clientCache.get<CampusPost[]>(reelsKey(limit, 0), cacheScope)
+  return hit?.value ?? []
+}
+
+/** Best-effort idle warmup of page-0 Reels metadata for instant Discover open. */
+export async function prefetchReelsPage(limit = 8): Promise<CampusPost[]> {
+  try {
+    return await fetchReels(limit, 0)
+  } catch {
+    return peekCachedReels(limit) ?? []
+  }
 }
 
 export type CreatePostInput = {
@@ -3615,6 +3941,7 @@ export type CreatePostInput = {
   collegeShort: string
   authorName: string
   authorUsername: string
+  authorAvatar?: string | null
   mediaUrls?: string[] | null
   /** 0016: when set, the post belongs to a community (RLS checks membership) */
   communityId?: string | null
@@ -3802,6 +4129,7 @@ export async function createPost(input: CreatePostInput): Promise<CampusPost> {
     author: name,
     handle: username ? `@${username}` : '',
     initials: input.isAnonymous ? '' : initialsFor(name, username),
+    authorAvatar: input.isAnonymous ? null : (input.authorAvatar ?? null),
     college: input.isAnonymous ? '' : input.collegeShort,
     time: 'just now',
     body: row.body ?? '',
@@ -4060,6 +4388,7 @@ export type CampusComment = {
   author: string
   handle: string
   initials: string
+  authorAvatar: string | null
   authorVerified: boolean
   likes: number
   likedByMe: boolean
@@ -4096,6 +4425,7 @@ function mapComment(row: CommentRow): CampusComment {
     author: name,
     handle: username ? `@${username}` : '',
     initials: initialsFor(name, username ?? ''),
+    authorAvatar: row.author_avatar_url ?? null,
     authorVerified: Boolean(row.author_is_verified),
     likes: Number(row.like_count ?? 0),
     likedByMe: Boolean(row.liked_by_me),
@@ -4123,6 +4453,7 @@ export async function addComment(
   authorName: string,
   authorUsername: string,
   parentId?: string | null,
+  authorAvatar?: string | null,
 ): Promise<CampusComment> {
   if (!supabase) throw new Error('CAMPUS is not connected.')
   const { data, error } = await supabase
@@ -4150,6 +4481,7 @@ export async function addComment(
     author: authorName || 'Student',
     handle: authorUsername ? `@${authorUsername}` : '',
     initials: initialsFor(authorName || 'Student', authorUsername),
+    authorAvatar: authorAvatar ?? null,
     authorVerified: false,
     likes: 0,
     likedByMe: false,

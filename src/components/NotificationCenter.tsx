@@ -7,6 +7,7 @@ import * as db from '../lib/db'
 import * as clientCache from '../lib/cache'
 import type { NotificationFilter, NotificationItem } from '../lib/db'
 import { initialsFor, relativeTime } from '../lib/db'
+import AvatarImage from './AvatarImage'
 import NotificationSettings from './NotificationSettings'
 import {
   currentPermission, dismissPushPrompt, pushConfigured, pushPromptDismissed,
@@ -601,11 +602,14 @@ export default function NotificationCenter({
               <li key={row.key}>
                 <button className={`nc-row ${row.unread ? 'unread' : ''}`} onClick={() => openRow(row)}>
                   <span className="nc-avatar">
-                    {row.actors[0]?.avatar
-                      ? <img src={row.actors[0].avatar} alt="" loading="lazy"/>
-                      : row.actors.length > 0
-                        ? <span className="avatar">{initialsFor(row.actors[0]!.name, row.actors[0]!.username)}</span>
-                        : <span className="avatar sys">{typeIcon(row.head.type)}</span>}
+                    {row.actors.length > 0 ? (
+                      <AvatarImage
+                        src={row.actors[0]!.avatar}
+                        fallback={<span className="avatar">{initialsFor(row.actors[0]!.name, row.actors[0]!.username)}</span>}
+                      />
+                    ) : (
+                      <span className="avatar sys">{typeIcon(row.head.type)}</span>
+                    )}
                   </span>
                   <span className="nc-row-copy">
                     <span className="nc-row-title">
@@ -642,7 +646,9 @@ export default function NotificationCenter({
               className="nc-sugg-person"
               onClick={() => { if (person.id) onOpenProfile(person.id) }}
             >
-              <span className="avatar">{person.avatarUrl ? <img src={person.avatarUrl} alt=""/> : initialsFor(person.name, person.username)}</span>
+              <span className="avatar">
+                <AvatarImage src={person.avatarUrl} fallback={initialsFor(person.name, person.username)} />
+              </span>
               <span className="nc-sugg-copy">
                 <b>{person.name ?? person.username ?? 'Campus student'}</b>
                 <small>{person.reason}</small>

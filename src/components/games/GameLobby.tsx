@@ -7,6 +7,7 @@ import {
   Play, Radio, Settings2, Share2, ShieldAlert, ShieldCheck, UserPlus, Users, X,
 } from 'lucide-react'
 import * as db from '../../lib/db'
+import AvatarImage from '../AvatarImage'
 import {
   checkGpsPermission,
   getCurrentGpsFix,
@@ -596,11 +597,12 @@ export default function GameLobby({
                 className="games-roster-profile"
                 onClick={() => onOpenProfile(member.userId)}
               >
-                {member.avatarUrl ? (
-                  <img src={member.avatarUrl} alt={member.displayName} className="games-avatar-img" />
-                ) : (
-                  <span className="games-avatar-fallback">{db.initialsFor(member.displayName)}</span>
-                )}
+                <AvatarImage
+                  src={member.avatarUrl}
+                  alt={member.displayName}
+                  className="games-avatar-img"
+                  fallback={<span className="games-avatar-fallback">{db.initialsFor(member.displayName)}</span>}
+                />
                 <div className="games-roster-copy">
                   <b>
                     {member.displayName}
@@ -822,11 +824,12 @@ export default function GameLobby({
                 filteredFriends.map(friend => (
                   <div key={friend.id} className="games-invite-row">
                     <div className="games-roster-profile">
-                      {friend.avatarUrl ? (
-                        <img src={friend.avatarUrl} alt={friend.displayName} className="games-avatar-img" />
-                      ) : (
-                        <span className="games-avatar-fallback">{db.initialsFor(friend.displayName)}</span>
-                      )}
+                      <AvatarImage
+                        src={friend.avatarUrl}
+                        alt={friend.displayName}
+                        className="games-avatar-img"
+                        fallback={<span className="games-avatar-fallback">{db.initialsFor(friend.displayName)}</span>}
+                      />
                       <div className="games-roster-copy">
                         <b>{friend.displayName}</b>
                         <small>

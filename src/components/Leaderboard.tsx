@@ -8,6 +8,7 @@ import type {
   LeaderboardRule, MyLeaderboardStanding,
 } from '../lib/db'
 import { initialsFor, relativeTime } from '../lib/db'
+import AvatarImage from './AvatarImage'
 
 type Identity = { id: string; name: string; username: string; initials: string }
 
@@ -311,9 +312,7 @@ export default function Leaderboard({ identity, configured, requireAuth, notify,
                   >
                     <span className="lb-pod-rank">#{entry.competitionRank}</span>
                     <span className="lb-pod-avatar">
-                      {entry.avatarUrl
-                        ? <img src={entry.avatarUrl} alt="" />
-                        : <span>{initialsFor(entry.displayName, entry.username ?? undefined)}</span>}
+                      <AvatarImage src={entry.avatarUrl} fallback={<span>{initialsFor(entry.displayName, entry.username ?? undefined)}</span>} />
                       {place === 1 && <i className="lb-pod-mark"><Medal size={11}/></i>}
                     </span>
                     <b className="lb-pod-name">{entry.displayName}</b>
@@ -330,9 +329,7 @@ export default function Leaderboard({ identity, configured, requireAuth, notify,
                 <button className="lb-row" onClick={() => openProfile(entry.userId)}>
                   <span className="lb-rank">{entry.position}</span>
                   <span className="lb-avatar">
-                    {entry.avatarUrl
-                      ? <img src={entry.avatarUrl} alt="" />
-                      : <span>{initialsFor(entry.displayName, entry.username ?? undefined)}</span>}
+                    <AvatarImage src={entry.avatarUrl} fallback={<span>{initialsFor(entry.displayName, entry.username ?? undefined)}</span>} />
                   </span>
                   <span className="lb-who">
                     <b>{entry.displayName}{entry.isVerified ? <i className="lb-verified" title="Verified student">✓</i> : null}</b>

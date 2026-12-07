@@ -9,6 +9,7 @@ import {
   Activity, BellRing, Cpu, Layers,
 } from 'lucide-react'
 import { AdsAdmin } from './AdsAdmin'
+import AvatarImage from './AvatarImage'
 import { useSignedMedia } from '../lib/signedMedia'
 import * as telemetry from '../lib/telemetry'
 import { DEFAULT_ALGORITHM_WEIGHTS } from '../lib/algorithm/ranker'
@@ -419,7 +420,9 @@ function PeopleTab({ ops, busy, setBusy, flash, bump }: {
             {results.map(row => (
               <div key={row.id} className="staff-person">
                 <div className="staff-person-main">
-                  <span className="avatar small">{initialsFor(row.display_name, '@' + (row.username ?? 'cm'))}</span>
+                  <span className="avatar small">
+                    <AvatarImage src={row.avatar_url} fallback={initialsFor(row.display_name, '@' + (row.username ?? 'cm'))} />
+                  </span>
                   <div className="staff-person-copy">
                     <b>{row.display_name?.trim() || (row.username ? `@${row.username}` : 'CAMPUS member')}</b>
                     <small>
@@ -1034,7 +1037,9 @@ function StaffTab({ isSuper, roster, busy, setBusy, flash, bump }: {
                 {candidateMembers.map(m => (
                   <div key={m.id} className="staff-person">
                     <div className="staff-person-main">
-                      <span className="avatar small">{initialsFor(m.display_name, '@' + (m.username ?? 'cm'))}</span>
+                      <span className="avatar small">
+                        <AvatarImage src={m.avatar_url} fallback={initialsFor(m.display_name, '@' + (m.username ?? 'cm'))} />
+                      </span>
                       <div className="staff-person-copy">
                         <b>{m.display_name?.trim() || (m.username ? `@${m.username}` : 'CAMPUS member')}</b>
                         <small>{m.username ? `@${m.username}` : 'no username'}</small>
@@ -1065,7 +1070,9 @@ function StaffTab({ isSuper, roster, busy, setBusy, flash, bump }: {
                 return (
                   <div key={row.user_id} className={`staff-person ${row.is_active ? '' : 'revoked'}`}>
                     <div className="staff-person-main">
-                      <span className="avatar small">{initialsFor(row.display_name, '@' + (row.username ?? 'cm'))}</span>
+                      <span className="avatar small">
+                        <AvatarImage src={row.avatar_url} fallback={initialsFor(row.display_name, '@' + (row.username ?? 'cm'))} />
+                      </span>
                       <div className="staff-person-copy">
                         <b>{row.display_name?.trim() || (row.username ? `@${row.username}` : 'CAMPUS member')}</b>
                         <small>

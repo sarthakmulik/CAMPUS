@@ -1,6 +1,16 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  clearSignedMediaSession,
+  enqueueSignedMedia,
+  peekSignedMediaUrl,
+  peekUpstreamSignedMediaUrl,
+  setExternalMediaSignerForTest,
+} from './signedMedia'
+import { computeTargetVideoDims } from './media'
+import { clearFeedPrefetchStateForTest, prefetchReelsWindow } from './feedPrefetcher'
+import type { CampusPost } from '../types'
+import {
   assignFeedPreloadTiers,
   computeVideoVisibilityScore,
   coordinateReelsSlidePlayback,
@@ -390,5 +400,99 @@ test('assignFeedPreloadTiers & scroll direction prepare upcoming videos before v
     un2()
   } finally {
     delete (globalThis as { window?: unknown }).window
+  }
+})
+
+test('prefetchReelsWindow pre-signs upcoming Reels ahead along swipe direction and honors session reset', async () => {
+  clearSignedMediaSession()
+  clearFeedPrefetchStateForTest()
+  const signedCalls: string[] = []
+  setExternalMediaSignerForTest(async (source, opts) => {
+    const pid = typeof opts === 'string' ? opts : opts?.postId
+    signedCalls.push(`${pid ?? ''}:${source}`)
+    return { url: `${source}?sig=warm`, expiresIn: 900 }
+  })
+  try {
+    const uid = '11111111-1111-4111-8111-111111111111'
+    const mkReel = (idx: number): CampusPost => ({
+      id: `aaaaaaaa-aaaa-4aaa-8aaa-00000000000${idx}`,
+      authorId: uid,
+      author: `Creator ${idx}`,
+      initials: `C${idx}`,
+      handle: `@c${idx}`,
+      college: 'COEP',
+      time: '1m',
+      body: `Reel ${idx}`,
+      kind: 'reel',
+      likes: 0,
+      comments: 0,
+      reposts: 0,
+      liked: false,
+      reposted: false,
+      media: [`https://s3.us-west-004.backblazeb2.com/campus-reels-private/posts/public/${uid}/r${idx}.mp4`],
+      thumbnailUrl: `https://ik.imagekit.io/campus_test/campus/restricted/thumbs/${uid}/t${idx}.webp`,
+    })
+    const reels = [mkReel(0), mkReel(1), mkReel(2), mkReel(3)]
+
+    prefetchReelsWindow(reels, 0, true, 1)
+    await new Promise(r => setTimeout(r, 25))
+
+    // Slide 0 and upcoming slide +1/+2 are pre-signed ahead of swipe
+    assert.ok(peekSignedMediaUrl(reels[0].media![0])?.endsWith('?sig=warm'))
+    assert.ok(peekSignedMediaUrl(reels[1].media![0])?.endsWith('?sig=warm'))
+    assert.ok(peekSignedMediaUrl(reels[1].thumbnailUrl)?.endsWith('?sig=warm'))
+    assert.ok(signedCalls.length >= 4)
+
+    clearSignedMediaSession()
+    assert.equal(peekSignedMediaUrl(reels[0].media![0]), null)
+  } finally {
+    setExternalMediaSignerForTest(undefined)
+    clearFeedPrefetchStateForTest()
+    clearSignedMediaSession()
+  }
+})
+
+test('computeTargetVideoDims preserves crisp 720p HD on portrait 9:16 and native CampusVideoCache excludes chat media', async () => {
+  // Portrait 1080x1920 scales cleanly to 720x1280 (NOT 404x720)
+  assert.deepEqual(computeTargetVideoDims(1080, 1920), { width: 720, height: 1280 })
+  // Landscape 1920x1080 scales cleanly to 1280x720
+  assert.deepEqual(computeTargetVideoDims(1920, 1080), { width: 1280, height: 720 })
+  // Smaller clips keep original dimensions cleanly without upscaling
+  assert.deepEqual(computeTargetVideoDims(540, 960), { width: 540, height: 960 })
+
+  clearSignedMediaSession()
+  const registrations: string[] = []
+  let cleared = 0
+  ;(globalThis as { window?: unknown }).window = {
+    CampusVideoCache: {
+      register: (u: string, k: string) => {
+        registrations.push(`${k}=>${u}`)
+        return 'https://localhost/__campus_video_stream/tok123'
+      },
+      clear: () => { cleared += 1 },
+    },
+  }
+  setExternalMediaSignerForTest(async source => ({ url: `${source}?X-Amz-Signature=ok`, expiresIn: 900 }))
+  try {
+    const uid = '11111111-1111-4111-8111-111111111111'
+    const postB2 = `https://s3.us-west-004.backblazeb2.com/campus-reels-private/posts/public/${uid}/reel.mp4`
+    const chatB2 = `https://s3.us-west-004.backblazeb2.com/campus-reels-private/chat/${uid}/dm.mp4`
+
+    await enqueueSignedMedia(postB2, 'aaaaaaaa-aaaa-4aaa-8aaa-000000000001')
+    assert.equal(peekSignedMediaUrl(postB2), 'https://localhost/__campus_video_stream/tok123')
+    assert.equal(peekUpstreamSignedMediaUrl(postB2), `${postB2}?X-Amz-Signature=ok`)
+    assert.equal(registrations.length, 1)
+
+    // Chat media NEVER passes through native disk SimpleCache proxy
+    await enqueueSignedMedia(chatB2)
+    assert.equal(peekSignedMediaUrl(chatB2), `${chatB2}?X-Amz-Signature=ok`)
+    assert.equal(registrations.length, 1)
+
+    clearSignedMediaSession()
+    assert.equal(cleared, 1)
+  } finally {
+    delete (globalThis as { window?: unknown }).window
+    setExternalMediaSignerForTest(undefined)
+    clearSignedMediaSession()
   }
 })

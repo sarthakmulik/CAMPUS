@@ -26,6 +26,7 @@ import type { TdLaunchIntent } from './features/truth-or-dare/api/tdOnlineTypes'
 import * as db from './lib/db'
 import { uploadPostMedia, type StorageProvider } from './services/mediaUploadService'
 import WelcomeScreen from './components/WelcomeScreen'
+import AvatarImage from './components/AvatarImage'
 import AuthModal, { type AuthMode } from './components/AuthModal'
 import SignUpPrompt from './components/SignUpPrompt'
 import AppDownloadBanner from './components/AppDownloadBanner'
@@ -56,7 +57,7 @@ import { tapHaptic } from './platform/haptics'
 import type { CampusPost, PollState, PostKind } from './types'
 import * as media from './lib/media'
 import { REEL_WINDOW_SECONDS } from './lib/media'
-import { prefetchFeedWindow } from './lib/feedPrefetcher'
+import { prefetchFeedWindow, prefetchReelsWindow } from './lib/feedPrefetcher'
 import { getScrollDirection, setPlaybackSuspended } from './lib/videoPlaybackManager'
 import { attachSheetDismiss } from './lib/sheetDismiss'
 
@@ -357,6 +358,13 @@ function CAMPUSApp() {
     document.addEventListener('visibilitychange', beat)
     return () => document.removeEventListener('visibilitychange', beat)
   }, [status])
+
+  /* App-wide live online presence: runs across all tabs while the member has
+     CAMPUS open in the foreground, and pauses/untracks when backgrounded. */
+  useEffect(() => {
+    if (status !== 'member' || !user?.id || !configured) return
+    return db.startOnlinePresence(user.id)
+  }, [status, user?.id, configured])
   // Watchdog: if initialization is still pending after 14s, say so honestly
   // instead of letting the mark breathe silently forever (errors surface
   // through the dedicated profile-error surface).
@@ -937,15 +945,22 @@ function CAMPUSApp() {
     const college = colleges.find(item => item.id === profile?.college_id)?.short_name
       ?? profile?.academic?.collegeShortName
       ?? ''
-    return { name, username, initials, college, handle: username ? `@${username}` : '@campus' }
+    return {
+      name,
+      username,
+      initials,
+      college,
+      handle: username ? `@${username}` : '@campus',
+      avatarUrl: profile?.avatar_url ?? null,
+    }
   }, [profile, user, colleges])
 
   const gamesIdentity = useMemo(
     () =>
       user
-        ? { id: user.id, name: identity.name, username: identity.username, initials: identity.initials }
+        ? { id: user.id, name: identity.name, username: identity.username, initials: identity.initials, avatarUrl: identity.avatarUrl }
         : null,
-    [user?.id, identity.name, identity.username, identity.initials],
+    [user?.id, identity.name, identity.username, identity.initials, identity.avatarUrl],
   )
 
   const activeCollege = useMemo(
@@ -1083,6 +1098,7 @@ function CAMPUSApp() {
       setPosts(cached)
       setFeedSource('db')
       setFeedLoading(false)
+      prefetchFeedWindow(cached, 0)
     } else {
       setFeedLoading(true)
     }
@@ -1093,17 +1109,22 @@ function CAMPUSApp() {
       // The database is the truth — an empty feed shows the empty state, not
       // the sample posts, so a live-but-empty campus is never misrepresented.
       setPosts(rows)
-      // Warm initial visible cards + lightweight video posters right away;
-      // defer page-2 pagination fetch until the UI settles on full feeds.
+      // Immediately sign + warm visible media for top feed cards without timer delay,
+      // then warm page-2 pagination + Discover Reels bundle/data/head bytes off the
+      // critical boot path so opening Reels feels instant.
       const warmKey = `${rows.length}:${rows[0]?.id ?? ''}`
       if (warmedFeedRef.current !== warmKey) {
         warmedFeedRef.current = warmKey
+        prefetchFeedWindow(rows, 0)
         window.setTimeout(() => {
-          prefetchFeedWindow(rows, 0)
           if (rows.length >= 50) {
             void db.prefetchFeedPage(50, 20)
           }
-        }, 120)
+          void import('./components/ReelsFeed').catch(() => undefined)
+          void db.prefetchReelsPage(8).then(reelRows => {
+            if (reelRows.length > 0) prefetchReelsWindow(reelRows, 0, true, 1)
+          }).catch(() => undefined)
+        }, 80)
       }
       // refresh the authoritative poll snapshots for this page in one call;
       // ids the RPC does not answer for (e.g. un-created poll meta) resolve
@@ -1683,8 +1704,12 @@ function CAMPUSApp() {
     searchOpen,
     consentModalOpen,
   ])
-  /** null = no deep-linked reel pending; id = Discover should land on it */
-  const [reelAutoOpen, setReelAutoOpen] = useState<string | null>(null)
+  /** null = no reel destination pending; seedPost avoids RPC wait when opened inline from Feed */
+  const [reelAutoOpen, setReelAutoOpen] = useState<{ id: string; seedPost?: CampusPost } | null>(null)
+  const openFeedReel = useCallback((post: CampusPost) => {
+    setReelAutoOpen({ id: post.id, seedPost: post })
+    setActiveNav('Discover')
+  }, [])
   // deep links (#p/<id>) from shared posts: reels open in Discover, posts in
   // feed. The hash stays until the post actually lands (boot may re-run this
   // effect). A module flag keeps StrictMode's remount — and repeat
@@ -1749,7 +1774,7 @@ function CAMPUSApp() {
             if (!post) { flash('That post is not available — it may have been deleted or is a confession.'); return }
             if (post.kind === 'reel') {
               setActiveNav('Discover')
-              setReelAutoOpen(id)
+              setReelAutoOpen({ id })
             } else {
               setPosts(current => current.some(p => p.id === id) ? current : [post, ...current])
               setActiveNav('Home')
@@ -2196,16 +2221,14 @@ function CAMPUSApp() {
             return
           }
           const reelFile = draftVideo
-          // Already reel-shaped sources (≤30 s, ≤720p, at/below the 2.2 Mbps
-          // encode target +20% headroom) upload as-is — re-encoding them only
-          // costs time and quality. Restored drafts have no probed dims, so
-          // they take the safe compress path.
+          // Pass through clean un-trimmed sources (<= 30s, <= 1080p, <= 12 MB or <= 3.2 Mbps)
+          // directly instead of degrading them with browser canvas re-encoding.
           const alreadyReelReady = !videoTrim && reelDuration > 0
             && reelDuration <= REEL_WINDOW_SECONDS + 0.05
             && reelDims !== null
-            && Math.min(reelDims.width, reelDims.height) <= 720
-            && Math.max(reelDims.width, reelDims.height) <= 1280
-            && (reelFile.size * 8) / reelDuration <= 2_640_000
+            && Math.min(reelDims.width, reelDims.height) <= 1080
+            && Math.max(reelDims.width, reelDims.height) <= 1920
+            && (reelFile.size <= 12 * 1024 * 1024 || (reelFile.size * 8) / reelDuration <= 3_200_000)
           let reelPayload: File
           if (alreadyReelReady) {
             reelPayload = reelFile
@@ -2213,7 +2236,7 @@ function CAMPUSApp() {
             const trimWindow = videoTrim ?? { start: 0, end: Math.min(reelDuration || REEL_WINDOW_SECONDS, REEL_WINDOW_SECONDS) }
             const keepSeconds = Math.min(Math.max(trimWindow.end - trimWindow.start, 0.3), REEL_WINDOW_SECONDS)
             setPublishProgress('Compressing video…')
-            reelPayload = await media.compressVideo({
+            const encoded = await media.compressVideo({
               file: reelFile,
               start: trimWindow.start,
               keepSeconds,
@@ -2222,6 +2245,7 @@ function CAMPUSApp() {
                 else setPublishProgress('Uploading video…')
               },
             })
+            reelPayload = !videoTrim && encoded.size >= reelFile.size ? reelFile : encoded
           }
           if (abortCtrl.signal.aborted) throw new Error('Upload cancelled.')
           setPublishProgress('Uploading video…')
@@ -2950,6 +2974,7 @@ function CAMPUSApp() {
           collegeShort: collegeRow?.short_name ?? '',
           authorName: identity.name,
           authorUsername: identity.username,
+          authorAvatar: profile?.avatar_url ?? null,
           mediaUrls,
           thumbnailUrl: options.thumbnailUrl ?? null,
           storageProvider: options.storageProvider,
@@ -2990,6 +3015,7 @@ function CAMPUSApp() {
         }
       : {
           id: `local-${Date.now()}`, author: identity.name, handle: identity.handle, initials: identity.initials,
+          authorAvatar: profile?.avatar_url ?? null,
           college: identity.college, time: 'just now', body, likes: 0, comments: 0, reposts: 0,
           kind, tag: identity.college,
         }
@@ -3474,7 +3500,9 @@ function CAMPUSApp() {
         <div className="sidebar-bottom">
           {status === 'member' && user
             ? <button className="profile-chip" onClick={signOut} title={`${identity.name} — sign out`}>
-                <span className="avatar small">{identity.initials}</span>
+                <span className="avatar small">
+                  <AvatarImage src={profile?.avatar_url} fallback={identity.initials} />
+                </span>
                 <span className="profile-chip-copy"><b>{identity.name}</b><small>{identity.handle} · Sign out</small></span>
                 <LogOut size={16}/>
               </button>
@@ -3542,7 +3570,14 @@ function CAMPUSApp() {
           </div>
           <p className="campus-presence">{identity.college ? `2 students from ${identity.college} are on CAMPUS` : 'Your campus community is on CAMPUS'}</p>
           <section className="composer-inline">
-            <div className="avatar campus-avatar">{status === 'member' ? identity.initials : 'C'}<span className="online-dot"/></div>
+            <div className="composer-avatar-wrap">
+              <div className="avatar campus-avatar">
+                {status === 'member'
+                  ? <AvatarImage src={profile?.avatar_url} fallback={identity.initials} />
+                  : 'C'}
+              </div>
+              <span className="online-dot"/>
+            </div>
             <div className="composer-main">
               {inlineOpen ? (
                 <div className="inline-composer-open">
@@ -3630,6 +3665,7 @@ function CAMPUSApp() {
               onMessage={() => void messageAuthor(item.post)}
               onOpenMention={openMentionProfile}
               onOpenTag={openHashtagSearch}
+              onOpenReel={openFeedReel}
             />) :
               feedSource === 'db'
                 ? <div className="empty-state"><Sparkles size={28}/><b>No posts yet</b><span>Be the first to post to your campus.</span></div>
@@ -3647,7 +3683,8 @@ function CAMPUSApp() {
                 onCreateReel={() => openComposer('reel')}
                 onOpenAuthor={openMentionProfile}
                 onShareContent={openShareSheet}
-                autoOpenId={reelAutoOpen}
+                autoOpenId={reelAutoOpen?.id ?? null}
+                autoOpenPost={reelAutoOpen?.seedPost ?? null}
                 onAutoOpened={() => setReelAutoOpen(null)}
               />
             : activeNav === 'Chats'
@@ -3948,7 +3985,9 @@ function CAMPUSApp() {
                     onClick={() => void openMentionProfile(person.id)}
                     aria-label={`Open ${person.name}'s profile`}
                   >
-                    <span className="avatar">{person.avatarUrl ? <img src={person.avatarUrl} alt=""/> : initials}</span>
+                    <span className="avatar">
+                      <AvatarImage src={person.avatarUrl} fallback={initials} />
+                    </span>
                     <span className="suggestion-copy"><b>{person.name}</b><small>@{person.username}</small></span>
                   </button>
                   <button

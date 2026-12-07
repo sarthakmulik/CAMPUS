@@ -5,6 +5,7 @@ import {
   CircleDollarSign, Compass, Gamepad2, Home, MessageCircle, Plus, Search, Shield, Sparkles,
   Trophy, UserRound, Users,
 } from 'lucide-react'
+import AvatarImage from './AvatarImage'
 
 /* ============================================================================
    DesktopChrome — the desktop-only presentation layer for the app shell.
@@ -171,7 +172,7 @@ export function DesktopHeader({ campusName, campusShort, initials, avatarUrl, on
 
         <button className="desk-avatar-btn" onClick={onOpenProfile} aria-label="Your profile" title="Your profile">
           <span className="avatar small">
-            {avatarUrl ? <img src={avatarUrl} alt=""/> : initials ?? <UserRound size={15}/>}
+            <AvatarImage src={avatarUrl} fallback={initials ?? <UserRound size={15}/>} />
           </span>
         </button>
       </div>

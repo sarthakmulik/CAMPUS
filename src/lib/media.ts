@@ -72,14 +72,37 @@ export type CompressOptions = {
   start: number
   /** Length of the window, seconds — capped at 30. */
   keepSeconds: number
-  /** Target for the long edge, pixels. Default 720. */
+  /** Target for the short edge (portrait width or landscape height), pixels. Default 720. */
   maxEdge?: number
+  /** Maximum cap for the long edge, pixels. Default 1280. */
+  maxLongEdge?: number
   onProgress?: (progress: VideoProgress) => void
 }
 
 /**
- * Trim + compress: re-encodes the selected window at reduced resolution with a
- * fixed bitrate. Returns a File ready for upload.
+ * Compute crisp output dimensions keeping aspect ratio exact without
+ * crushing portrait (9:16) videos to 404px wide.
+ */
+export function computeTargetVideoDims(
+  srcWidth: number,
+  srcHeight: number,
+  maxShortEdge = 720,
+  maxLongEdge = 1280,
+): { width: number; height: number } {
+  const safeW = Math.max(2, srcWidth || maxShortEdge)
+  const safeH = Math.max(2, srcHeight || maxLongEdge)
+  const shortSide = Math.min(safeW, safeH)
+  const longSide = Math.max(safeW, safeH)
+  const scale = Math.min(1, maxShortEdge / shortSide, maxLongEdge / longSide)
+  return {
+    width: Math.max(2, Math.floor((safeW * scale) / 2) * 2),
+    height: Math.max(2, Math.floor((safeH * scale) / 2) * 2),
+  }
+}
+
+/**
+ * Trim + compress: re-encodes the selected window at crisp 720p HD resolution
+ * with balanced mobile streaming bitrate. Returns a File ready for upload.
  */
 export async function compressVideo(options: CompressOptions): Promise<File> {
   if (typeof MediaRecorder === 'undefined') {
@@ -88,7 +111,7 @@ export async function compressVideo(options: CompressOptions): Promise<File> {
   const mimeType = pickRecorderMime()
   if (!mimeType) throw new Error('Your browser cannot encode video. Try Chrome or Edge.')
 
-  const { file, start, keepSeconds: rawKeep, maxEdge = 720, onProgress } = options
+  const { file, start, keepSeconds: rawKeep, maxEdge = 720, maxLongEdge = 1280, onProgress } = options
   const keepSeconds = Math.min(rawKeep, REEL_MAX_SECONDS)
 
   const video = document.createElement('video')
@@ -103,12 +126,14 @@ export async function compressVideo(options: CompressOptions): Promise<File> {
 
   try {
     await once(video, 'loadedmetadata', 20_000)
-    const scale = Math.min(1, maxEdge / Math.max(video.videoWidth || maxEdge, video.videoHeight || maxEdge))
+    const targetDims = computeTargetVideoDims(video.videoWidth || maxEdge, video.videoHeight || maxLongEdge, maxEdge, maxLongEdge)
     const canvas = document.createElement('canvas')
-    canvas.width = Math.max(2, Math.floor((video.videoWidth || maxEdge) * scale / 2) * 2)
-    canvas.height = Math.max(2, Math.floor((video.videoHeight || maxEdge) * scale / 2) * 2)
+    canvas.width = targetDims.width
+    canvas.height = targetDims.height
     const context = canvas.getContext('2d', { alpha: false })
     if (!context) throw new Error('CAMPUS could not encode that video.')
+    context.imageSmoothingEnabled = true
+    context.imageSmoothingQuality = 'high'
 
     const canvasStream = canvas.captureStream(30)
     const tracks: MediaStreamTrack[] = [...canvasStream.getVideoTracks()]
@@ -124,10 +149,12 @@ export async function compressVideo(options: CompressOptions): Promise<File> {
       audioContext = null // video-only fallback; compression still works
     }
 
+    const shortOut = Math.min(canvas.width, canvas.height)
+    const targetBps = Math.max(950_000, Math.round(1_750_000 * (shortOut / 720)))
     const stream = new MediaStream(tracks)
     recorder = new MediaRecorder(stream, {
       mimeType,
-      videoBitsPerSecond: Math.round(2_200_000 * Math.max(canvas.width, canvas.height) / maxEdge),
+      videoBitsPerSecond: targetBps,
       audioBitsPerSecond: 96_000,
     })
     const chunks: Blob[] = []

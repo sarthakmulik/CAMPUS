@@ -7,12 +7,13 @@ import {
   setCommentPinned, toggleCommentLike, updateComment, type CampusComment,
 } from '../lib/db'
 import type { CampusPost } from '../types'
+import AvatarImage from './AvatarImage'
 import { attachSheetDismiss } from '../lib/sheetDismiss'
 
 type CommentsSheetProps = {
   post: CampusPost
   userId: string | null
-  identity: { name: string; username: string; initials: string }
+  identity: { name: string; username: string; initials: string; avatarUrl?: string | null }
   requireAuth: (reason: string) => boolean
   /** 'light' = feed sheets, 'dark' = Discover reels theme. */
   theme?: 'light' | 'dark'
@@ -134,6 +135,7 @@ export default function CommentsSheet({
         post.id, userId, body,
         identity.name, identity.username,
         replyTo?.id ?? null,
+        identity.avatarUrl ?? null,
       )
       setComments(current => [...current, created])
       onCountChange(comments.length + 1)
@@ -232,7 +234,9 @@ export default function CommentsSheet({
     const editing = editingId === comment.id
     return (
       <div className={`comment-row ${isReply ? 'reply' : ''}`} key={comment.id}>
-        <span className="comment-avatar">{comment.initials}</span>
+        <span className="comment-avatar">
+          <AvatarImage src={comment.authorAvatar} fallback={comment.initials} />
+        </span>
         <div className="comment-main">
           {comment.pinnedAt && <span className="comment-pinned"><Pin size={11}/> Pinned</span>}
           {editing ? (
@@ -342,7 +346,9 @@ export default function CommentsSheet({
         )}
 
         <div className="comment-composer">
-          <span className="comment-avatar you">{identity.initials}</span>
+          <span className="comment-avatar you">
+            <AvatarImage src={identity.avatarUrl} fallback={identity.initials} />
+          </span>
           <textarea
             className="comment-input"
             value={draft}

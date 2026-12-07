@@ -32,6 +32,7 @@ import CreateRoomModal from './CreateRoomModal'
 import GameLobby from './GameLobby'
 import GpsRequiredGate from './GpsRequiredGate'
 import LiveMatchHud from './LiveMatchHud'
+import AvatarImage from '../AvatarImage'
 import '../../styles.games.css'
 
 const TacticalMap3D = lazyWithRetry(() => import('./TacticalMap3D'))
@@ -51,7 +52,7 @@ const LOCAL_TRUTH_OR_DARE_ENTRY: NonNullable<GamesHomeSummary['catalog']>[number
   config: { mode: 'pass_play' },
 }
 
-type Identity = { id: string; name: string; username: string; initials: string }
+type Identity = { id: string; name: string; username: string; initials: string; avatarUrl?: string | null }
 
 type Props = {
   identity: Identity | null
@@ -1297,11 +1298,12 @@ export default function GamesShell({
                   onClick={() => onOpenProfile(row.userId)}
                 >
                   <span className={`games-lb-rank rank-${row.rankPosition}`}>#{row.rankPosition}</span>
-                  {row.avatarUrl ? (
-                    <img src={row.avatarUrl} alt={row.displayName} className="games-avatar-img" />
-                  ) : (
-                    <span className="games-avatar-fallback">{db.initialsFor(row.displayName)}</span>
-                  )}
+                  <AvatarImage
+                    src={row.avatarUrl}
+                    alt={row.displayName}
+                    className="games-avatar-img"
+                    fallback={<span className="games-avatar-fallback">{db.initialsFor(row.displayName)}</span>}
+                  />
                   <div className="games-lb-info">
                     <b>{row.displayName}{row.userId === identity.id ? ' (You)' : ''}</b>
                     <small>
@@ -1321,7 +1323,12 @@ export default function GamesShell({
           <section className="games-card games-xp-card" aria-label="Level and XP">
             <div className="games-xp-top">
               <div className="games-profile-id-row">
-                <span className="games-avatar-fallback lg">{identity.initials}</span>
+                <AvatarImage
+                  src={identity.avatarUrl}
+                  alt={identity.name}
+                  className="games-avatar-img games-avatar-fallback lg"
+                  fallback={<span className="games-avatar-fallback lg">{identity.initials}</span>}
+                />
                 <div>
                   <b>{identity.name}</b>
                   <span>@{identity.username} · Level {xpProg.level}</span>

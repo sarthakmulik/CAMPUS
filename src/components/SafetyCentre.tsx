@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { AlertCircle, Ban, EyeOff, Flag, RotateCcw, Shield, ShieldCheck } from 'lucide-react'
 import { useAuth } from '../lib/auth'
+import AvatarImage from './AvatarImage'
 import * as db from '../lib/db'
 
 const GUIDELINES = [
@@ -130,7 +131,9 @@ export default function SafetyCentre() {
           <ul className="blocked-list">
             {blocked.map(row => (
               <li key={row.blocked_id}>
-                <span className="avatar">{(row.display_name ?? row.username ?? '?').slice(0, 2).toUpperCase()}</span>
+                <span className="avatar">
+                  <AvatarImage src={row.avatar_url} fallback={(row.display_name ?? row.username ?? '?').slice(0, 2).toUpperCase()} />
+                </span>
                 <span className="blocked-copy">
                   <b>{row.display_name ?? 'CAMPUS member'}</b>
                   <small>{row.username ? `@${row.username}` : 'Account hidden'}</small>

@@ -81,9 +81,131 @@ export function handlePreflight(req: Request, env: EnvReader): Response | null {
   return null
 }
 
+function decodeBase64UrlBytes(b64u: string): Uint8Array | null {
+  try {
+    const norm = b64u.replace(/-/g, '+').replace(/_/g, '/')
+    const pad = norm.length % 4 === 0 ? '' : '='.repeat(4 - (norm.length % 4))
+    const raw = atob(norm + pad)
+    const out = new Uint8Array(raw.length)
+    for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i)
+    return out
+  } catch {
+    return null
+  }
+}
+
+function decodeBase64UrlJson<T = Record<string, unknown>>(b64u: string): T | null {
+  const bytes = decodeBase64UrlBytes(b64u)
+  if (!bytes) return null
+  try {
+    return JSON.parse(new TextDecoder().decode(bytes)) as T
+  } catch {
+    return null
+  }
+}
+
+type CachedJwks = { expMs: number; keys: JsonWebKey[] }
+const jwksCache = new Map<string, CachedJwks>()
+const JWKS_TTL_MS = 10 * 60_000
+
+async function getProjectJwks(supabaseUrl: string, apikey: string, forceRefresh = false): Promise<JsonWebKey[]> {
+  const now = Date.now()
+  const hit = jwksCache.get(supabaseUrl)
+  if (!forceRefresh && hit && hit.expMs > now) return hit.keys
+  try {
+    const res = await fetch(`${supabaseUrl}/auth/v1/.well-known/jwks.json`, {
+      method: 'GET',
+      headers: apikey ? { apikey } : undefined,
+    })
+    if (!res.ok) return hit?.keys ?? []
+    const payload = (await res.json().catch(() => null)) as { keys?: JsonWebKey[] } | null
+    const keys = Array.isArray(payload?.keys) ? payload.keys : []
+    if (keys.length > 0) {
+      jwksCache.set(supabaseUrl, { expMs: now + JWKS_TTL_MS, keys })
+    }
+    return keys
+  } catch {
+    return hit?.keys ?? []
+  }
+}
+
+async function verifyJwtLocally(
+  token: string,
+  supabaseUrl: string,
+  apikey: string,
+  env: EnvReader,
+): Promise<{ status: 'valid'; payload: Record<string, unknown> } | { status: 'invalid' } | { status: 'unverified' }> {
+  const parts = token.split('.')
+  if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) {
+    return { status: 'invalid' }
+  }
+  const header = decodeBase64UrlJson<{ alg?: unknown; kid?: unknown }>(parts[0])
+  const payload = decodeBase64UrlJson<Record<string, unknown>>(parts[1])
+  const sig = decodeBase64UrlBytes(parts[2])
+  if (!header || !payload || !sig) return { status: 'invalid' }
+
+  const nowSec = Math.floor(Date.now() / 1000)
+  if (typeof payload.exp === 'number' && payload.exp <= nowSec - 5) {
+    return { status: 'invalid' }
+  }
+  if (typeof payload.nbf === 'number' && payload.nbf > nowSec + 5) {
+    return { status: 'invalid' }
+  }
+
+  const alg = typeof header.alg === 'string' ? header.alg : ''
+  const data = new TextEncoder().encode(`${parts[0]}.${parts[1]}`)
+
+  if (alg === 'HS256') {
+    const secret = (env('SUPABASE_JWT_SECRET') ?? '').trim()
+    if (!secret) return { status: 'unverified' }
+    try {
+      const key = await crypto.subtle.importKey(
+        'raw',
+        new TextEncoder().encode(secret),
+        { name: 'HMAC', hash: 'SHA-256' },
+        false,
+        ['verify'],
+      )
+      const ok = await crypto.subtle.verify('HMAC', key, sig, data)
+      return ok ? { status: 'valid', payload } : { status: 'invalid' }
+    } catch {
+      return { status: 'unverified' }
+    }
+  }
+
+  if (alg === 'ES256' || alg === 'RS256') {
+    const kid = typeof header.kid === 'string' ? header.kid : null
+    let keys = await getProjectJwks(supabaseUrl, apikey, false)
+    let matched = keys.filter(k => !kid || (k as { kid?: string }).kid === kid)
+    if (matched.length === 0 && kid) {
+      keys = await getProjectJwks(supabaseUrl, apikey, true)
+      matched = keys.filter(k => (k as { kid?: string }).kid === kid)
+    }
+    if (matched.length === 0) return { status: 'unverified' }
+    for (const jwk of matched) {
+      try {
+        const importAlgo = alg === 'ES256'
+          ? { name: 'ECDSA', namedCurve: 'P-256' }
+          : { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }
+        const verifyAlgo = alg === 'ES256'
+          ? { name: 'ECDSA', hash: 'SHA-256' }
+          : { name: 'RSASSA-PKCS1-v1_5' }
+        const cryptoKey = await crypto.subtle.importKey('jwk', jwk, importAlgo, false, ['verify'])
+        if (await crypto.subtle.verify(verifyAlgo, cryptoKey, sig, data)) {
+          return { status: 'valid', payload }
+        }
+      } catch { /* try next candidate JWK */ }
+    }
+    return { status: 'invalid' }
+  }
+
+  return { status: 'unverified' }
+}
+
 /**
- * Verify the caller's Supabase Auth JWT directly against Supabase GoTrue
- * (`/auth/v1/user`). Never decodes/trusts unverified JWT payloads or client body IDs.
+ * Verify the caller's Supabase Auth JWT cryptographically at the Edge first
+ * (HS256 secret or cached JWKS) to avoid a GoTrue HTTP round-trip per call,
+ * falling back to `/auth/v1/user` when local verification keys are unavailable.
  */
 export async function verifySupabaseCaller(req: Request, env: EnvReader): Promise<AuthUser | null> {
   const authHeader = req.headers.get('Authorization') ?? ''
@@ -94,6 +216,15 @@ export async function verifySupabaseCaller(req: Request, env: EnvReader): Promis
   const supabaseUrl = (env('SUPABASE_URL') ?? '').replace(/\/+$/, '')
   const apikey = (req.headers.get('apikey') ?? env('SUPABASE_ANON_KEY') ?? '').trim()
   if (!supabaseUrl || !apikey) return null
+
+  const localCheck = await verifyJwtLocally(jwt, supabaseUrl, apikey, env)
+  if (localCheck.status === 'invalid') return null
+  if (localCheck.status === 'valid') {
+    const role = typeof localCheck.payload.role === 'string' ? localCheck.payload.role : ''
+    const sub = typeof localCheck.payload.sub === 'string' ? localCheck.payload.sub : ''
+    if (role !== 'authenticated' || !UUID_RE.test(sub)) return null
+    return { id: sub.toLowerCase(), jwt, apikey }
+  }
 
   try {
     const res = await fetch(`${supabaseUrl}/auth/v1/user`, {
@@ -138,6 +269,11 @@ async function verifyAnonJwtWithProjectGateway(token: string, env: EnvReader): P
   if (parseUnverifiedJwtRole(token) !== 'anon') return false
   const supabaseUrl = (env('SUPABASE_URL') ?? '').replace(/\/+$/, '')
   if (!supabaseUrl) return false
+  const localCheck = await verifyJwtLocally(token, supabaseUrl, token, env)
+  if (localCheck.status === 'valid') {
+    return localCheck.payload.role === 'anon'
+  }
+  if (localCheck.status === 'invalid') return false
   try {
     // Public directory table HEAD/GET verifies both `apikey` and Bearer JWT
     // signature at Supabase gateway; role === 'anon' above blocks service_role.

@@ -8,6 +8,7 @@ import * as mk from '../lib/marketplace'
 import { useSignedMedia } from '../lib/signedMedia'
 import * as bk from '../lib/bookmarks'
 import * as db from '../lib/db'
+import AvatarImage from './AvatarImage'
 import { publicWebOrigin } from '../platform/platform'
 import ShareContentSheet, { type ShareTarget } from './chat/ShareContentSheet'
 
@@ -381,9 +382,10 @@ export default function ListingDetail({
         <h2>Seller</h2>
         <div className="mk-seller">
           <button className="mk-seller-id" onClick={() => onOpenProfile(row.ownerId)}>
-            {row.ownerAvatar
-              ? <img src={row.ownerAvatar} alt="" />
-              : <span className="mk-avatar-fallback">{row.ownerName?.slice(0, 1) ?? '?'}</span>}
+            <AvatarImage
+              src={row.ownerAvatar}
+              fallback={<span className="mk-avatar-fallback">{row.ownerName?.slice(0, 1) ?? '?'}</span>}
+            />
             <span>
               <b>
                 {row.ownerName ?? row.ownerUsername}

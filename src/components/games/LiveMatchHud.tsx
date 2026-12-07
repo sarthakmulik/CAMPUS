@@ -7,6 +7,7 @@ import {
   Minimize2, Navigation, Radio, Shield, ShieldAlert, Skull, Sparkles, Timer, Trophy, Users, Volume2, VolumeX, WifiOff, X, XCircle, Zap,
 } from 'lucide-react'
 import * as db from '../../lib/db'
+import AvatarImage from '../AvatarImage'
 import { computeTargetVector, formatDistanceMeters } from '../../lib/games/geo'
 import {
   checkGpsPermission,
@@ -900,11 +901,12 @@ export default function LiveMatchHud({
             {match.players.map(p => (
               <li key={p.userId} className="games-roster-row">
                 <div className="games-roster-profile">
-                  {p.avatarUrl ? (
-                    <img src={p.avatarUrl} alt={p.displayName} className="games-avatar-img" />
-                  ) : (
-                    <span className="games-avatar-fallback">{db.initialsFor(p.displayName)}</span>
-                  )}
+                  <AvatarImage
+                    src={p.avatarUrl}
+                    alt={p.displayName}
+                    className="games-avatar-img"
+                    fallback={<span className="games-avatar-fallback">{db.initialsFor(p.displayName)}</span>}
+                  />
                   <div className="games-roster-copy">
                     <b>
                       {p.displayName}{p.userId === currentUserId ? ' (You)' : ''}

@@ -27,6 +27,7 @@ export type CampusPost = {
   author: string
   handle: string
   initials: string
+  authorAvatar?: string | null
   college: string
   /** canonical colleges.id of the author — My College scopes feeds by this
    *  stable identifier; `college` (short name) stays for display only */

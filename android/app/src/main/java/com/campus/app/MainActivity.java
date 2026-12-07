@@ -41,6 +41,8 @@ import android.view.View;
 import android.view.ViewTreeObserver;
 import android.view.WindowManager;
 import android.webkit.JavascriptInterface;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import androidx.core.app.NotificationManagerCompat;
@@ -49,6 +51,7 @@ import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowInsetsCompat;
 import com.getcapacitor.Bridge;
 import com.getcapacitor.BridgeActivity;
+import com.getcapacitor.BridgeWebViewClient;
 import org.json.JSONObject;
 
 /**
@@ -78,6 +81,7 @@ public class MainActivity extends BridgeActivity {
     private ViewTreeObserver.OnGlobalLayoutListener insetsLayoutListener = null;
     private CampusMotionBridge motionBridge = null;
     private CampusGpsBridge gpsBridge = null;
+    private CampusVideoCacheManager videoCacheManager = null;
 
     /** Called by background ReplyReceiver when a reply/reaction lands so any live WebView refreshes cleanly. */
     public static void notifyWebChatUpdated(final String chatId) {
@@ -123,6 +127,17 @@ public class MainActivity extends BridgeActivity {
             web.addJavascriptInterface(motionBridge, "CampusMotionBridge");
             gpsBridge = new CampusGpsBridge(web);
             web.addJavascriptInterface(gpsBridge, "CampusGpsBridge");
+            videoCacheManager = new CampusVideoCacheManager(getApplicationContext());
+            web.addJavascriptInterface(new CampusVideoCacheBridge(videoCacheManager), "CampusVideoCache");
+            bridge.setWebViewClient(new BridgeWebViewClient(bridge) {
+                @Override
+                public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                    if (videoCacheManager != null && videoCacheManager.isStreamRequest(request)) {
+                        return videoCacheManager.handleRequest(request);
+                    }
+                    return super.shouldInterceptRequest(view, request);
+                }
+            });
             // Read root window insets via GlobalLayoutListener instead of replacing
             // DecorView's OnApplyWindowInsetsListener, so Capacitor SystemBars keeps
             // receiving IME insets for proper soft-keyboard viewport resizing.
@@ -841,6 +856,30 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
+    public static class CampusVideoCacheBridge {
+        private final CampusVideoCacheManager manager;
+
+        CampusVideoCacheBridge(CampusVideoCacheManager manager) {
+            this.manager = manager;
+        }
+
+        @JavascriptInterface
+        public String register(String signedUrl, String canonicalKey) {
+            String proxied = manager.registerStream(signedUrl, canonicalKey);
+            return proxied != null ? proxied : "";
+        }
+
+        @JavascriptInterface
+        public void prewarm(String signedUrl, String canonicalKey, int maxBytes) {
+            manager.prewarm(signedUrl, canonicalKey, maxBytes);
+        }
+
+        @JavascriptInterface
+        public void clear() {
+            manager.clearSession();
+        }
+    }
+
     public class SecureScreenBridge {
         @JavascriptInterface
         public void setSecure(final boolean secure) {
@@ -935,6 +974,10 @@ public class MainActivity extends BridgeActivity {
         if (gpsBridge != null) {
             gpsBridge.forceStopAll();
             gpsBridge = null;
+        }
+        if (videoCacheManager != null) {
+            videoCacheManager.shutdown();
+            videoCacheManager = null;
         }
         CampusLocationForegroundService.stopForMatch(this);
         if (decorView != null && insetsLayoutListener != null) {

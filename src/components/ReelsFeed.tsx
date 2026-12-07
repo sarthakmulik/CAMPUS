@@ -1,19 +1,20 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import {
   Bookmark, Building2, Flag, Heart, MessageCircle, MoreHorizontal,
-  Play, Share2, Volume2, VolumeX,
+  Pause, Play, Share2, Volume2, VolumeX,
 } from 'lucide-react'
 import {
-  fetchPostById, fetchReels, postLink, toggleLike as dbToggleLike, copyToClipboard, friendlyMessage,
-  initialsFor,
+  type FeedCursor,
+  fetchPostById, fetchReels, peekCachedReels, postLink, readCachedReels,
+  toggleLike as dbToggleLike, copyToClipboard, friendlyMessage, initialsFor,
 } from '../lib/db'
 import type { CampusPost } from '../types'
+import AvatarImage from './AvatarImage'
 import * as bk from '../lib/bookmarks'
 import { useSavedFlag } from '../lib/bookmarks'
-import { getCachedMediaDims, probeAndWarmImage, recordMediaDims } from '../lib/mediaAspect'
+import { getCachedMediaDims, recordMediaDims } from '../lib/mediaAspect'
+import { prefetchReelsWindow } from '../lib/feedPrefetcher'
 import {
-  prefetchSignedMedia,
-  resolveSignedMediaList,
   useSignedMedia,
   useSignedMediaUrl,
 } from '../lib/signedMedia'
@@ -39,7 +40,7 @@ import type { ShareTarget } from './chat/ShareContentSheet'
 
 type ReelsFeedProps = {
   userId: string | null
-  identity: { name: string; username: string; initials: string }
+  identity: { name: string; username: string; initials: string; avatarUrl?: string | null }
   requireAuth: (reason: string) => boolean
   flash: (message: string) => void
   onReport: (post: CampusPost) => void
@@ -50,6 +51,8 @@ type ReelsFeedProps = {
   onShareContent?: (target: ShareTarget) => void
   /** deep-linked reel id — the stage slides to it (fetching it if needed) */
   autoOpenId?: string | null
+  /** already-hydrated post tapped inline from Feed so Discover opens immediately */
+  autoOpenPost?: CampusPost | null
   onAutoOpened?: () => void
 }
 
@@ -62,14 +65,38 @@ const PAGE_SIZE = 8
  * caption + author overlay and a live progress line — everything reads its
  * numbers from the database (list_public_reels, migration 0004).
  */
-export default function ReelsFeed({ userId, identity, requireAuth, flash, onReport, onCreateReel, onOpenAuthor, onShareContent, autoOpenId, onAutoOpened }: ReelsFeedProps) {
-  const [reels, setReels] = useState<CampusPost[]>([])
-  const [loading, setLoading] = useState(true)
+export default function ReelsFeed({ userId, identity, requireAuth, flash, onReport, onCreateReel, onOpenAuthor, onShareContent, autoOpenId, autoOpenPost, onAutoOpened }: ReelsFeedProps) {
+  const autoOpenIdRef = useRef(autoOpenId)
+  autoOpenIdRef.current = autoOpenId
+  const autoOpenPostRef = useRef(autoOpenPost ?? null)
+  autoOpenPostRef.current = autoOpenPost ?? null
+
+  const rankReelsList = useCallback((rows: CampusPost[], seedSuffix = ''): CampusPost[] => {
+    const consent = telemetry.peekConsentState()
+    const model = peekUserModel(userId ?? 'anon')
+    return rankReelsFeed(rows, {
+      model,
+      personalizationEnabled: consent.personalizationEnabled,
+      pinnedReelId: autoOpenIdRef.current,
+      seedKey: `reels:${new Date().toISOString().slice(0, 10)}${seedSuffix}`,
+    }).map(r => r.post)
+  }, [userId])
+
+  const initialCached = peekCachedReels(PAGE_SIZE)
+  const [reels, setReels] = useState<CampusPost[]>(() => {
+    const base = initialCached?.length ? rankReelsList(initialCached) : []
+    if (autoOpenPost && (!autoOpenId || autoOpenPost.id === autoOpenId)) {
+      return [autoOpenPost, ...base.filter(r => r.id !== autoOpenPost.id)]
+    }
+    return base
+  })
+  const [loading, setLoading] = useState(() => !autoOpenPost && !(initialCached && initialCached.length > 0))
   const [error, setError] = useState<string | null>(null)
   const [muted, setMuted] = useState(() => getPreferredVideoMuted())
   const [activeIndex, setActiveIndex] = useState(0)
   const [swipeDir, setSwipeDir] = useState<1 | -1>(1)
   const prevActiveIndexRef = useRef(0)
+  const hydratedFromCacheRef = useRef(Boolean(initialCached?.length))
 
   useEffect(() => {
     if (activeIndex !== prevActiveIndexRef.current) {
@@ -91,10 +118,9 @@ export default function ReelsFeed({ userId, identity, requireAuth, flash, onRepo
   const [commentsFor, setCommentsFor] = useState<CampusPost | null>(null)
   const stageRef = useRef<HTMLDivElement | null>(null)
   const nextPage = useRef(0)
+  const lastCursorRef = useRef<FeedCursor | null>(null)
   const hasMore = useRef(true)
   const fetching = useRef(false)
-  const autoOpenIdRef = useRef(autoOpenId)
-  autoOpenIdRef.current = autoOpenId
   const prevUserIdRef = useRef<string | null>(userId)
   const activeWatchRef = useRef<{ post: CampusPost; enteredAt: number } | null>(null)
 
@@ -122,76 +148,78 @@ export default function ReelsFeed({ userId, identity, requireAuth, flash, onRepo
     if (!hasMore.current) return
     fetching.current = true
     const offset = nextPage.current * PAGE_SIZE
+    let cachePainted = hydratedFromCacheRef.current
+    if (offset === 0 && !cachePainted) {
+      const memCached = peekCachedReels(PAGE_SIZE)
+      const durCached = memCached?.length ? memCached : await readCachedReels(PAGE_SIZE)
+      if (durCached.length > 0) {
+        cachePainted = true
+        hydratedFromCacheRef.current = true
+        setReels(current => current.length === 0 ? rankReelsList(durCached) : current)
+        setLoading(false)
+      }
+    }
     try {
-      const rows = await fetchReels(PAGE_SIZE, offset)
+      const activeCursor = offset === 0 ? null : lastCursorRef.current
+      const rows = await fetchReels(PAGE_SIZE, offset, activeCursor)
       nextPage.current += 1
       hasMore.current = rows.length === PAGE_SIZE
-      const consent = telemetry.peekConsentState()
-      const model = peekUserModel(userId ?? 'anon')
+      const tail = rows[rows.length - 1]
+      if (tail?.createdAt && tail.id) {
+        lastCursorRef.current = { createdAt: tail.createdAt, id: tail.id }
+      }
       setReels(current => {
+        if (offset === 0 && cachePainted) {
+          hydratedFromCacheRef.current = false
+          const byId = new Map(rows.map(r => [r.id, r]))
+          const updatedExisting = current
+            .map(c => byId.get(c.id) ?? c)
+          const unseen = rows.filter(r => !current.some(c => c.id === r.id))
+          const rankedUnseen = unseen.length ? rankReelsList(unseen, ':refresh') : []
+          return current.length > 0 ? [...updatedExisting, ...rankedUnseen] : rankReelsList(rows)
+        }
         const fresh = rows.filter(row => !current.some(c => c.id === row.id))
         if (current.length === 0) {
-          return rankReelsFeed(fresh, {
-            model,
-            personalizationEnabled: consent.personalizationEnabled,
-            pinnedReelId: autoOpenIdRef.current,
-            seedKey: `reels:${new Date().toISOString().slice(0, 10)}`,
-          }).map(r => r.post)
+          return rankReelsList(fresh)
         }
         // Preserve already-viewed prefix [0..activeIndex], rank remaining unseen tail
-        const rankedTail = rankReelsFeed(fresh, {
-          model,
-          personalizationEnabled: consent.personalizationEnabled,
-          seedKey: `reels:${new Date().toISOString().slice(0, 10)}:${offset}`,
-        }).map(r => r.post)
+        const rankedTail = rankReelsList(fresh, `:${offset}`)
         return [...current, ...rankedTail]
       })
       // hydrate which of these reels the member actually bookmarked
       void bk.syncPostSaves(rows).catch(() => undefined)
       setError(null)
     } catch (err) {
-      setError(friendlyMessage(err))
-      hasMore.current = false
+      if (!cachePainted) {
+        setError(friendlyMessage(err))
+        hasMore.current = false
+      }
     } finally {
       fetching.current = false
       setLoading(false)
     }
-  }, [userId])
+  }, [rankReelsList])
 
   useEffect(() => {
     if (prevUserIdRef.current !== userId) {
       prevUserIdRef.current = userId
       nextPage.current = 0
+      lastCursorRef.current = null
       hasMore.current = true
-      setReels([])
+      hydratedFromCacheRef.current = false
+      const nextCached = peekCachedReels(PAGE_SIZE)
+      setReels(nextCached?.length ? rankReelsList(nextCached) : [])
       setActiveIndex(0)
-      setLoading(true)
+      setLoading(!(nextCached && nextCached.length > 0))
+      if (nextCached?.length) hydratedFromCacheRef.current = true
     }
     void loadPage()
-  }, [userId, loadPage])
+  }, [userId, loadPage, rankReelsList])
 
-  // Direction-aware Reels lookahead prefetch: pre-resolve posters AND upcoming
-  // video signed URLs along the user's swipe direction.
+  // Direction-aware Reels lookahead prefetch: batch-sign posters + upcoming
+  // video signed URLs and warm opening keyframes along the swipe direction.
   useEffect(() => {
-    const budget = getAdaptivePreloadBudget()
-    const offsets = budget.constrained
-      ? [swipeDir * 1, -swipeDir * 1]
-      : [swipeDir * 1, swipeDir * 2, swipeDir * 3, -swipeDir * 1]
-    for (const offset of offsets) {
-      const r = reels[activeIndex + offset]
-      if (!r) continue
-      if (r.thumbnailUrl) {
-        const thumbSrc = r.thumbnailUrl
-        const videoSrc = r.media?.[0]
-        void resolveSignedMediaList([thumbSrc], r.id).then(res => {
-          if (res.urls[0]) void probeAndWarmImage(res.urls[0], [thumbSrc, videoSrc], 'poster')
-        }).catch(() => {})
-      }
-      const absOff = Math.abs(offset)
-      if (absOff <= Math.max(1, budget.maxAutoUpcoming + 1) && r.media?.length) {
-        prefetchSignedMedia(r.media, 1, r.id)
-      }
-    }
+    prefetchReelsWindow(reels, activeIndex, true, swipeDir)
   }, [activeIndex, swipeDir, reels])
 
   // Track watch completion / skip when changing active reel or leaving Reels
@@ -213,10 +241,11 @@ export default function ReelsFeed({ userId, identity, requireAuth, flash, onRepo
     }
   }, [recordReelDwell])
 
-  // deep link: slide the stage to the shared reel once the list is here;
-  // if it is not in the loaded pages, fetch it alone and put it in front.
+  // deep link or Feed tap: promote pre-loaded Feed reel or fetch & land immediately.
   useEffect(() => {
-    if (!autoOpenId || loading) return
+    if (!autoOpenId) return
+    const seeded = autoOpenPostRef.current
+    if (loading && !seeded) return
     let cancelled = false
     const scrollToIndex = (index: number) => {
       requestAnimationFrame(() => {
@@ -224,6 +253,12 @@ export default function ReelsFeed({ userId, identity, requireAuth, flash, onRepo
         if (stage) { stage.scrollTop = index * stage.clientHeight; setActiveIndex(index) }
         onAutoOpened?.()
       })
+    }
+    if (seeded && seeded.id === autoOpenId) {
+      setReels(current => [seeded, ...current.filter(r => r.id !== seeded.id)])
+      setLoading(false)
+      scrollToIndex(0)
+      return
     }
     const existing = reels.findIndex(r => r.id === autoOpenId)
     if (existing >= 0) { scrollToIndex(existing); return }
@@ -246,6 +281,7 @@ export default function ReelsFeed({ userId, identity, requireAuth, flash, onRepo
 
   const retry = () => {
     nextPage.current = 0
+    lastCursorRef.current = null
     hasMore.current = true
     setReels([])
     setLoading(true)
@@ -400,7 +436,7 @@ export default function ReelsFeed({ userId, identity, requireAuth, flash, onRepo
             const diff = index - activeIndex
             const aheadRank = diff * swipeDir
             const nearWindow = index === activeIndex
-              || (aheadRank > 0 && aheadRank <= 2)
+              || (aheadRank > 0 && aheadRank <= (budget.constrained ? 2 : 3))
               || (aheadRank === -1)
             const slidePreload: 'none' | 'metadata' | 'auto' =
               index === activeIndex
@@ -488,13 +524,16 @@ function ReelSlide({
   const slideId = `reels:${post.id}:${instanceId}`
   const [playing, setPlaying] = useState(false)
   const [pausedByUser, setPausedByUser] = useState(false)
+  const [tapPulse, setTapPulse] = useState<'play' | null>(null)
   const [buffering, setBuffering] = useState(false)
+  const [showBuffering, setShowBuffering] = useState(false)
   const [frameReady, setFrameReady] = useState(false)
   const [progress, setProgress] = useState(0)
   const [bursts, setBursts] = useState<{ id: number; x: number; y: number }[]>([])
   const burstId = useRef(0)
   const lastTap = useRef(0)
   const tapTimer = useRef<number | null>(null)
+  const pulseTimer = useRef<number | null>(null)
   // one truth for the saved state: the shared persisted saved store
   const saved = useSavedFlag('reel', post.id)
 
@@ -511,9 +550,21 @@ function ReelSlide({
     retriedRef.current = false
     setVideoFailed(false)
     setBuffering(false)
+    setShowBuffering(false)
+    setTapPulse(null)
     setFrameReady(false)
     setDims(getCachedMediaDims([post.thumbnailUrl, post.media?.[0]]))
   }, [post.id, post.thumbnailUrl, post.media])
+
+  useEffect(() => {
+    const waitingNow = active && !pausedByUser && buffering && !videoFailed && !frameReady
+    if (!waitingNow) {
+      setShowBuffering(false)
+      return
+    }
+    const timer = window.setTimeout(() => setShowBuffering(true), 280)
+    return () => window.clearTimeout(timer)
+  }, [active, pausedByUser, buffering, videoFailed, frameReady])
   const src = mediaSigned.ready && mediaSigned.urls.length > 0 ? mediaSigned.urls[0] : ''
   const isLandscape = Boolean(dims && dims.ratio >= 0.96)
   const initials = post.anonymous ? '' : initialsFor(post.author, post.handle.replace('@', ''))
@@ -545,7 +596,12 @@ function ReelSlide({
 
   useEffect(() => {
     const video = videoRef.current
-    if (!video || !src || preloadMode === 'none') return
+    if (!video || !src) return
+    if (video.readyState >= 2) {
+      setFrameReady(true)
+      setBuffering(false)
+    }
+    if (preloadMode === 'none') return
     video.preload = preloadMode
     if (video.readyState === 0 && video.networkState !== 2) {
       try { video.load() } catch { /* ignore */ }
@@ -567,6 +623,7 @@ function ReelSlide({
 
   useEffect(() => () => {
     if (tapTimer.current) window.clearTimeout(tapTimer.current)
+    if (pulseTimer.current) window.clearTimeout(pulseTimer.current)
   }, [])
 
   const togglePlay = () => {
@@ -574,6 +631,16 @@ function ReelSlide({
     if (!video) return
     const willPause = !video.paused
     setPausedByUser(willPause)
+    if (pulseTimer.current) {
+      window.clearTimeout(pulseTimer.current)
+      pulseTimer.current = null
+    }
+    if (!willPause) {
+      setTapPulse('play')
+      pulseTimer.current = window.setTimeout(() => setTapPulse(null), 480)
+    } else {
+      setTapPulse(null)
+    }
     toggleUserPlayback(slideId)
   }
 
@@ -636,7 +703,7 @@ function ReelSlide({
         {src && !videoFailed
           ? <video
               ref={videoRef}
-              className={`reel-slide-video${isLandscape ? ' landscape' : ''}`}
+              className={`reel-slide-video${frameReady ? ' ready' : ''}${isLandscape ? ' landscape' : ''}`}
               src={src}
               poster={thumbSigned.url || undefined}
               preload={preloadMode}
@@ -670,9 +737,15 @@ function ReelSlide({
             : null}
 
         {active && !pausedByUser && buffering && !videoFailed && !frameReady && (
+          <span className="reel-buffer-bar" aria-hidden="true"/>
+        )}
+        {active && !pausedByUser && showBuffering && !videoFailed && !frameReady && (
           <span className="reel-buffering-pill" aria-label="Loading reel"><span className="reels-spinner small" aria-hidden="true"/></span>
         )}
-        {active && pausedByUser && src && <span className="reel-big-play" aria-hidden="true"><Play size={30}/></span>}
+        {active && pausedByUser && src && <span className="reel-big-play" aria-hidden="true"><Play size={26} fill="currentColor" strokeWidth={1.75}/></span>}
+        {active && !pausedByUser && tapPulse === 'play' && src && (
+          <span className="reel-big-play is-pulse" aria-hidden="true"><Pause size={24} fill="currentColor" strokeWidth={1.75}/></span>
+        )}
 
         {bursts.map(burst => (
           <span key={burst.id} className="reel-heart-burst" style={{ left: burst.x, top: burst.y }} aria-hidden="true">
@@ -733,7 +806,9 @@ function ReelSlide({
             aria-label={post.anonymous ? 'Anonymous reel' : `Open ${post.author}'s profile`}
             tabIndex={post.anonymous || !post.authorId ? -1 : 0}
           >
-            {post.anonymous ? '😳' : initials}
+            {post.anonymous
+              ? '😳'
+              : <AvatarImage src={post.authorAvatar} fallback={initials} />}
           </button>
           <div className="reel-meta">
             <div className="reel-meta-line">

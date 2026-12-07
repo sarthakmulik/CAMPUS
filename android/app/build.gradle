@@ -15,8 +15,8 @@ android {
         applicationId "com.campus.app"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 33
-        versionName "1.0.32"
+        versionCode 34
+        versionName "1.0.33"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -63,6 +63,11 @@ dependencies {
     implementation "androidx.camera:camera-lifecycle:${cameraxVersion}"
     implementation "androidx.camera:camera-video:${cameraxVersion}"
     implementation "androidx.camera:camera-view:${cameraxVersion}"
+    def media3Version = "1.5.1"
+    implementation "androidx.media3:media3-common:${media3Version}"
+    implementation "androidx.media3:media3-datasource:${media3Version}"
+    implementation "androidx.media3:media3-database:${media3Version}"
+    implementation "com.google.guava:guava:33.3.1-android"
     implementation project(':capacitor-android')
     // CampusMessagingService extends the push plugin's MessagingService and
     // builds FCM notifications directly — the plugin declares firebase-messaging

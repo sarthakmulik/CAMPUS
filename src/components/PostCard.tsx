@@ -18,6 +18,7 @@ import {
 } from '../lib/mediaAspect'
 import { useSignedMedia, useSignedMediaUrl } from '../lib/signedMedia'
 import type { CampusPost, PollState } from '../types'
+import AvatarImage from './AvatarImage'
 import RichText from './RichText'
 import ReelPlayer from './ReelPlayer'
 
@@ -48,6 +49,8 @@ export interface PostCardProps {
   eager?: boolean
   /** Triggered once when the post enters the lookahead band (~900px). */
   onNearViewport?: () => void
+  /** Redirects Feed video taps straight into full-screen Discover Reels. */
+  onOpenReel?: (post: CampusPost) => void
 }
 
 const VIDEO_URL_RE = /\.(mp4|webm|mov|m4v|ogv)(?:[?#]|$)/i
@@ -94,7 +97,9 @@ function PostHeader({
         tabIndex={post.anonymous || !post.authorId ? -1 : 0}
       >
         <span className={`avatar post-avatar ${post.anonymous ? 'anonymous-avatar' : ''}`}>
-          {post.anonymous ? <BookOpen size={21}/> : post.initials}
+          {post.anonymous
+            ? <BookOpen size={21}/>
+            : <AvatarImage src={post.authorAvatar} fallback={post.initials} />}
         </span>
         <span className="post-id">
           <span className="post-namerow">
@@ -343,7 +348,7 @@ export function PollBlock({ poll, onVote }: { poll: PollState; onVote?: (optionI
 export function PostCard({
   post, isOwn, onLike, onSave, onComment, onShare, onReport, onRepost,
   onBlock, onMute, onEdit, onDelete, onMessage, onPin, onOpenMention, onOpenTag,
-  poll, onVote, eager = false, onNearViewport,
+  poll, onVote, eager = false, onNearViewport, onOpenReel,
 }: PostCardProps) {
   const [menuOpen, setMenuOpen] = useState(false)
   const menuWrapRef = useRef<HTMLDivElement>(null)
@@ -506,9 +511,13 @@ export function PostCard({
   const mediaBlock = rawMediaCount === 0 ? null : !seen || !media.ready ? (
     <div
       className={`post-media-box media-loading${isVideoPost ? ' is-reel' : rawMediaCount > 1 ? ' is-carousel' : ''}`}
-      style={{ aspectRatio: String(reservedRatio) }}
-      aria-label={seen ? 'Loading media' : undefined}
+      style={{ aspectRatio: String(reservedRatio), ...(isVideoPost && onOpenReel ? { cursor: 'pointer' } : undefined) }}
+      aria-label={seen ? (isVideoPost && onOpenReel ? 'Open in Reels' : 'Loading media') : undefined}
       aria-hidden={!seen ? 'true' : undefined}
+      role={isVideoPost && onOpenReel ? 'button' : undefined}
+      tabIndex={isVideoPost && onOpenReel ? 0 : undefined}
+      onClick={isVideoPost && onOpenReel ? () => onOpenReel(post) : undefined}
+      onKeyDown={isVideoPost && onOpenReel ? (e => { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); onOpenReel(post) } }) : undefined}
     >
       {isVideoPost && thumb.url && (
         <img
@@ -524,7 +533,7 @@ export function PostCard({
         />
       )}
       {isVideoPost && (
-        <span className="reel-deferred-badge" aria-hidden="true"><Play size={26}/></span>
+        <span className="reel-deferred-badge" aria-hidden="true"><Play size={22} fill="currentColor" strokeWidth={1.75}/></span>
       )}
     </div>
   ) : slides.length === 1 ? (
@@ -534,8 +543,9 @@ export function PostCard({
             src={slides[0]}
             poster={thumb.url}
             aspectRatio={reservedRatio}
-            preloadMode={nearVideo || !dims ? 'metadata' : 'none'}
+            preloadMode={eager || nearVideo ? 'auto' : !dims ? 'metadata' : 'none'}
             playbackKey={post.id}
+            onOpenFullReel={onOpenReel ? () => onOpenReel(post) : undefined}
             onDimensions={handleReelDimensions}
             onMediaError={() => {
               if (!mediaRetriedRef.current && post.media?.[0]) {

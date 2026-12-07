@@ -19,6 +19,7 @@ import {
   X,
 } from 'lucide-react'
 import * as db from '../lib/db'
+import AvatarImage from './AvatarImage'
 import * as ev from '../lib/events'
 import * as cm from '../lib/communities'
 import * as mk from '../lib/marketplace'
@@ -1207,9 +1208,7 @@ export default function MyCollege({
             <div className="mcl-student" key={s.id}>
               <button className="mcl-student-main" onClick={() => onOpenProfile(s.id)} aria-label={`Open ${s.name}'s profile`}>
                 <span className="mcl-student-avatar" aria-hidden="true">
-                  {s.avatarUrl
-                    ? <img src={s.avatarUrl} alt="" loading="lazy"/>
-                    : s.name.trim().slice(0, 1).toUpperCase()}
+                  <AvatarImage src={s.avatarUrl} fallback={s.name.trim().slice(0, 1).toUpperCase()} />
                 </span>
                 <span className="mcl-student-copy">
                   <b>{s.name}{s.isVerified ? <ShieldCheck size={13} className="mcl-verified" aria-label="Verified account"/> : null}</b>
@@ -1270,9 +1269,7 @@ export default function MyCollege({
                 <div className="mcl-student" key={`peer-${s.id}`}>
                   <button className="mcl-student-main" onClick={() => onOpenProfile(s.id)} aria-label={`Open ${s.name}'s profile`}>
                     <span className="mcl-student-avatar" aria-hidden="true">
-                      {s.avatarUrl
-                        ? <img src={s.avatarUrl} alt="" loading="lazy"/>
-                        : s.name.trim().slice(0, 1).toUpperCase()}
+                      <AvatarImage src={s.avatarUrl} fallback={s.name.trim().slice(0, 1).toUpperCase()} />
                     </span>
                     <span className="mcl-student-copy">
                       <b>{s.name}{s.isVerified ? <ShieldCheck size={13} className="mcl-verified" aria-label="Verified account"/> : null}</b>

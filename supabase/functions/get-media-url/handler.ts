@@ -220,6 +220,28 @@ export type GetMediaUrlDeps = {
   nowMs?: () => number
 }
 
+const MAX_BATCH_ITEMS = 12
+
+type SingleItemSuccess = {
+  ok: true
+  status: 200
+  provider: 'imagekit' | 'b2'
+  mediaUrl: string
+  url: string
+  expiresIn: number
+  expiresAt: number
+  viewOnce?: boolean
+}
+
+type SingleItemFailure = {
+  ok: false
+  status: 400 | 404 | 500
+  mediaUrl: string
+  error: string
+}
+
+type SingleItemOutcome = SingleItemSuccess | SingleItemFailure
+
 function normalizeCaller(raw: AuthUser | MediaCaller): MediaCaller {
   if ('role' in raw && (raw.role === 'authenticated' || raw.role === 'anon')) {
     return raw
@@ -257,46 +279,35 @@ export function createGetMediaUrlHandler(deps: GetMediaUrlDeps) {
       : 'MEDIA_SIGN_RATE_LIMIT_PER_MIN'
     const defaultLimit = caller.role === 'anon' ? 60 : 180
     const maxPerMin = parseEnvInt(env, limitKey, defaultLimit, 10, 1000)
-    if (!rateLimiter.allow(clientRateKey(req, caller, 'media-get'), maxPerMin, 60_000, nowMs())) {
-      return jsonResponse(429, { error: 'rate_limited' }, env, { 'Retry-After': '60' })
-    }
 
     const body = await parseJsonBody(req)
     if (!body) {
+      if (!rateLimiter.allow(clientRateKey(req, caller, 'media-get'), maxPerMin, 60_000, nowMs())) {
+        return jsonResponse(429, { error: 'rate_limited' }, env, { 'Retry-After': '60' })
+      }
       return jsonResponse(400, { error: 'bad_json' }, env)
     }
 
-    const rawMediaUrl = typeof body.mediaUrl === 'string' ? body.mediaUrl.trim() : ''
-    if (!rawMediaUrl || rawMediaUrl.length > 1024 || hasTraversal(rawMediaUrl)) {
-      return jsonResponse(400, { error: 'invalid_media_url' }, env)
-    }
-
-    let postId: string | null = null
-    if (body.postId !== undefined && body.postId !== null && body.postId !== '') {
-      if (typeof body.postId !== 'string' || !UUID_RE.test(body.postId.trim())) {
-        return jsonResponse(400, { error: 'invalid_post_id' }, env)
+    const isBatch = body.items !== undefined
+    if (isBatch) {
+      if (!Array.isArray(body.items) || body.items.length === 0 || body.items.length > MAX_BATCH_ITEMS) {
+        if (!rateLimiter.allow(clientRateKey(req, caller, 'media-get'), maxPerMin, 60_000, nowMs())) {
+          return jsonResponse(429, { error: 'rate_limited' }, env, { 'Retry-After': '60' })
+        }
+        return jsonResponse(400, { error: 'invalid_batch' }, env)
       }
-      postId = body.postId.trim().toLowerCase()
-    }
-
-    let chatMessageId: string | null = null
-    if (body.chatMessageId !== undefined && body.chatMessageId !== null && body.chatMessageId !== '') {
-      if (typeof body.chatMessageId !== 'string' || !UUID_RE.test(body.chatMessageId.trim())) {
-        return jsonResponse(400, { error: 'invalid_message_id' }, env)
+      const rateKey = clientRateKey(req, caller, 'media-get')
+      const nowTick = nowMs()
+      for (let i = 0; i < body.items.length; i++) {
+        if (!rateLimiter.allow(rateKey, maxPerMin, 60_000, nowTick)) {
+          return jsonResponse(429, { error: 'rate_limited' }, env, { 'Retry-After': '60' })
+        }
       }
-      chatMessageId = body.chatMessageId.trim().toLowerCase()
-    }
-
-    const transformPrefix = buildSafeImageKitTransform(body.transform)
-    if (transformPrefix === null) {
-      return jsonResponse(400, { error: 'invalid_transform' }, env)
+    } else if (!rateLimiter.allow(clientRateKey(req, caller, 'media-get'), maxPerMin, 60_000, nowMs())) {
+      return jsonResponse(429, { error: 'rate_limited' }, env, { 'Retry-After': '60' })
     }
 
     const defaultTtlSeconds = parseEnvInt(env, 'MEDIA_SIGNED_URL_TTL_S', 900, 60, 3600)
-    const requestedTtl = sanitizePositiveInt(body.ttlSeconds)
-    const ttlSeconds = requestedTtl !== null
-      ? Math.max(60, Math.min(defaultTtlSeconds, requestedTtl))
-      : defaultTtlSeconds
     const now = nowMs()
     const nowSec = Math.floor(now / 1000)
 
@@ -307,33 +318,68 @@ export function createGetMediaUrlHandler(deps: GetMediaUrlDeps) {
     const b2KeyId = (env('B2_KEY_ID') ?? '').trim()
     const b2AppKey = (env('B2_APPLICATION_KEY') ?? '').trim()
     const b2PrivateBucket = (env('B2_PRIVATE_BUCKET_NAME') ?? env('B2_BUCKET_NAME') ?? '').trim()
+    const ikParsed = ikEndpoint ? normalizeUrlOriginAndPath(ikEndpoint) : null
+    const normalizedB2 = b2Endpoint ? (b2Endpoint.startsWith('http') ? b2Endpoint : `https://${b2Endpoint}`) : ''
+    const b2Parsed = normalizedB2 ? normalizeUrlOriginAndPath(normalizedB2) : null
 
-    const targetUrlParsed = normalizeUrlOriginAndPath(rawMediaUrl)
-    if (!targetUrlParsed) {
-      return jsonResponse(400, { error: 'invalid_media_url' }, env)
-    }
-    const cleanCanonicalUrl = `${targetUrlParsed.origin}${targetUrlParsed.pathname}`
+    const signOneItem = async (rawItem: unknown): Promise<SingleItemOutcome> => {
+      const item = (rawItem && typeof rawItem === 'object' && !Array.isArray(rawItem))
+        ? (rawItem as Record<string, unknown>)
+        : {}
+      const rawMediaUrl = typeof item.mediaUrl === 'string' ? item.mediaUrl.trim() : ''
+      if (!rawMediaUrl || rawMediaUrl.length > 1024 || hasTraversal(rawMediaUrl)) {
+        return { ok: false, status: 400, mediaUrl: rawMediaUrl, error: 'invalid_media_url' }
+      }
 
-    // 1) ImageKit restricted media: `/campus/restricted/(posts|thumbs)/...` or `/campus/restricted/chat/...`
-    if (ikEndpoint) {
-      const ikParsed = normalizeUrlOriginAndPath(ikEndpoint)
-      if (ikParsed && targetUrlParsed.origin === ikParsed.origin) {
+      let postId: string | null = null
+      if (item.postId !== undefined && item.postId !== null && item.postId !== '') {
+        if (typeof item.postId !== 'string' || !UUID_RE.test(item.postId.trim())) {
+          return { ok: false, status: 400, mediaUrl: rawMediaUrl, error: 'invalid_post_id' }
+        }
+        postId = item.postId.trim().toLowerCase()
+      }
+
+      let chatMessageId: string | null = null
+      if (item.chatMessageId !== undefined && item.chatMessageId !== null && item.chatMessageId !== '') {
+        if (typeof item.chatMessageId !== 'string' || !UUID_RE.test(item.chatMessageId.trim())) {
+          return { ok: false, status: 400, mediaUrl: rawMediaUrl, error: 'invalid_message_id' }
+        }
+        chatMessageId = item.chatMessageId.trim().toLowerCase()
+      }
+
+      const transformPrefix = buildSafeImageKitTransform(item.transform)
+      if (transformPrefix === null) {
+        return { ok: false, status: 400, mediaUrl: rawMediaUrl, error: 'invalid_transform' }
+      }
+
+      const requestedTtl = sanitizePositiveInt(item.ttlSeconds)
+      const ttlSeconds = requestedTtl !== null
+        ? Math.max(60, Math.min(defaultTtlSeconds, requestedTtl))
+        : defaultTtlSeconds
+
+      const targetUrlParsed = normalizeUrlOriginAndPath(rawMediaUrl)
+      if (!targetUrlParsed) {
+        return { ok: false, status: 400, mediaUrl: rawMediaUrl, error: 'invalid_media_url' }
+      }
+      const cleanCanonicalUrl = `${targetUrlParsed.origin}${targetUrlParsed.pathname}`
+
+      // 1) ImageKit restricted media: `/campus/restricted/(posts|thumbs)/...` or `/campus/restricted/chat/...`
+      if (ikEndpoint && ikParsed && targetUrlParsed.origin === ikParsed.origin) {
         if (caller.role !== 'authenticated' || !caller.id) {
-          // Restricted college and chat assets strictly require authenticated membership.
-          return jsonResponse(404, { error: 'not_available' }, env)
+          return { ok: false, status: 404, mediaUrl: rawMediaUrl, error: 'not_available' }
         }
         const prefixWithSlash = ikParsed.pathname ? `${ikParsed.pathname}/` : '/'
         if (!targetUrlParsed.pathname.startsWith(prefixWithSlash)) {
-          return jsonResponse(404, { error: 'not_available' }, env)
+          return { ok: false, status: 404, mediaUrl: rawMediaUrl, error: 'not_available' }
         }
         const relativePath = targetUrlParsed.pathname.slice(prefixWithSlash.length)
         const ikPostMatch = IK_RESTRICTED_RE.exec(relativePath)
         const ikChatMatch = IK_CHAT_RE.exec(relativePath)
         if (!ikPostMatch && !ikChatMatch) {
-          return jsonResponse(404, { error: 'not_available' }, env)
+          return { ok: false, status: 404, mediaUrl: rawMediaUrl, error: 'not_available' }
         }
         if (!ikPrivateKey) {
-          return jsonResponse(500, { error: 'server_misconfigured' }, env)
+          return { ok: false, status: 500, mediaUrl: rawMediaUrl, error: 'server_misconfigured' }
         }
 
         let effectiveTtl = ttlSeconds
@@ -346,7 +392,7 @@ export function createGetMediaUrlHandler(deps: GetMediaUrlDeps) {
             messageId: chatMessageId,
           })
           if (!authz.allowed) {
-            return jsonResponse(404, { error: 'not_available' }, env)
+            return { ok: false, status: 404, mediaUrl: rawMediaUrl, error: 'not_available' }
           }
           isViewOnce = authz.viewOnce
           if (isViewOnce) effectiveTtl = Math.min(effectiveTtl, 120)
@@ -361,7 +407,7 @@ export function createGetMediaUrlHandler(deps: GetMediaUrlDeps) {
               postId,
             })
             if (!row) {
-              return jsonResponse(404, { error: 'not_available' }, env)
+              return { ok: false, status: 404, mediaUrl: rawMediaUrl, error: 'not_available' }
             }
           }
         }
@@ -374,42 +420,39 @@ export function createGetMediaUrlHandler(deps: GetMediaUrlDeps) {
           ttlSeconds: effectiveTtl,
           nowSeconds: nowSec,
         })
-        return jsonResponse(200, {
+        return {
           ok: true,
+          status: 200,
           provider: 'imagekit',
+          mediaUrl: rawMediaUrl,
           url: signed.url,
           expiresIn: signed.expiresIn,
           expiresAt: signed.expiresAt,
           ...(ikChatMatch ? { viewOnce: isViewOnce } : {}),
-        }, env)
+        }
       }
-    }
 
-    // 2) Single private Backblaze B2 bucket (handles posts AND chat videos/files)
-    // Path prefixes are organizational only; database visibility & RLS are the authority.
-    if (b2Endpoint && b2PrivateBucket) {
-      const normalizedB2 = b2Endpoint.startsWith('http') ? b2Endpoint : `https://${b2Endpoint}`
-      const b2Parsed = normalizeUrlOriginAndPath(normalizedB2)
-      if (b2Parsed && targetUrlParsed.origin === b2Parsed.origin) {
+      // 2) Single private Backblaze B2 bucket (handles posts AND chat videos/files)
+      if (b2Endpoint && b2PrivateBucket && b2Parsed && targetUrlParsed.origin === b2Parsed.origin) {
         const bucketPrefix = `/${b2PrivateBucket}/`
         if (!targetUrlParsed.pathname.startsWith(bucketPrefix)) {
-          return jsonResponse(404, { error: 'not_available' }, env)
+          return { ok: false, status: 404, mediaUrl: rawMediaUrl, error: 'not_available' }
         }
         const objectKey = targetUrlParsed.pathname.slice(bucketPrefix.length)
         const b2PostMatch = B2_PRIVATE_OBJECT_RE.exec(objectKey)
         const b2ChatMatch = B2_CHAT_OBJECT_RE.exec(objectKey)
         if (!b2PostMatch && !b2ChatMatch) {
-          return jsonResponse(404, { error: 'not_available' }, env)
+          return { ok: false, status: 404, mediaUrl: rawMediaUrl, error: 'not_available' }
         }
         if (!b2Region || !b2KeyId || !b2AppKey) {
-          return jsonResponse(500, { error: 'server_misconfigured' }, env)
+          return { ok: false, status: 500, mediaUrl: rawMediaUrl, error: 'server_misconfigured' }
         }
 
         let effectiveTtl = ttlSeconds
         let isViewOnce = false
         if (b2ChatMatch) {
           if (caller.role !== 'authenticated' || !caller.id) {
-            return jsonResponse(404, { error: 'not_available' }, env)
+            return { ok: false, status: 404, mediaUrl: rawMediaUrl, error: 'not_available' }
           }
           const authz = await lookupChatMedia({
             caller,
@@ -418,7 +461,7 @@ export function createGetMediaUrlHandler(deps: GetMediaUrlDeps) {
             messageId: chatMessageId,
           })
           if (!authz.allowed) {
-            return jsonResponse(404, { error: 'not_available' }, env)
+            return { ok: false, status: 404, mediaUrl: rawMediaUrl, error: 'not_available' }
           }
           isViewOnce = authz.viewOnce
           if (isViewOnce) effectiveTtl = Math.min(effectiveTtl, 120)
@@ -433,7 +476,7 @@ export function createGetMediaUrlHandler(deps: GetMediaUrlDeps) {
             postId,
           })
           if (!row) {
-            return jsonResponse(404, { error: 'not_available' }, env)
+            return { ok: false, status: 404, mediaUrl: rawMediaUrl, error: 'not_available' }
           }
         }
 
@@ -448,18 +491,55 @@ export function createGetMediaUrlHandler(deps: GetMediaUrlDeps) {
           expiresInSeconds: effectiveTtl,
           nowMs: now,
         })
-        return jsonResponse(200, {
+        return {
           ok: true,
+          status: 200,
           provider: 'b2',
+          mediaUrl: rawMediaUrl,
           url: presigned.url,
           expiresIn: presigned.expiresIn,
           expiresAt: presigned.expiresAt,
           ...(b2ChatMatch ? { viewOnce: isViewOnce } : {}),
-        }, env)
+        }
       }
+
+      // Uniform 404 for unknown hosts or unconfigured origins — never act as an open signer
+      return { ok: false, status: 404, mediaUrl: rawMediaUrl, error: 'not_available' }
     }
 
-    // Uniform 404 for unknown hosts or unconfigured origins — never act as an open signer
-    return jsonResponse(404, { error: 'not_available' }, env)
+    if (isBatch) {
+      const outcomes = await Promise.all((body.items as unknown[]).map(signOneItem))
+      return jsonResponse(200, {
+        ok: true,
+        results: outcomes.map(o => o.ok
+          ? {
+              mediaUrl: o.mediaUrl,
+              ok: true,
+              provider: o.provider,
+              url: o.url,
+              expiresIn: o.expiresIn,
+              expiresAt: o.expiresAt,
+              ...(o.viewOnce !== undefined ? { viewOnce: o.viewOnce } : {}),
+            }
+          : {
+              mediaUrl: o.mediaUrl,
+              ok: false,
+              error: o.error,
+            }),
+      }, env)
+    }
+
+    const single = await signOneItem(body)
+    if (!single.ok) {
+      return jsonResponse(single.status, { error: single.error }, env)
+    }
+    return jsonResponse(200, {
+      ok: true,
+      provider: single.provider,
+      url: single.url,
+      expiresIn: single.expiresIn,
+      expiresAt: single.expiresAt,
+      ...(single.viewOnce !== undefined ? { viewOnce: single.viewOnce } : {}),
+    }, env)
   }
 }

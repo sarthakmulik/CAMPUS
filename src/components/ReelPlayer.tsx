@@ -24,6 +24,7 @@ export default function ReelPlayer({
   preloadMode = 'metadata',
   playbackKey,
   allowAutoplay = true,
+  onOpenFullReel,
   onDimensions,
   onMediaError,
 }: {
@@ -33,6 +34,7 @@ export default function ReelPlayer({
   preloadMode?: 'none' | 'metadata' | 'auto'
   playbackKey?: string
   allowAutoplay?: boolean
+  onOpenFullReel?: () => void
   onDimensions?: (width: number, height: number, sourceKind: MediaDimSource) => void
   onMediaError?: () => void
 }) {
@@ -46,6 +48,7 @@ export default function ReelPlayer({
   const [playDesired, setPlayDesired] = useState(false)
   const [autoplayBlocked, setAutoplayBlocked] = useState(false)
   const [buffering, setBuffering] = useState(false)
+  const [showBuffering, setShowBuffering] = useState(false)
   const [muted, setMuted] = useState(() => getPreferredVideoMuted())
   const [current, setCurrent] = useState(0)
   const [duration, setDuration] = useState(0)
@@ -63,8 +66,19 @@ export default function ReelPlayer({
     setPlayDesired(false)
     setAutoplayBlocked(false)
     setBuffering(false)
+    setShowBuffering(false)
     setPromotedPreload(false)
   }, [src])
+
+  useEffect(() => {
+    const waitingNow = buffering && (playDesired || playing)
+    if (!waitingNow) {
+      setShowBuffering(false)
+      return
+    }
+    const timer = window.setTimeout(() => setShowBuffering(true), 280)
+    return () => window.clearTimeout(timer)
+  }, [buffering, playDesired, playing])
 
   useEffect(() => {
     setPosterReady(false)
@@ -199,6 +213,14 @@ export default function ReelPlayer({
     toggleUserPlayback(registrationId)
   }
 
+  const handleSurfaceActivate = () => {
+    if (onOpenFullReel) {
+      onOpenFullReel()
+    } else {
+      togglePlay()
+    }
+  }
+
   const toggleMute = (event: React.MouseEvent) => {
     event.stopPropagation()
     const video = videoRef.current
@@ -230,11 +252,11 @@ export default function ReelPlayer({
       ref={playerRef}
       className="reel-player"
       style={aspectRatio ? { aspectRatio: String(aspectRatio) } : undefined}
-      onClick={togglePlay}
+      onClick={handleSurfaceActivate}
       role="button"
-      aria-label={playing ? 'Pause video' : 'Play video'}
+      aria-label={onOpenFullReel ? 'Open in Reels' : (playing ? 'Pause video' : 'Play video')}
       tabIndex={0}
-      onKeyDown={event => { if (event.key === ' ' || event.key === 'Enter') { event.preventDefault(); togglePlay() } }}
+      onKeyDown={event => { if (event.key === ' ' || event.key === 'Enter') { event.preventDefault(); handleSurfaceActivate() } }}
     >
       {poster && (
         <img
@@ -258,14 +280,18 @@ export default function ReelPlayer({
         src={src}
         poster={poster || undefined}
         preload={effectivePreload}
+        loop
         playsInline
         muted={muted}
         onError={() => onMediaError?.()}
       />
       {(!playing && (!playDesired || autoplayBlocked)) && (
-        <span className="reel-big-play" aria-hidden="true"><Play size={26} /></span>
+        <span className="reel-big-play" aria-hidden="true"><Play size={22} fill="currentColor" strokeWidth={1.75} /></span>
       )}
       {((playDesired || playing) && buffering) && (
+        <span className="reel-buffer-bar" aria-hidden="true"/>
+      )}
+      {((playDesired || playing) && showBuffering) && (
         <span className="reel-buffering-pill" aria-label="Buffering video"><span className="reels-spinner small" aria-hidden="true"/></span>
       )}
       <div className="reel-bar" onClick={event => event.stopPropagation()}>

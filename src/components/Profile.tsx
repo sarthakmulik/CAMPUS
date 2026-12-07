@@ -14,6 +14,7 @@ import type { CampusPost, Caps, College, PersonResult, Profile as DbProfile, Pro
 import { friendlyMessage, initialsFor } from '../lib/db'
 import { useSignedMedia, useSignedMediaUrl } from '../lib/signedMedia'
 import ProfileSettings from './ProfileSettings'
+import AvatarImage from './AvatarImage'
 import RichText from './RichText'
 
 type Props = {
@@ -381,9 +382,12 @@ export default function Profile({ profileId, myUserId, colleges, isMember, caps,
       <div className="profile-head">
         <div className="profile-hero">
           <span className="avatar profile-avatar">
-            {profile.avatar_url
-              ? <img src={profile.avatar_url} alt={`${display}'s profile photo`}/>
-              : initialsFor(display, profile.username ?? '')}
+            <AvatarImage
+              src={profile.avatar_url}
+              fallback={initialsFor(display, profile.username ?? '')}
+              alt={`${display}'s profile photo`}
+              loading="eager"
+            />
           </span>
           <div className="profile-identity">
             <h1>
@@ -508,7 +512,9 @@ export default function Profile({ profileId, myUserId, colleges, isMember, caps,
           {memberList.rows.map(person => (
             <div key={person.id} className="search-row">
               <button className="search-row-link" onClick={() => onOpenMention(person.id)} aria-label={`Open ${person.displayName}'s profile`}>
-                <span className="avatar small">{person.avatarUrl ? <img src={person.avatarUrl} alt=""/> : initialsFor(person.displayName, person.username ?? '')}</span>
+                <span className="avatar small">
+                  <AvatarImage src={person.avatarUrl} fallback={initialsFor(person.displayName, person.username ?? '')} />
+                </span>
                 <span className="search-row-copy">
                   <b>{person.displayName}</b>
                   <small>{person.username ? `@${person.username}` : ''}{person.isPrivate ? ' · private' : ''}</small>

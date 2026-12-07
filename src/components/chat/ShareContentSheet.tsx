@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { Check, Link2, Loader2, Search, Share2, X } from 'lucide-react'
 import type { ChatSummary } from '../../lib/db'
 import * as db from '../../lib/db'
+import AvatarImage from '../AvatarImage'
 import { publicWebOrigin } from '../../platform/platform'
 import { canSystemShare, shareLink } from '../../platform/share'
 import { useBodyScrollLock } from '../../lib/scrollLock'
@@ -272,9 +273,9 @@ export default function ShareContentSheet({
               disabled={sentKeys.has(recipient.key) || sending}
               aria-pressed={selected.has(recipient.key) || sentKeys.has(recipient.key)}
             >
-              {recipient.avatar
-                ? <img className="avatar small" src={recipient.avatar} alt=""/>
-                : <span className="avatar small">{db.initialsFor(recipient.name, recipient.username)}</span>}
+              <span className="avatar small">
+                <AvatarImage src={recipient.avatar} fallback={db.initialsFor(recipient.name, recipient.username)} />
+              </span>
               <span className="share-recipient-copy">
                 <b>{recipient.name}</b>
                 <small>{failed[recipient.key] ?? (sentKeys.has(recipient.key) ? 'Sent' : recipient.preview)}</small>

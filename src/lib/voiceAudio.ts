@@ -9,7 +9,7 @@
 
 export type VoiceMeta = { duration: number; wave: number[] }
 
-/** Duration + a 48-bar normalized waveform for a recorded blob or its URL. */
+/** Duration + a 28-bar normalized waveform for a recorded blob or its URL. */
 export async function decodeVoiceMeta(source: Blob | string): Promise<VoiceMeta | null> {
   let context: AudioContext | null = null
   try {
@@ -22,7 +22,7 @@ export async function decodeVoiceMeta(source: Blob | string): Promise<VoiceMeta 
     context = new Ctor()
     const buffer = await context.decodeAudioData(bytes.slice(0))
     const channel = buffer.getChannelData(0)
-    const bars = 48
+    const bars = 28
     const step = Math.max(1, Math.floor(channel.length / bars))
     const wave: number[] = []
     for (let i = 0; i < bars; i += 1) {

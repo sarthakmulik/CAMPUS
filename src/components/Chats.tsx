@@ -23,8 +23,18 @@ import { hasNativeCamera, openNativeCamera } from '../platform/nativeCamera'
 import { setSecureScreen } from '../platform/secureScreen'
 import { tapHaptic } from '../platform/haptics'
 import ReportDialog from './ReportDialog'
+import AvatarImage from './AvatarImage'
 import ChatSharedCard from './chat/ChatSharedCard'
+import ChatInfoSheet from './chat/ChatInfoSheet'
 import ChatCameraModal from './chat/ChatCameraModal'
+import {
+  normalizeNickname,
+  normalizeThemeId,
+  normalizeWallpaperId,
+  resolvePresetWallpaperUrl,
+  type ChatThemeId,
+  type ChatWallpaperId,
+} from '../lib/chatCustomPrefs'
 import { subscribeChatTdInviteUpdates } from '../features/truth-or-dare/api/tdRealtime'
 import {
   buildHighlightedExcerpt,
@@ -69,6 +79,7 @@ type ConfirmKind =
   | { kind: 'unsend'; messageId: string }
   | { kind: 'clear'; conversationId?: string }
   | { kind: 'leave' }
+  | { kind: 'block'; userId: string }
 
 /**
  * Chats — 1:1 direct messages and group chats (never club channels — they
@@ -80,10 +91,11 @@ export default function Chats({
   identity, configured, autoOpen, onAutoOpened, initialDraft, onDraftConsumed, onOpenProfile,
   onMobileThreadChange, closeThreadRequest, requestThreadBack,
 }: Props) {
-  const [conversations, setConversations] = useState<ChatSummary[]>([])
+  const [conversations, setConversations] = useState<ChatSummary[]>(() => db.peekChatInbox() ?? [])
   const conversationsRef = useRef<ChatSummary[]>([])
   conversationsRef.current = conversations
-  const [loadingList, setLoadingList] = useState(true)
+  const [loadingList, setLoadingList] = useState(() => !(db.peekChatInbox()?.length))
+  const [showColdListLoading, setShowColdListLoading] = useState(false)
   const [listError, setListError] = useState<string | null>(null)
   const [openId, setOpenId] = useState<string | null>(null)
   const openIdRef = useRef<string | null>(null)
@@ -126,7 +138,8 @@ export default function Chats({
     x: number
     y: number
     moved: boolean
-  }>({ timer: null, id: null, x: 0, y: 0, moved: false })
+    triggered: boolean
+  }>({ timer: null, id: null, x: 0, y: 0, moved: false, triggered: false })
   const suppressRowClickIdRef = useRef<string | null>(null)
   const suppressRowClickTimerRef = useRef<number | null>(null)
 
@@ -237,7 +250,9 @@ export default function Chats({
       }
     }
   }, [lightbox, closeLightbox])
-  /* keyboard + scroll-to-latest + desktop drag/drop */
+  /* conversation customization (DB-backed) + keyboard + scroll + drag/drop */
+  const [appearanceBusy, setAppearanceBusy] = useState(false)
+  const [wallpaperUrlMap, setWallpaperUrlMap] = useState<Record<string, string>>({})
   const [kbOpen, setKbOpen] = useState(false)
   const [scrolledUp, setScrolledUp] = useState(false)
   const [unreadBelow, setUnreadBelow] = useState(0)
@@ -273,7 +288,8 @@ export default function Chats({
   const [onlineIds, setOnlineIds] = useState<string[]>([])
 
   /* typing */
-  const [typingPeer, setTypingPeer] = useState(false)
+  const [typingMembers, setTypingMembers] = useState<db.TypingMember[]>([])
+  const typingPeer = typingMembers.length > 0
 
   /* pagination */
   const [hasOlder, setHasOlder] = useState(false)
@@ -291,7 +307,11 @@ export default function Chats({
   /** The thread whose cache or server rows have landed — gates write-through. */
   const threadHydratedRef = useRef<string | null>(null)
   const sendingRef = useRef(false)
+  const threadPaneRef = useRef<HTMLDivElement | null>(null)
   const scrollRef = useRef<HTMLDivElement | null>(null)
+  const stickToBottomRef = useRef(true)
+  const initialPinThreadRef = useRef<string | null>(null)
+  const programmaticScrollUntilRef = useRef(0)
   const listBottomRef = useRef<HTMLDivElement | null>(null)
   const photoInputRef = useRef<HTMLInputElement | null>(null)
   const docInputRef = useRef<HTMLInputElement | null>(null)
@@ -316,21 +336,38 @@ export default function Chats({
   const voicePreviewRef = useRef<VoicePreview | null>(null)
   const voiceBusyRef = useRef(false)
   const lastPingRef = useRef(0)
-  const typingCtlRef = useRef<{ ping: () => Promise<void>; unsubscribe: () => void } | null>(null)
+  const typingIdleTimerRef = useRef<number | null>(null)
+  const typingCtlRef = useRef<{
+    ping: (name?: string) => Promise<void>
+    stop: () => Promise<void>
+    clearUser: (userId: string) => void
+    unsubscribe: () => void
+  } | null>(null)
+  const prevTypingLenRef = useRef(0)
   /** throttled mark-read timer for the open thread's realtime burst */
   const readMarkTimerRef = useRef<number | null>(null)
+
+  useEffect(() => {
+    if (!loadingList || conversations.length > 0) {
+      setShowColdListLoading(false)
+      return
+    }
+    const timer = window.setTimeout(() => setShowColdListLoading(true), 200)
+    return () => window.clearTimeout(timer)
+  }, [loadingList, conversations.length])
 
   const loadConversations = useCallback(async () => {
     setListError(null)
     let serverDone = false
     // 1. Paint the device copy before the network answers — a revisit to Chats
     //    must never show an empty inbox (or a spinner) first.
-    let painted = false
+    let painted = conversationsRef.current.length > 0
     if (!inboxPaintedRef.current) {
       inboxPaintedRef.current = true
       const warm = db.peekChatInbox()
       if (warm && warm.length) {
         setConversations(warm)
+        setLoadingList(false)
         painted = true
       } else {
         void db.readChatInbox().then(stored => {
@@ -503,19 +540,24 @@ export default function Chats({
     setLightbox(null)
     setScrolledUp(false)
     setUnreadBelow(0)
+    stickToBottomRef.current = !pendingJumpRef.current
+    initialPinThreadRef.current = !pendingJumpRef.current ? conversationId : null
     seenIds.current = new Set()
     realtimeTouchedRef.current.clear()
+    const summary0 = conversationsRef.current.find(c => c.id === conversationId) ?? null
     if (switching) {
       // A different chat starts empty; re-opening the same one keeps live rows.
       setMessages([])
       threadHydratedRef.current = null
       // leaving the thread must not leave a live mic or orphaned previews behind
       voiceTeardownRef.current()
-      if (scrollRef.current) scrollRef.current.scrollTop = 0
+    }
+    if (summary0) {
+      setPeerName(summary0.peerName)
+      setPeek(summary0)
     }
     setLoadingThread(true)
 
-    const summary0 = conversationsRef.current.find(c => c.id === conversationId) ?? null
     const cutoff = summary0?.clearedAt ?? null
     const inThread = (m: ChatMessage) => !cutoff || m.createdAt > cutoff
     let serverDone = false
@@ -717,6 +759,9 @@ export default function Chats({
       if (message.sharedKind === 'td_invite') {
         void syncOpenThread(openId)
       }
+      if (message.senderId && message.senderId !== identity?.id) {
+        typingCtlRef.current?.clearUser(message.senderId)
+      }
       if (message.senderId !== identity?.id) {
         // badge zeroes immediately for the visible thread; the server-side
         // last_read_at catches up within ≤2 s (burst-throttled)
@@ -735,6 +780,10 @@ export default function Chats({
         subscribedOnce = true
       }
     })
+    const unsubscribeAppearance = db.subscribeConversationAppearance(openId, next => {
+      setConversations(list => list.map(c => c.id === openId ? { ...c, ...next } : c))
+      setPeek(prev => prev && prev.id === openId ? { ...prev, ...next } : prev)
+    })
     return () => {
       // leading flush so the unread badge zeroes for a quickly-closed chat
       if (readMarkTimerRef.current) {
@@ -743,6 +792,7 @@ export default function Chats({
         void db.markConversationRead(openId, identity?.id).catch(() => {})
       }
       unsubscribe()
+      unsubscribeAppearance()
       scheduleRefresh()
     }
   }, [openId, identity?.id, scheduleRefresh, syncOpenThread])
@@ -760,24 +810,58 @@ export default function Chats({
     })
   }, [openId, identity?.id, hasLiveTdInviteInThread, syncOpenThread])
 
+  const stopTyping = useCallback(() => {
+    if (typingIdleTimerRef.current) {
+      window.clearTimeout(typingIdleTimerRef.current)
+      typingIdleTimerRef.current = null
+    }
+    lastPingRef.current = 0
+    void typingCtlRef.current?.stop()
+  }, [])
+
   /* typing indicators: one broadcast channel while a thread is open */
   useEffect(() => {
     if (!openId || !identity) return
     const myId = identity.id
-    const ctl = db.subscribeTyping(openId, myId, ids => setTypingPeer(ids.length > 0))
+    const ctl = db.subscribeTyping(openId, myId, members => setTypingMembers(members))
     typingCtlRef.current = ctl
+    const onHidden = () => {
+      if (document.hidden) stopTyping()
+    }
+    const offPause = onAppPause(stopTyping)
+    document.addEventListener('visibilitychange', onHidden)
     return () => {
+      document.removeEventListener('visibilitychange', onHidden)
+      offPause()
+      if (typingIdleTimerRef.current) {
+        window.clearTimeout(typingIdleTimerRef.current)
+        typingIdleTimerRef.current = null
+      }
+      lastPingRef.current = 0
+      void ctl.stop()
       ctl.unsubscribe()
       typingCtlRef.current = null
-      setTypingPeer(false)
+      setTypingMembers([])
     }
-  }, [openId, identity?.id])
+  }, [openId, identity?.id, stopTyping])
 
-  const pingTyping = () => {
+  const pingTyping = (nextDraft?: string) => {
+    if (nextDraft !== undefined && !nextDraft.trim()) {
+      stopTyping()
+      return
+    }
+    if (typingIdleTimerRef.current) {
+      window.clearTimeout(typingIdleTimerRef.current)
+    }
+    typingIdleTimerRef.current = window.setTimeout(() => {
+      typingIdleTimerRef.current = null
+      lastPingRef.current = 0
+      void typingCtlRef.current?.stop()
+    }, 2600)
     const now = Date.now()
-    if (now - lastPingRef.current < 2000) return
+    if (now - lastPingRef.current < 1400) return
     lastPingRef.current = now
-    void typingCtlRef.current?.ping()
+    void typingCtlRef.current?.ping(identity?.name)
   }
 
   /* the chats list stays live: every burst of inserts/edits coalesces into
@@ -828,11 +912,24 @@ export default function Chats({
     }
   }, [identity?.id, scheduleRefresh, syncOpenThread])
 
+  const snapScrollToBottom = useCallback((behavior: 'auto' | 'smooth' = 'auto') => {
+    const box = scrollRef.current
+    if (!box) return
+    programmaticScrollUntilRef.current = Date.now() + 240
+    if (behavior === 'smooth') {
+      box.scrollTo({ top: box.scrollHeight, behavior: 'smooth' })
+    } else {
+      box.scrollTop = box.scrollHeight
+    }
+    stickToBottomRef.current = true
+    setScrolledUp(prev => (prev ? false : prev))
+    setUnreadBelow(prev => (prev ? 0 : prev))
+  }, [])
+
   /* keep the newest message in view — WITHOUT destroying the reader's
      position when older history is prepended (Load earlier / reply jump):
-     snapshots the thread's height + first/last ids each render, and only
-     snaps or anchors when the tail/head actually changed. Edits, reactions
-     and detail-sheet toggles never move the viewport. */
+     handles cold 0->N thread loads, cached->server reconciliation, live tails,
+     and composer / attachment / reply bar height changes. */
   const lastThreadIdRef = useRef<string | null>(null)
   const threadLayoutRef = useRef({ height: 0, firstId: null as string | null, lastId: null as string | null })
   useLayoutEffect(() => {
@@ -842,17 +939,19 @@ export default function Chats({
     const lastId = messages[messages.length - 1]?.id ?? null
     const sameThread = lastThreadIdRef.current === openId
     const prev = threadLayoutRef.current
+    const hydratedFromEmpty = sameThread && prev.firstId === null && messages.length > 0
     const prepended = sameThread && prev.firstId !== null && firstId !== prev.firstId
     const tailGrew = sameThread && prev.lastId !== null && lastId !== prev.lastId
     const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 160
-    if (!highlightId) {
-      if (!sameThread) {
-        box.scrollTop = box.scrollHeight // conversation just opened
-        setScrolledUp(false)
-        setUnreadBelow(0)
-      } else if (tailGrew && nearBottom) {
-        box.scrollTop = box.scrollHeight // newest message arrived while reading the bottom
-        setUnreadBelow(0)
+    const shouldPinInitial = Boolean(openId && initialPinThreadRef.current === openId && stickToBottomRef.current)
+    const typingAppeared = sameThread && prevTypingLenRef.current === 0 && typingMembers.length > 0
+    if (!highlightId && !pendingJumpRef.current) {
+      if (!sameThread || hydratedFromEmpty || (shouldPinInitial && !prepended)) {
+        snapScrollToBottom('auto')
+      } else if (tailGrew && (stickToBottomRef.current || nearBottom)) {
+        snapScrollToBottom('auto')
+      } else if (typingAppeared && (stickToBottomRef.current || nearBottom)) {
+        snapScrollToBottom('smooth')
       } else if (tailGrew && !nearBottom) {
         setUnreadBelow(n => n + 1)
       } else if (prepended && !nearBottom) {
@@ -860,9 +959,10 @@ export default function Chats({
       }
       // otherwise (edits / reactions / paging at the top): keep the position
     }
+    prevTypingLenRef.current = typingMembers.length
     lastThreadIdRef.current = openId
     threadLayoutRef.current = { height: box.scrollHeight, firstId, lastId }
-  }, [messages, openId, highlightId, loadingThread])
+  }, [messages, typingMembers.length, openId, highlightId, loadingThread, snapScrollToBottom])
 
   /* Android hardware/software keyboard & visualViewport tracking: removes
      redundant bottom nav inset padding while IME is open and keeps the active
@@ -871,10 +971,8 @@ export default function Chats({
     const snapNearBottom = () => {
       const box = scrollRef.current
       if (!box) return
-      if (box.scrollHeight - box.scrollTop - box.clientHeight < 260) {
-        window.requestAnimationFrame(() => {
-          box.scrollTop = box.scrollHeight
-        })
+      if (stickToBottomRef.current || box.scrollHeight - box.scrollTop - box.clientHeight < 260) {
+        window.requestAnimationFrame(() => snapScrollToBottom('auto'))
       }
     }
     const cleanups: Array<() => void> = []
@@ -906,6 +1004,8 @@ export default function Chats({
   const jumpToMessage = useCallback(async (messageId: string) => {
     const targetConv = openIdRef.current
     if (!targetConv) return
+    stickToBottomRef.current = false
+    initialPinThreadRef.current = null
     setHighlightId(null)
     // Ensure the target message is loaded — page backwards cleanly through history if older
     if (!messagesRef.current.some(m => m.id === messageId)) {
@@ -1085,6 +1185,8 @@ export default function Chats({
     if (!openId || loadingOlder) return
     const oldest = messages[0]
     if (!oldest) return
+    stickToBottomRef.current = false
+    initialPinThreadRef.current = null
     setLoadingOlder(true)
     try {
       const cutoff = conversations.find(c => c.id === openId)?.clearedAt ?? null
@@ -1178,6 +1280,34 @@ export default function Chats({
     openStatus === 'pending'
     && openMine
     && messages.some(message => message.senderId === identity?.id)
+
+  /* Keep timeline bottom clearance locked to the real rendered composer height
+     (reply bar, attachments, voice recorder, safe area inset) and keep pinned
+     threads anchored to the newest bubble whenever heights settle. */
+  useLayoutEffect(() => {
+    if (!openId) return
+    const pane = threadPaneRef.current
+    const compose = composeBarRef.current
+    const box = scrollRef.current
+    const syncComposeHeight = () => {
+      if (pane && compose) {
+        pane.style.setProperty('--chat-compose-h', `${compose.offsetHeight}px`)
+      }
+      if (stickToBottomRef.current && !highlightId && !pendingJumpRef.current) {
+        window.requestAnimationFrame(() => {
+          if (stickToBottomRef.current && !highlightId && !pendingJumpRef.current) {
+            snapScrollToBottom('auto')
+          }
+        })
+      }
+    }
+    syncComposeHeight()
+    if (typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(syncComposeHeight)
+    if (compose) ro.observe(compose)
+    if (box) ro.observe(box)
+    return () => ro.disconnect()
+  }, [openId, replyTo, editing, pendingAttachments.length, recording, voicePreview, requestBannerOpen, highlightId, snapScrollToBottom])
   const sendBlocked =
     openStatus === 'unknown'
     || openStatus === 'declined'
@@ -1432,7 +1562,10 @@ export default function Chats({
       )
       const attachment = await db.uploadChatAttachment(open, file)
       if (!mountedRef.current || openIdRef.current !== open) return
-      const sent = await db.sendChatMessage(open, '', identity0.id, { attachments: [attachment] })
+      const sent = await db.sendChatMessage(open, '', identity0.id, {
+        parentId: replyTo?.id ?? null,
+        attachments: [attachment],
+      })
       if (!mountedRef.current) return
       const withName = { ...sent, senderName: identity0?.name ?? 'You' }
       realtimeTouchedRef.current.set(sent.id, withName)
@@ -1440,6 +1573,7 @@ export default function Chats({
         seenIds.current.add(sent.id)
         setMessages(list => [...list, withName])
       }
+      setReplyTo(null)
       setConversations(list => list.map(c => c.id === open
         ? { ...c, lastPreview: `Sent a ${preview.mime.startsWith('audio/mp4') ? 'voice message' : 'voice note'}`, lastSenderId: identity0.id, lastAt: sent.createdAt, lastSeen: false }
         : c))
@@ -1660,6 +1794,7 @@ export default function Chats({
     rowLongPressRef.current = {
       timer: window.setTimeout(() => {
         if (rowLongPressRef.current.id === conversationId && !rowLongPressRef.current.moved) {
+          rowLongPressRef.current.triggered = true
           suppressRowClickIdRef.current = conversationId
           if (suppressRowClickTimerRef.current) window.clearTimeout(suppressRowClickTimerRef.current)
           suppressRowClickTimerRef.current = window.setTimeout(() => {
@@ -1675,6 +1810,7 @@ export default function Chats({
       x: touch.clientX,
       y: touch.clientY,
       moved: false,
+      triggered: false,
     }
   }, [openListContextMenu])
 
@@ -1696,7 +1832,16 @@ export default function Chats({
       window.clearTimeout(rowLongPressRef.current.timer)
       rowLongPressRef.current.timer = null
     }
+    if (rowLongPressRef.current.triggered && rowLongPressRef.current.id) {
+      suppressRowClickIdRef.current = rowLongPressRef.current.id
+      if (suppressRowClickTimerRef.current) window.clearTimeout(suppressRowClickTimerRef.current)
+      suppressRowClickTimerRef.current = window.setTimeout(() => {
+        suppressRowClickIdRef.current = null
+        suppressRowClickTimerRef.current = null
+      }, 500)
+    }
     rowLongPressRef.current.id = null
+    rowLongPressRef.current.triggered = false
     setPressingRowId(null)
   }, [])
 
@@ -1759,6 +1904,7 @@ export default function Chats({
      through the app-level share sheet — the composer never browses content */
   const send = useCallback(async () => {
     if (!openId || sendingRef.current || !identity) return
+    stopTyping()
     if (editing) { void saveEdit(); return }
     if (openStatus === 'unknown' || openStatus === 'declined' || (openStatus === 'pending' && !openMine) || myPendingUsed) return
     const note = draft.trim()
@@ -1791,7 +1937,7 @@ export default function Chats({
       sendingRef.current = false
       setSending(false)
     }
-  }, [draft, openId, openStatus, openMine, myPendingUsed, editing, saveEdit, identity, replyTo, pendingAttachments])
+  }, [draft, openId, openStatus, openMine, myPendingUsed, editing, saveEdit, identity, replyTo, pendingAttachments, stopTyping])
 
   const react = useCallback(async (message: ChatMessage, emoji: string) => {
     try {
@@ -1896,10 +2042,6 @@ export default function Chats({
     }
   }, [])
 
-  useEffect(() => {
-    if (detailsOpen && openId) void loadMembers(openId)
-  }, [detailsOpen, openId, loadMembers])
-
   const addMemberToOpenGroup = useCallback(async () => {
     if (!openId) return
     const raw = db.normalizeUsername(addHandle)
@@ -1962,6 +2104,67 @@ export default function Chats({
     }
   }, [openId, renameValue, loadConversations])
 
+  const patchConversationState = useCallback((conversationId: string, patch: Partial<ChatSummary>) => {
+    setConversations(list => list.map(c => c.id === conversationId ? { ...c, ...patch } : c))
+    setPeek(prev => prev && prev.id === conversationId ? { ...prev, ...patch } : prev)
+  }, [])
+
+  const applySharedAppearance = useCallback(async (options: {
+    theme?: ChatThemeId
+    wallpaper?: ChatWallpaperId
+    file?: File
+    reset?: boolean
+  }) => {
+    if (!openId) return
+    setDetailsError(null)
+    setAppearanceBusy(true)
+    try {
+      let wallpaperPath: string | null = null
+      if (options.wallpaper === 'custom' && options.file) {
+        const uploaded = await db.uploadChatAttachment(openId, options.file)
+        wallpaperPath = uploaded.path
+        const signedMap = await db.chatAttachmentUrls([uploaded.path]).catch(
+          (): Record<string, string> => ({}),
+        )
+        if (signedMap[uploaded.path]) {
+          setWallpaperUrlMap(prev => ({ ...prev, ...signedMap }))
+        }
+      }
+      const next = await db.setConversationAppearance(openId, {
+        theme: options.theme,
+        wallpaper: options.wallpaper,
+        wallpaperPath,
+        reset: options.reset,
+      })
+      patchConversationState(openId, {
+        chatTheme: next.chatTheme,
+        chatWallpaper: next.chatWallpaper,
+        chatWallpaperPath: next.chatWallpaperPath,
+      })
+      if (next.systemMessageId) {
+        await syncOpenThread(openId)
+      }
+    } catch (error) {
+      setDetailsError(db.friendlyMessage(error))
+    } finally {
+      setAppearanceBusy(false)
+    }
+  }, [openId, patchConversationState, syncOpenThread])
+
+  const savePeerNickname = useCallback(async (nextNick: string) => {
+    if (!openId) return
+    setDetailsError(null)
+    try {
+      const saved = await db.setConversationNickname(openId, nextNick)
+      patchConversationState(openId, { peerNickname: saved })
+      showThreadNotice(saved ? 'Nickname saved to your account' : 'Nickname cleared')
+    } catch (error) {
+      const msg = db.friendlyMessage(error)
+      setDetailsError(msg)
+      throw new Error(msg)
+    }
+  }, [openId, patchConversationState, showThreadNotice])
+
   /* shared-card navigation: real deep links already exist in the app shell */
   const openSharedCard = useCallback((message: ChatMessage) => {
     if (!message.sharedKind || !message.sharedId) return
@@ -2005,8 +2208,30 @@ export default function Chats({
   const lastMineMessage = [...messages].reverse().find(m => m.senderId === identity?.id && !m.deletedAt)
 
   const isGroup = active?.kind === 'group'
+  useEffect(() => {
+    if (detailsOpen && openId && isGroup) void loadMembers(openId)
+  }, [detailsOpen, openId, isGroup, loadMembers])
   const myMembershipRole = members.find(m => m.id === identity?.id)?.role ?? null
   const isGroupAdmin = Boolean(isGroup && (myMembershipRole === 'admin'))
+  const activeTheme: ChatThemeId = normalizeThemeId(active?.chatTheme)
+  const activeWallpaper: ChatWallpaperId = normalizeWallpaperId(active?.chatWallpaper)
+  const activeWallpaperPath = activeWallpaper === 'custom' ? (active?.chatWallpaperPath ?? null) : null
+  const activeCustomWallpaperUrl = activeWallpaperPath ? (wallpaperUrlMap[activeWallpaperPath] ?? null) : null
+  const activeWallpaperUrl = activeWallpaper === 'custom'
+    ? activeCustomWallpaperUrl
+    : resolvePresetWallpaperUrl(activeWallpaper)
+  const activeNickname = !isGroup ? normalizeNickname(active?.peerNickname) : ''
+  const displayPeerName = activeNickname || peerName
+  useEffect(() => {
+    if (!openId || activeWallpaper !== 'custom' || !activeWallpaperPath || wallpaperUrlMap[activeWallpaperPath]) return
+    let alive = true
+    void db.chatAttachmentUrls([activeWallpaperPath]).then(map => {
+      if (alive && map[activeWallpaperPath]) {
+        setWallpaperUrlMap(prev => ({ ...prev, ...map }))
+      }
+    }).catch(() => undefined)
+    return () => { alive = false }
+  }, [openId, activeWallpaper, activeWallpaperPath, wallpaperUrlMap])
   const peerOnline = Boolean(
     active?.kind === 'dm' && active.peerId && onlineIds.includes(active.peerId)
   )
@@ -2067,9 +2292,12 @@ export default function Chats({
                   onClick={() => void openUnifiedEntity(hit)}
                 >
                   {hit.entityType === 'person' ? (
-                    hit.avatarUrl
-                      ? <img className="avatar small" src={hit.avatarUrl} alt=""/>
-                      : <span className="avatar small">{initialsFor(hit.displayName, hit.username ?? '')}</span>
+                    <span className="chat-row-avatar-wrap small">
+                      <span className="avatar small">
+                        <AvatarImage src={hit.avatarUrl} fallback={initialsFor(hit.displayName, hit.username ?? '')} />
+                      </span>
+                      {onlineIds.includes(hit.id) && <span className="chat-row-online-dot small" aria-label="Online"/>}
+                    </span>
                   ) : (
                     <span className="avatar small group">{initialsFor(hit.displayName, '')}</span>
                   )}
@@ -2125,7 +2353,12 @@ export default function Chats({
                       void openConversation(hit.conversationId)
                     }}
                   >
-                    <span className="avatar small">{initialsFor(hit.senderName, '')}</span>
+                    <span className="avatar small">
+                      <AvatarImage
+                        src={hit.senderAvatarUrl ?? (hit.kind === 'dm' ? conversations.find(c => c.id === hit.conversationId)?.peerAvatar : null)}
+                        fallback={initialsFor(hit.senderName, '')}
+                      />
+                    </span>
                     <span className="chats-global-hit-copy">
                       <b>{hit.conversationTitle}</b>
                       <small className="chats-hit-subline">
@@ -2223,7 +2456,7 @@ export default function Chats({
               </div>
             )}
 
-            {loadingList && <div className="chats-hint"><span className="mini-spinner"/>Loading conversations…</div>}
+            {loadingList && conversations.length === 0 && showColdListLoading && <div className="chats-hint"><span className="mini-spinner"/>Loading conversations…</div>}
             {!loadingList && listError && (
               <div className="chats-hint error">{listError} <button className="link-button" onClick={() => void loadConversations()}>Retry</button></div>
             )}
@@ -2237,8 +2470,12 @@ export default function Chats({
 
             <div className="chats-list" ref={chatListScrollRef} onScroll={cancelRowLongPress}>
               {visibleConversations.map(conversation => {
+                const rowDisplayName = (conversation.kind === 'dm' && conversation.peerNickname)
+                  ? conversation.peerNickname
+                  : conversation.peerName
                 const isRowOnline = Boolean(
                   conversation.kind === 'dm' &&
+                  conversation.status !== 'declined' &&
                   conversation.peerId &&
                   onlineIds.includes(conversation.peerId),
                 )
@@ -2280,14 +2517,14 @@ export default function Chats({
                       }}
                     >
                       <span className="chat-row-avatar-wrap">
-                        {conversation.peerAvatar
-                          ? <img className={`avatar ${conversation.kind === 'group' ? 'group' : ''}`} src={conversation.peerAvatar} alt=""/>
-                          : <span className={`avatar ${conversation.kind === 'group' ? 'group' : ''}`}>{initialsFor(conversation.peerName, conversation.peerUsername)}</span>}
+                        <span className={`avatar ${conversation.kind === 'group' ? 'group' : ''}`}>
+                          <AvatarImage src={conversation.peerAvatar} fallback={initialsFor(conversation.peerName, conversation.peerUsername)} />
+                        </span>
                         {isRowOnline && <span className="chat-row-online-dot" aria-label="Online"/>}
                       </span>
                       <span className="chat-row-copy">
                         <b>
-                          <span className="chat-row-title">{conversation.peerName}</span>
+                          <span className="chat-row-title">{rowDisplayName}</span>
                           {conversation.kind === 'dm' && conversation.peerUsername && (
                             <span className="chat-row-handle">@{conversation.peerUsername}</span>
                           )}
@@ -2297,7 +2534,11 @@ export default function Chats({
                           {conversation.pinned && <Pin size={11} aria-label="Pinned" className="dm-row-flag"/>}
                           {conversation.muted && <BellOff size={11} aria-label="Muted" className="dm-row-muted"/>}
                         </b>
-                        <small>{previewFor(conversation, myId)}</small>
+                        <small>
+                          {conversation.id === openId && typingPeer
+                            ? <span className="chat-row-typing">typing…</span>
+                            : previewFor(conversation, myId)}
+                        </small>
                       </span>
                       <span className="chat-row-meta">
                         <span className="chat-row-time-row">
@@ -2335,6 +2576,9 @@ export default function Chats({
       </div>
 
       <div
+        ref={threadPaneRef}
+        data-chat-theme={openId ? activeTheme : 'default'}
+        data-wallpaper-tone={activeWallpaperUrl ? 'dark' : 'none'}
         className={`chat-thread-pane ${mobileThread ? 'open' : ''} ${requestBannerOpen ? 'request-open' : ''}${dragOver ? ' drag-over' : ''}`}
         onDragOver={event => {
           if (!openId || sendBlocked) return
@@ -2361,6 +2605,17 @@ export default function Chats({
           </div>
         ) : (
           <>
+            <div className="chat-thread-bg" aria-hidden="true">
+              {activeWallpaperUrl && (
+                <img
+                  className="chat-thread-bg-img"
+                  src={activeWallpaperUrl}
+                  alt=""
+                  decoding="async"
+                />
+              )}
+              <div className="chat-thread-bg-scrim" />
+            </div>
             <div className="chat-thread-head" ref={threadHeadRef}>
               <button
                 className="icon-button chat-back"
@@ -2374,18 +2629,46 @@ export default function Chats({
                   setMobileThread(false)
                 }}
               ><ArrowLeft size={19}/></button>
-              {openSummary?.peerAvatar
-                ? <img className="avatar small" src={openSummary.peerAvatar} alt=""/>
-                : <span className="avatar small">{initialsFor(peerName, active?.peerUsername ?? '')}</span>}
-              <div className="chat-thread-head-copy">
-                <b>{peerName}</b>
-                <span className="chat-sub">
-                  {peerOnline ? <><i className="dm-online-dot" aria-hidden="true"/>Online</>
-                    : isGroup ? `group${active && active.memberCount > 0 ? ` · ${active.memberCount}` : ''}` + (typingPeer ? ' · typing…' : '')
-                    : typingPeer ? 'typing…'
-                    : 'direct message'}
-                </span>
-              </div>
+              {(() => {
+                const peerContent = (
+                  <>
+                    <span className="chat-row-avatar-wrap small">
+                      <span className="avatar small">
+                        <AvatarImage src={openSummary?.peerAvatar} fallback={initialsFor(displayPeerName, active?.peerUsername ?? '')} />
+                      </span>
+                      {peerOnline && <span className="chat-row-online-dot small" aria-label="Online"/>}
+                    </span>
+                    <div className="chat-thread-head-copy">
+                      <b>{displayPeerName}</b>
+                      <span className="chat-sub">
+                        {isGroup
+                          ? `group${active && active.memberCount > 0 ? ` · ${active.memberCount}` : ''}${
+                              typingMembers.length === 1
+                                ? ` · ${typingMembers[0].name.split(/\s+/)[0]} typing…`
+                                : typingMembers.length > 1
+                                  ? ` · ${typingMembers.length} typing…`
+                                  : ''
+                            }`
+                          : typingPeer
+                            ? <><i className={`dm-online-dot${peerOnline ? '' : ' typing-only'}`} aria-hidden="true"/>typing…</>
+                            : peerOnline
+                              ? <><i className="dm-online-dot" aria-hidden="true"/>Online</>
+                              : 'direct message'}
+                      </span>
+                    </div>
+                  </>
+                )
+                return (
+                  <button
+                    type="button"
+                    className="chat-thread-peer-btn"
+                    aria-label={isGroup ? `View ${displayPeerName} group info` : `View ${displayPeerName} chat details`}
+                    onClick={() => setDetailsOpen(true)}
+                  >
+                    {peerContent}
+                  </button>
+                )
+              })()}
               <button
                 className="icon-button"
                 aria-label={searchOpen ? 'Close search' : 'Search this chat'}
@@ -2418,7 +2701,12 @@ export default function Chats({
                 {searchResults.length === 0 && !searchBusy && <div className="chats-hint">No messages match in this chat.</div>}
                 {searchResults.map(hit => (
                   <button key={hit.id} className="chat-search-hit" onClick={() => { void jumpToMessage(hit.id); setSearchResults(null) }}>
-                    <span className="avatar small">{initialsFor(hit.senderName, '')}</span>
+                    <span className="avatar small">
+                      <AvatarImage
+                        src={hit.senderAvatarUrl ?? (!isGroup ? openSummary?.peerAvatar : null)}
+                        fallback={initialsFor(hit.senderName, '')}
+                      />
+                    </span>
                     <span className="chat-search-hit-copy">
                       <b>{hit.senderName}</b>
                       <small>
@@ -2434,10 +2722,31 @@ export default function Chats({
             <div
               className="chat-scroll"
               ref={scrollRef}
+              onTouchStart={() => {
+                // Physical touch in the scroller allows user to scroll away from initial-open bottom pin
+                initialPinThreadRef.current = null
+              }}
+              onWheel={() => {
+                initialPinThreadRef.current = null
+              }}
+              onLoadCapture={() => {
+                if (stickToBottomRef.current && !highlightId && !pendingJumpRef.current) {
+                  snapScrollToBottom('auto')
+                }
+              }}
+              onLoadedMetadataCapture={() => {
+                if (stickToBottomRef.current && !highlightId && !pendingJumpRef.current) {
+                  snapScrollToBottom('auto')
+                }
+              }}
               onScroll={() => {
                 const box = scrollRef.current
                 if (!box) return
-                const away = box.scrollHeight - box.scrollTop - box.clientHeight > 180
+                const away = box.scrollHeight - box.scrollTop - box.clientHeight > 140
+                if (Date.now() > programmaticScrollUntilRef.current) {
+                  stickToBottomRef.current = !away
+                  if (away) initialPinThreadRef.current = null
+                }
                 setScrolledUp(away)
                 if (!away) setUnreadBelow(0)
               }}
@@ -2467,6 +2776,7 @@ export default function Chats({
                     heartFlash={heartFlashId === message.id}
                     myId={myId}
                     peerName={peerName}
+                    peerAvatar={!isGroup ? openSummary?.peerAvatar ?? null : null}
                     actionsFor={actionsFor}
                     pickerFor={pickerFor}
                     onOpenContextMenu={(id, anchorEl, isMine, mode) => openMsgContextMenu(id, anchorEl, isMine, mode)}
@@ -2511,6 +2821,44 @@ export default function Chats({
                   />
                 )
               })}
+              {typingMembers.length > 0 && (
+                <div
+                  className="chat-bubble-row theirs chat-typing-row"
+                  role="status"
+                  aria-live="polite"
+                  aria-label={
+                    isGroup
+                      ? typingMembers.length === 1
+                        ? `${typingMembers[0].name} is typing`
+                        : `${typingMembers.length} people are typing`
+                      : `${displayPeerName} is typing`
+                  }
+                >
+                  <span className="avatar small">
+                    <AvatarImage
+                      src={!isGroup ? openSummary?.peerAvatar : null}
+                      fallback={initialsFor(
+                        isGroup ? typingMembers[0].name : displayPeerName,
+                        active?.peerUsername ?? '',
+                      )}
+                    />
+                  </span>
+                  <div className="chat-msg-stack">
+                    {isGroup && (
+                      <small className="chat-sender">
+                        {typingMembers.length === 1
+                          ? typingMembers[0].name
+                          : `${typingMembers[0].name.split(/\s+/)[0]} & ${typingMembers.length - 1} more`}
+                      </small>
+                    )}
+                    <div className="chat-bubble theirs chat-typing-bubble">
+                      <span className="chat-typing-dots" aria-hidden="true">
+                        <i /><i /><i />
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              )}
               {messageReceiptSlot(lastMineMessage, identity)}
             </div>
 
@@ -2526,12 +2874,7 @@ export default function Chats({
                 type="button"
                 className="chat-scroll-latest"
                 aria-label="Scroll to latest messages"
-                onClick={() => {
-                  const box = scrollRef.current
-                  if (box) box.scrollTo({ top: box.scrollHeight, behavior: 'smooth' })
-                  setScrolledUp(false)
-                  setUnreadBelow(0)
-                }}
+                onClick={() => snapScrollToBottom('smooth')}
               >
                 <ChevronsDown size={15} />
                 {unreadBelow > 0 && <span>{unreadBelow} new</span>}
@@ -2560,19 +2903,27 @@ export default function Chats({
               {(editing || replyTo) && (
                 <div className="chat-compose-context">
                   {editing ? (
-                    <span>Editing a message</span>
-                  ) : replyTo ? (
-                    <button className="chat-reply-context" onClick={() => void jumpToMessage(replyTo.id)}>
+                    <div className="chat-edit-context">
                       <span className="chat-reply-line" aria-hidden="true"/>
-                      <span>
+                      <span className="chat-reply-copy">
+                        <b>Editing message</b>
+                        <small>{editing.original}</small>
+                      </span>
+                    </div>
+                  ) : replyTo ? (
+                    <button type="button" className="chat-reply-context" onClick={() => void jumpToMessage(replyTo.id)}>
+                      <span className="chat-reply-line" aria-hidden="true"/>
+                      <span className="chat-reply-copy">
                         <b>Replying to {replyTo.senderId === myId ? 'yourself' : replyTo.senderName}</b>
                         <small>{composeQuote(replyTo)}</small>
                       </span>
                     </button>
                   ) : null}
                   <button
+                    type="button"
+                    className="chat-compose-cancel"
                     aria-label="Cancel"
-                    onClick={() => { if (editing) setEditing(null); else setReplyTo(null); setDraft('') }}
+                    onClick={() => { if (editing) setEditing(null); else setReplyTo(null); if (editing) setDraft('') }}
                   ><X size={14}/></button>
                 </div>
               )}
@@ -2654,7 +3005,12 @@ export default function Chats({
                   <input
                     ref={composerInputRef}
                     value={draft}
-                    onChange={event => { setDraft(event.target.value); pingTyping() }}
+                    onChange={event => {
+                      const val = event.target.value
+                      setDraft(val)
+                      pingTyping(val)
+                    }}
+                    onBlur={() => stopTyping()}
                     onPaste={event => {
                       const items = event.clipboardData?.items
                       if (!items || sendBlocked) return
@@ -2678,9 +3034,9 @@ export default function Chats({
                       ? 'Rewrite your message…'
                       : sendBlocked
                         ? (myPendingUsed
-                          ? `Request sent — waiting for ${peerName} to accept`
+                          ? `Request sent — waiting for ${displayPeerName} to accept`
                           : (openStatus === 'unknown' ? 'Loading conversation…' : 'Accept the chat request to reply'))
-                        : `Message ${peerName}…`}
+                        : `Message ${displayPeerName}…`}
                     maxLength={2000}
                     disabled={sendBlocked && !editing}
                   />
@@ -2735,110 +3091,72 @@ export default function Chats({
               hidden
               onChange={event => { void handleFiles(event.target.files ?? [], 'docs'); event.target.value = '' }}
             />
+
+            <ChatInfoSheet
+              open={detailsOpen}
+              conversationId={openId}
+              summary={openSummary}
+              peerName={peerName}
+              nickname={activeNickname}
+              theme={activeTheme}
+              wallpaper={activeWallpaper}
+              customWallpaperUrl={activeCustomWallpaperUrl}
+              appearanceBusy={appearanceBusy}
+              peerOnline={peerOnline}
+              myId={myId}
+              messages={messages}
+              hasOlder={hasOlder}
+              loadingOlder={loadingOlder}
+              isGroup={Boolean(isGroup)}
+              isGroupAdmin={isGroupAdmin}
+              members={members}
+              membersLoading={membersLoading}
+              detailsError={detailsError}
+              renaming={renaming}
+              renameValue={renameValue}
+              addHandle={addHandle}
+              addBusy={addBusy}
+              onClose={() => setDetailsOpen(false)}
+              onOpenProfile={onOpenProfile}
+              onOpenSearch={() => setSearchOpen(true)}
+              onApplyPref={action => void applyPrefs(openId, action)}
+              onSelectTheme={nextTheme => applySharedAppearance({ theme: nextTheme })}
+              onSelectWallpaper={(nextWallpaper, file) => applySharedAppearance({ wallpaper: nextWallpaper, file })}
+              onResetAppearance={() => applySharedAppearance({ reset: true })}
+              onSaveNickname={nextNick => savePeerNickname(nextNick)}
+              onStartGroupRename={() => {
+                if (isGroupAdmin) { setRenaming(true); setRenameValue(peerName) }
+                else setDetailsError('Only the group admin can rename the group.')
+              }}
+              onCancelGroupRename={() => setRenaming(false)}
+              onRenameValueChange={setRenameValue}
+              onSaveGroupRename={() => void renameOpenGroup()}
+              onAddHandleChange={setAddHandle}
+              onAddGroupMember={() => void addMemberToOpenGroup()}
+              onRemoveGroupMember={uid => void removeMemberFromOpenGroup(uid)}
+              onRetryMembers={() => void loadMembers(openId)}
+              onLoadOlder={() => void loadOlder()}
+              onJumpToMessage={id => void jumpToMessage(id)}
+              onOpenSharedCard={openSharedCard}
+              onOpenMedia={info => {
+                setLightboxZoomed(false)
+                setLightbox(info)
+              }}
+              onBlockPeer={openSummary?.peerId ? () => setConfirmAsk({ kind: 'block', userId: openSummary.peerId! }) : undefined}
+              onReportPeer={openSummary?.peerId ? () => {
+                setDetailsOpen(false)
+                setReportTarget({
+                  label: displayPeerName,
+                  reportedUserId: openSummary.peerId!,
+                  excerpt: `Direct message with @${openSummary.peerUsername || displayPeerName}`,
+                })
+              } : undefined}
+              onClearChat={() => setConfirmAsk({ kind: 'clear' })}
+              onLeaveGroup={() => setConfirmAsk({ kind: 'leave' })}
+            />
           </>
         )}
       </div>
-
-      {/* conversation details sheet (groups + per-user prefs) */}
-      {detailsOpen && openId && openSummary && (
-        <div className="overlay" onMouseDown={event => { if (event.target === event.currentTarget) setDetailsOpen(false) }}>
-          <section className="dm-details-modal" role="dialog" aria-modal="true">
-            <button className="modal-close icon-button" onClick={() => setDetailsOpen(false)} aria-label="Close"><X size={20}/></button>
-            <h2>Chat details</h2>
-            {isGroup ? (
-              <>
-                {renaming ? (
-                  <div className="dm-rename-row">
-                    <input
-                      value={renameValue}
-                      maxLength={60}
-                      placeholder={peerName}
-                      onChange={event => setRenameValue(event.target.value)}
-                      onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); void renameOpenGroup() } }}
-                    />
-                    <button className="primary-button" onClick={() => void renameOpenGroup()} disabled={!renameValue.trim()}>Save</button>
-                    <button className="secondary-button" onClick={() => setRenaming(false)}>Cancel</button>
-                  </div>
-                ) : (
-                  <div className="dm-details-head">
-                    <span className="avatar group">{initialsFor(peerName, '')}</span>
-                    <div>
-                      <b>{peerName}</b><br/>
-                      <button className="link-button" onClick={() => { if (isGroupAdmin) { setRenaming(true); setRenameValue(peerName) } else setDetailsError('Only the group admin can rename the group.') }}>
-                        {isGroupAdmin ? 'Rename group' : 'Group (admin: rename)'}
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                {isGroupAdmin && (
-                  <div className="dm-add-row">
-                    <input
-                      placeholder="Add member by @username"
-                      value={addHandle}
-                      maxLength={40}
-                      onChange={event => setAddHandle(event.target.value)}
-                      onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); void addMemberToOpenGroup() } }}
-                    />
-                    <button className="primary-button" onClick={() => void addMemberToOpenGroup()} disabled={addBusy || !addHandle.trim()}>
-                      {addBusy ? <span className="mini-spinner"/> : 'Add'}
-                    </button>
-                  </div>
-                )}
-
-                {membersLoading && <div className="chats-hint"><span className="mini-spinner"/>Loading members…</div>}
-                {detailsError && <div className="chats-hint error">{detailsError} <button className="link-button" onClick={() => void loadMembers(openId)}>Retry</button></div>}
-                <div className="dm-member-list">
-                  {members.map(member => (
-                    <div key={member.id} className="dm-member-row">
-                      {member.avatarUrl ? <img className="avatar small" src={member.avatarUrl} alt=""/> : <span className="avatar small">{initialsFor(member.displayName, member.username)}</span>}
-                      <span className="dm-member-copy">
-                        <b>{member.displayName}{member.id === myId ? ' (you)' : ''}</b>
-                        <small>{member.username ? `@${member.username}` : 'Member'}{member.role === 'admin' ? ' · admin' : ''}</small>
-                      </span>
-                      {isGroupAdmin && member.id !== myId && (
-                        <button className="link-button danger" onClick={() => void removeMemberFromOpenGroup(member.id)} aria-label={`Remove ${member.displayName}`}>
-                          Remove
-                        </button>
-                      )}
-                    </div>
-                  ))}
-                </div>
-                <div className="wizard-actions inline">
-                  <button className="secondary-button danger" onClick={() => setConfirmAsk({ kind: 'leave' })}>Leave group</button>
-                </div>
-              </>
-            ) : (
-              <div className="dm-details-col">
-                <div className="dm-details-head">
-                  {active?.peerId && active.peerAvatar
-                    ? <img className="avatar group" src={active.peerAvatar} alt=""/>
-                    : <span className="avatar group">{initialsFor(peerName, active?.peerUsername ?? '')}</span>}
-                  <div>
-                    <b>{peerName}</b><br/>
-                    <small className="chat-sub">{active?.peerUsername ? `@${active.peerUsername}` : ''}{peerOnline ? ' · Online now' : ''}</small>
-                  </div>
-                </div>
-                <div className="dm-pref-actions">
-                  <button className="secondary-button" onClick={() => void applyPrefs(openId, active?.muted ? 'unmute' : 'mute')}>
-                    {active?.muted ? <><Bell size={14}/> Unmute</> : <><BellOff size={14}/> Mute</>}
-                  </button>
-                  <button className="secondary-button" onClick={() => void applyPrefs(openId, active?.pinned ? 'unpin' : 'pin')}>
-                    {active?.pinned ? 'Unpin from top' : 'Pin to top'}
-                  </button>
-                  <button className="secondary-button" onClick={() => void applyPrefs(openId, active?.archived ? 'unarchive' : 'archive')}>
-                    {active?.archived ? 'Unarchive' : 'Archive'}
-                  </button>
-                  <button className="secondary-button" onClick={() => void applyPrefs(openId, 'mark_unread')}>Mark as unread</button>
-                  <button className="secondary-button danger" onClick={() => setConfirmAsk({ kind: 'clear' })}>
-                    <Trash2 size={14}/> Clear chat for me
-                  </button>
-                </div>
-              </div>
-            )}
-          </section>
-        </div>
-      )}
 
       {/* forward dialog */}
       {forwardFor && (
@@ -2890,6 +3208,13 @@ export default function Chats({
                 setOpenId(null)
                 setMobileThread(false)
               }
+            } else if (ask.kind === 'block') {
+              setDetailsOpen(false)
+              await db.blockUser(myId, ask.userId)
+              setListNotice(`${displayPeerName} has been blocked.`)
+              setOpenId(null)
+              setMobileThread(false)
+              await loadConversations()
             } else {
               await leaveOpenGroup()
             }
@@ -2994,7 +3319,7 @@ export default function Chats({
             }
           }}
           onTouchStart={event => {
-            if (event.target === event.currentTarget) {
+            if (event.target === event.currentTarget && Date.now() - listMenuOpenedAtRef.current > 220) {
               event.preventDefault()
               setListMenuState(null)
             }
@@ -3144,7 +3469,7 @@ export default function Chats({
               }
             }}
             onTouchStart={event => {
-              if (event.target === event.currentTarget) {
+              if (event.target === event.currentTarget && Date.now() - msgMenuOpenedAtRef.current > 220) {
                 event.preventDefault()
                 setMsgMenuState(null)
               }
@@ -3346,6 +3671,7 @@ function BubbleRow({
   heartFlash,
   myId,
   peerName,
+  peerAvatar,
   actionsFor,
   pickerFor,
   onOpenContextMenu,
@@ -3366,6 +3692,7 @@ function BubbleRow({
   heartFlash?: boolean
   myId: string
   peerName: string
+  peerAvatar?: string | null
   actionsFor: string | null
   pickerFor: string | null
   onOpenContextMenu: (id: string, anchorEl: HTMLElement | null, mine: boolean, mode?: 'open' | 'toggle') => void
@@ -3418,6 +3745,7 @@ function BubbleRow({
 
   const [pressing, setPressing] = useState(false)
   const [swipeDx, setSwipeDx] = useState(0)
+  const swipeDxRef = useRef(0)
   const [openingOnce, setOpeningOnce] = useState<string | null>(null)
 
   const markSuppressTap = () => {
@@ -3426,11 +3754,19 @@ function BubbleRow({
     suppressTapTimer.current = window.setTimeout(() => {
       suppressTapRef.current = false
       suppressTapTimer.current = null
-    }, 450)
+    }, 520)
   }
 
   const startLongPress = (event: React.TouchEvent) => {
-    if (system || message.deletedAt || event.touches.length > 1) return
+    if (system || message.deletedAt) return
+    if (event.touches.length > 1) {
+      if (longPress.current.timer) {
+        window.clearTimeout(longPress.current.timer)
+        longPress.current.timer = null
+      }
+      setPressing(false)
+      return
+    }
     const touch = event.touches[0]
     if (!touch) return
     if (longPress.current.timer) {
@@ -3451,6 +3787,7 @@ function BubbleRow({
       if (!longPress.current.moved) {
         longPress.current.triggered = true
         longPress.current.timer = null
+        lastTapMs.current = 0
         setPressing(false)
         markSuppressTap()
         tapHaptic(14)
@@ -3470,10 +3807,21 @@ function BubbleRow({
       window.clearTimeout(longPress.current.timer)
       longPress.current.timer = null
     }
-    if (allowSwipeReply && !longPress.current.triggered && !system && !message.deletedAt && swipeDx >= 42) {
+    if (longPress.current.triggered) {
+      // Refresh suppression at finger-lift so holding >1s still swallows the synthetic click.
+      markSuppressTap()
+      lastTapMs.current = 0
+      longPress.current.triggered = false
+    }
+    const finalDx = swipeDxRef.current
+    if (finalDx !== 0) {
+      swipeDxRef.current = 0
+      setSwipeDx(0)
+    }
+    if (allowSwipeReply && !system && !message.deletedAt && finalDx >= 42) {
+      lastTapMs.current = 0
       onReply(message)
     }
-    if (swipeDx !== 0) setSwipeDx(0)
   }
 
   const onTouchMove = (event: React.TouchEvent) => {
@@ -3500,6 +3848,7 @@ function BubbleRow({
       } else if (clamped < 40) {
         longPress.current.armed = false
       }
+      swipeDxRef.current = clamped
       setSwipeDx(clamped)
     }
   }
@@ -3563,7 +3912,14 @@ function BubbleRow({
           <CornerUpLeft size={13} />
         </span>
       )}
-      {!mine && <span className="avatar small">{initialsFor(message.senderName, '')}</span>}
+      {!mine && (
+        <span className="avatar small">
+          <AvatarImage
+            src={message.senderAvatarUrl ?? (!isGroup ? peerAvatar : null)}
+            fallback={initialsFor(message.senderName, '')}
+          />
+        </span>
+      )}
 
       {mine && hasMenu && (
         <button
@@ -3751,6 +4107,12 @@ function ConfirmDialog({
           body: 'Your copy of the history disappears from this chat. Nobody else is affected, and this cannot be undone.',
           confirm: 'Clear',
         }
+      : ask.kind === 'block'
+        ? {
+            title: `Block ${peerName || 'this person'}?`,
+            body: 'They will no longer be able to message you or interact with your posts. You can unblock anytime in Safety Centre.',
+            confirm: 'Block',
+          }
       : {
           title: `Leave ${peerName || 'this chat'}?`,
           body: 'You stop receiving messages from this conversation. This cannot be undone.',
@@ -3988,15 +4350,14 @@ function VoiceBubble({ attachment }: { attachment: ChatAttachment }) {
     if (audio) unlinkVoiceAudio(audio)
   }, [])
 
-  /* webm recordings carry no duration header — decode the stored bytes once */
+  /* decode stored audio once for crisp waveform bars + WebM duration fallback */
   const ensureDuration = useCallback(async () => {
-    const audio = audioRef.current
-    if (duration != null || !src || !audio) return
+    if (wave != null || !src) return
     const meta = await decodeVoiceMeta(src)
     if (!meta) return
-    setDuration(meta.duration)
+    setDuration(prev => prev ?? meta.duration)
     setWave(meta.wave)
-  }, [duration, src])
+  }, [wave, src])
 
   if (failed) {
     return (
@@ -4164,13 +4525,17 @@ function composeQuote(message: ChatMessage): string {
   }
   const attachment = message.attachments[0]
   if (attachment) {
-    if (attachment.viewOnce || attachment.view_once) {
-      return attachment.mime.startsWith('video/') ? '🔒 1× View-once video' : '🔒 1× View-once photo'
-    }
-    if (attachment.mime.startsWith('image/')) return '📷 Photo'
-    if (attachment.mime.startsWith('video/')) return '🎬 Video'
-    if (attachment.mime.startsWith('audio/')) return '🎙️ Voice message'
-    return `📎 ${attachment.name}`
+    const caption = message.body.trim().slice(0, 60)
+    const label = (attachment.viewOnce || attachment.view_once)
+      ? (attachment.mime.startsWith('video/') ? '🔒 1× View-once video' : '🔒 1× View-once photo')
+      : attachment.mime.startsWith('image/')
+        ? '📷 Photo'
+        : attachment.mime.startsWith('video/')
+          ? '🎬 Video'
+          : attachment.mime.startsWith('audio/')
+            ? '🎙️ Voice message'
+            : `📎 ${attachment.name}`
+    return caption ? `${label} · ${caption}` : label
   }
   return message.body.slice(0, 90)
 }
@@ -4227,7 +4592,9 @@ function ForwardDialog({
                 return next
               })}
             >
-              <span className={`avatar ${conversation.kind === 'group' ? 'group' : ''}`}>{initialsFor(conversation.peerName, conversation.peerUsername)}</span>
+              <span className={`avatar ${conversation.kind === 'group' ? 'group' : ''}`}>
+                <AvatarImage src={conversation.peerAvatar} fallback={initialsFor(conversation.peerName, conversation.peerUsername)} />
+              </span>
               <span className="dm-member-copy">
                 <b>{conversation.peerName}</b>
                 <small>{conversation.lastPreview?.slice(0, 40) ?? (conversation.kind === 'group' ? 'Group' : 'Direct message')}</small>

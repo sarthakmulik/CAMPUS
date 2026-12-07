@@ -15,6 +15,7 @@ import { mapFeedRow } from '../lib/db'
 import type { CampusPost } from '../types'
 import * as bk from '../lib/bookmarks'
 import PostCard from './PostCard'
+import AvatarImage from './AvatarImage'
 import CommentsSheet from './CommentsSheet'
 import CommunityChat from './CommunityChat'
 import ReportDialog, { type ReportTarget } from './ReportDialog'
@@ -1323,7 +1324,9 @@ function MembersPanel({ detail, identity, isModerator, isOwner, notify, onOpenMe
           {requests.map(request => (
             <div key={request.user_id} className="member-row pending">
               <button className="search-row-link" onClick={() => onOpenMention(request.user_id)}>
-                <span className="avatar">{request.avatar_url ? <img src={request.avatar_url} alt=""/> : initialsFor(request.display_name ?? '?', request.username ?? '')}</span>
+                <span className="avatar">
+                  <AvatarImage src={request.avatar_url} fallback={initialsFor(request.display_name ?? '?', request.username ?? '')} />
+                </span>
                 <span className="row-id"><b>{request.display_name ?? 'Student'}</b>{request.username && <span>@{request.username}</span>}</span>
               </button>
               <div className="row-tools">
@@ -1350,7 +1353,9 @@ function MembersPanel({ detail, identity, isModerator, isOwner, notify, onOpenMe
           return (
             <li key={row.user_id} className="member-row">
               <button className="search-row-link" onClick={() => onOpenMention(row.user_id)}>
-                <span className="avatar">{row.avatar_url ? <img src={row.avatar_url} alt=""/> : initialsFor(row.display_name ?? '?', row.username ?? '')}</span>
+                <span className="avatar">
+                  <AvatarImage src={row.avatar_url} fallback={initialsFor(row.display_name ?? '?', row.username ?? '')} />
+                </span>
                 <span className="row-id">
                   <b>{row.display_name ?? 'Student'}</b>
                   {row.is_verified && <BadgeCheck size={14} className="verified-tick"/>}
