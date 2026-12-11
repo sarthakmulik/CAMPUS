@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react'
 import {
-  ArrowLeft, BadgeCheck, Camera, Database, Eye, FileText, KeyRound, Loader2, Lock, LogOut,
+  ArrowLeft, BadgeCheck, Camera, Database, Download, Eye, FileText, KeyRound, Loader2, Lock, LogOut,
   Search, ShieldAlert, ShieldCheck, Sparkles, Trash2, UserCog, VolumeX, X,
 } from 'lucide-react'
 import * as db from '../lib/db'
+import { checkForAndroidUpdate, getInstalledAndroidVersion, isAndroidUpdaterSupported } from '../platform/appUpdater'
 import { isHybridMediaEnabled } from '../services/mediaUploadService'
 import type { Caps, Profile as DbProfile, RelationRow, ReportRow, UsernameCheck } from '../lib/db'
 import type { BlockedRow } from '../lib/db'
@@ -27,7 +28,27 @@ type Props = {
 export default function ProfileSettings({ profile, userId, caps, patchProfile, reloadProfile, onOpenConsent, onSignOut, onClose }: Props) {
   const [view, setView] = useState<View>('menu')
   const [busy, setBusy] = useState(false)
+  const [checkingUpdate, setCheckingUpdate] = useState(false)
   const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null)
+  const androidVersion = isAndroidUpdaterSupported() ? getInstalledAndroidVersion() : null
+
+  async function runManualUpdateCheck() {
+    if (checkingUpdate) return
+    setCheckingUpdate(true)
+    setMessage(null)
+    try {
+      const outcome = await checkForAndroidUpdate({ force: true })
+      if (outcome.available) {
+        window.dispatchEvent(new CustomEvent('campus:show-update-offer', { detail: outcome }))
+      } else if (outcome.reason === 'up_to_date') {
+        note(true, `You are on the latest version (v${outcome.installed?.versionName || outcome.installed?.versionCode}).`)
+      } else if (outcome.reason === 'unavailable') {
+        note(false, 'Could not reach update server — check your connection and try again.')
+      }
+    } finally {
+      setCheckingUpdate(false)
+    }
+  }
 
   // privacy
   const [privateMode, setPrivateMode] = useState(Boolean(profile.is_private))
@@ -395,6 +416,19 @@ export default function ProfileSettings({ profile, userId, caps, patchProfile, r
       <button className="settings-item" onClick={() => { setView('data'); setMessage(null) }}>
         <FileText size={17}/><span><b>Data &amp; Algorithm</b><small>Personalization, training data consent &amp; reports</small></span>
       </button>
+      {androidVersion && (
+        <button className="settings-item" disabled={checkingUpdate} onClick={() => void runManualUpdateCheck()}>
+          {checkingUpdate ? <Loader2 size={17} className="spinner-ic"/> : <Download size={17}/>}
+          <span>
+            <b>App updates</b>
+            <small>
+              {checkingUpdate
+                ? 'Checking for latest release…'
+                : `Installed v${androidVersion.versionName || androidVersion.versionCode} (Build ${androidVersion.versionCode}) — tap to check`}
+            </small>
+          </span>
+        </button>
+      )}
       <button className="settings-item danger" onClick={onSignOut}>
         <LogOut size={17}/><span><b>Sign out</b><small>End this session on CAMPUS</small></span>
       </button>

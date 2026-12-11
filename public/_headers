@@ -15,6 +15,9 @@
 /sw.js
   Cache-Control: no-cache
 
+/android-version.json
+  Cache-Control: no-cache
+
 /manifest.webmanifest
   Cache-Control: public, max-age=3600
 

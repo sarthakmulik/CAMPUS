@@ -84,6 +84,7 @@ public class MainActivity extends BridgeActivity {
     private CampusMotionBridge motionBridge = null;
     private CampusGpsBridge gpsBridge = null;
     private CampusVideoCacheManager videoCacheManager = null;
+    private CampusUpdateBridge updateBridge = null;
 
     /** Called by background ReplyReceiver when a reply/reaction lands so any live WebView refreshes cleanly. */
     public static void notifyWebChatUpdated(final String chatId) {
@@ -131,6 +132,8 @@ public class MainActivity extends BridgeActivity {
             web.addJavascriptInterface(gpsBridge, "CampusGpsBridge");
             videoCacheManager = new CampusVideoCacheManager(getApplicationContext());
             web.addJavascriptInterface(new CampusVideoCacheBridge(videoCacheManager), "CampusVideoCache");
+            updateBridge = new CampusUpdateBridge(this, web);
+            web.addJavascriptInterface(updateBridge, "CampusUpdateBridge");
             bridge.setWebViewClient(new BridgeWebViewClient(bridge) {
                 @Override
                 public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
@@ -980,6 +983,7 @@ public class MainActivity extends BridgeActivity {
         CampusMessagingService.setAppVisible(true);
         if (motionBridge != null) motionBridge.resumeIfNeeded();
         if (gpsBridge != null) gpsBridge.resumeIfNeeded();
+        if (updateBridge != null) updateBridge.onResume();
     }
 
     @Override
@@ -1016,6 +1020,10 @@ public class MainActivity extends BridgeActivity {
         if (videoCacheManager != null) {
             videoCacheManager.shutdown();
             videoCacheManager = null;
+        }
+        if (updateBridge != null) {
+            updateBridge.shutdown();
+            updateBridge = null;
         }
         CampusLocationForegroundService.stopForMatch(this);
         if (decorView != null && insetsLayoutListener != null) {

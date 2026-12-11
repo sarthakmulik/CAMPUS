@@ -7713,3 +7713,180 @@ html.native-app .chats-sticky-chrome > .chats-filters {
     transition: none;
   }
 }
+
+/* ============================================================================
+   ANDROID IN-APP SELF-UPDATER MODAL
+   ========================================================================== */
+
+.update-overlay {
+  z-index: 95;
+}
+
+.update-sheet {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-bottom: calc(18px + var(--safe-inset-bottom));
+}
+
+.update-head-copy h2 {
+  margin: 2px 0 0;
+  font-size: 18px;
+  line-height: 1.25;
+}
+
+.update-version-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.update-pill {
+  font-size: 12px;
+  font-weight: 700;
+  padding: 4px 10px;
+  border-radius: 999px;
+}
+
+.update-pill.current {
+  background: var(--soft);
+  color: var(--ink-secondary);
+  border: 1px solid var(--line);
+}
+
+.update-pill.next {
+  background: var(--brand-soft);
+  color: var(--brand-ink);
+  border: 1px solid var(--brand-line);
+}
+
+.update-arrow {
+  color: var(--ink-secondary);
+  font-size: 12px;
+}
+
+.update-size {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.update-verified-chip {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--good);
+  background: var(--good-bg);
+  border: 1px solid var(--good-line);
+  padding: 3px 8px;
+  border-radius: 999px;
+}
+
+.update-notes-box {
+  background: var(--soft);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 11px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.update-notes-box b {
+  font-size: 12.5px;
+  color: var(--ink-strong);
+}
+
+.update-notes {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--ink);
+}
+
+.update-progress-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.update-progress-track {
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--soft);
+  overflow: hidden;
+  border: 1px solid var(--line);
+}
+
+.update-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--brand), var(--pink));
+  transition: width 140ms ease-out;
+}
+
+.update-progress-fill.indeterminate {
+  animation: pulse 1.2s ease-in-out infinite;
+}
+
+.update-progress-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.update-alert {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.update-alert svg {
+  flex: none;
+  margin-top: 2px;
+}
+
+.update-alert.warn {
+  background: var(--warn-bg);
+  color: var(--ink-strong);
+  border: 1px solid var(--warn-line);
+}
+
+.update-alert.err {
+  background: var(--danger-bg);
+  color: var(--danger);
+  border: 1px solid var(--danger-line);
+}
+
+.update-actions {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.update-actions > button,
+.update-actions > .update-browser-link {
+  flex: 1;
+  min-width: 130px;
+  min-height: 44px;
+  justify-content: center;
+  text-decoration: none;
+}

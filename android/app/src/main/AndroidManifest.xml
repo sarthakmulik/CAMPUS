@@ -87,6 +87,8 @@
     <!-- Android 13+ runtime notification permission — requested only when the
          user enables push in Notification settings. -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- In-app self-updater via signed GitHub Releases (Android 8+). -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!-- CAMPUS Games (Real-World Manhunt): GPS coordinates requested only when
          the player joins or hosts a location match and grants consent. -->
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />

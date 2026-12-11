@@ -50,6 +50,13 @@ import ReportDialog, { type ReportTarget } from './components/ReportDialog'
 import ShareContentSheet, { type ShareTarget } from './components/chat/ShareContentSheet'
 import ChatCameraModal from './components/chat/ChatCameraModal'
 import ConsentModal from './components/ConsentModal'
+import UpdateModal from './components/UpdateModal'
+import {
+  checkForAndroidUpdate,
+  isAndroidUpdaterSupported,
+  type AndroidUpdateManifest,
+  type InstalledAndroidVersion,
+} from './platform/appUpdater'
 import { extractPostFeatures } from './lib/algorithm/features'
 import { rankForYouFeed } from './lib/algorithm/ranker'
 import { loadUserModel, peekUserModel } from './lib/algorithm/userModel'
@@ -553,6 +560,45 @@ function CAMPUSApp() {
   const [notice, setNotice] = useState('')
   const [authMode, setAuthMode] = useState<AuthMode | null>(null)
   const [reportTarget, setReportTarget] = useState<ReportTarget | null>(null)
+  const [updateOffer, setUpdateOffer] = useState<{
+    installed: InstalledAndroidVersion
+    manifest: AndroidUpdateManifest
+    mandatory: boolean
+  } | null>(null)
+
+  useEffect(() => {
+    const onShowOffer = (ev: Event) => {
+      const d = (ev as CustomEvent<{
+        installed?: InstalledAndroidVersion
+        manifest?: AndroidUpdateManifest
+        mandatory?: boolean
+      }>).detail
+      if (d?.installed && d?.manifest) {
+        setUpdateOffer({ installed: d.installed, manifest: d.manifest, mandatory: Boolean(d.mandatory) })
+      }
+    }
+    window.addEventListener('campus:show-update-offer', onShowOffer)
+    return () => window.removeEventListener('campus:show-update-offer', onShowOffer)
+  }, [])
+
+  useEffect(() => {
+    if (!isAndroidUpdaterSupported()) return
+    let alive = true
+    const runCheck = () => {
+      void checkForAndroidUpdate().then(res => {
+        if (alive && res.available) {
+          setUpdateOffer({ installed: res.installed, manifest: res.manifest, mandatory: res.mandatory })
+        }
+      })
+    }
+    const timer = window.setTimeout(runCheck, 3200)
+    const offResume = onAppResume(runCheck)
+    return () => {
+      alive = false
+      window.clearTimeout(timer)
+      offResume()
+    }
+  }, [])
   const [pendingNav, setPendingNav] = useState<string | null>(null)
   const imagesInputRef = useRef<HTMLInputElement>(null)
   const videoInputRef = useRef<HTMLInputElement>(null)
@@ -3498,6 +3544,14 @@ function CAMPUSApp() {
             )
           }}
           onClose={() => setConsentModalOpen(false)}
+        />
+      )}
+      {updateOffer && (
+        <UpdateModal
+          installed={updateOffer.installed}
+          manifest={updateOffer.manifest}
+          mandatory={updateOffer.mandatory}
+          onDismiss={() => setUpdateOffer(null)}
         />
       )}
     </>

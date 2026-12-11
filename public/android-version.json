@@ -1,0 +1,14 @@
+{
+  "versionCode": 36,
+  "versionName": "1.0.35",
+  "minSupportedVersionCode": 33,
+  "apkUrl": "https://github.com/sarthakmulik/CAMPUS/releases/latest/download/CAMPUS.apk",
+  "sha256": "f25041e4208c6d993c41ccd3d901c9c4c06a02df969336c876dfd48afcca9a2b",
+  "sizeBytes": 10302651,
+  "publishedAt": "2026-12-11T20:54:26.924Z",
+  "notes": [
+    "In-app Android self-updater with SHA-256 verification and progress indicator",
+    "120Hz Android display mode unlock and smoother scroll physics",
+    "My College editorial feed redesign, collapsed expired poll verdicts, and pinned Chats searchbar"
+  ]
+}
