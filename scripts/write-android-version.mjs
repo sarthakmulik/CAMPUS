@@ -46,7 +46,7 @@ if (fs.existsSync(otaZipPath)) {
   const otaSha = crypto.createHash('sha256').update(otaBuf).digest('hex')
   const bundleCode = Number(flags['bundle-code'] ?? versionCode)
   const bundleVersion = (flags['bundle-version'] ?? versionName).trim()
-  const minNativeVersionCode = Number(flags['min-native'] ?? 37)
+  const minNativeVersionCode = Number(flags['min-native'] ?? 38)
   ota = {
     bundleCode,
     bundleVersion,

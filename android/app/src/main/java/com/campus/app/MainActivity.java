@@ -109,6 +109,7 @@ public class MainActivity extends BridgeActivity {
     protected void onCreate(Bundle savedInstanceState) {
         CampusUpdateBridge.prepareOtaBeforeBoot(this);
         registerPlugin(CampusCameraPlugin.class);
+        registerPlugin(CampusUpdaterPlugin.class);
         super.onCreate(savedInstanceState);
         Bridge bridge = getBridge();
         if (bridge != null) {
@@ -133,8 +134,7 @@ public class MainActivity extends BridgeActivity {
             web.addJavascriptInterface(gpsBridge, "CampusGpsBridge");
             videoCacheManager = new CampusVideoCacheManager(getApplicationContext());
             web.addJavascriptInterface(new CampusVideoCacheBridge(videoCacheManager), "CampusVideoCache");
-            updateBridge = new CampusUpdateBridge(this, web);
-            web.addJavascriptInterface(updateBridge, "CampusUpdateBridge");
+            updateBridge = CampusUpdateBridge.attach(this, web);
             bridge.setWebViewClient(new BridgeWebViewClient(bridge) {
                 @Override
                 public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {

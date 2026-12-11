@@ -1,3 +1,5 @@
+import { Capacitor, registerPlugin } from '@capacitor/core'
+import { App as CapApp } from '@capacitor/app'
 import { isNativeApp } from './platform'
 
 export type AndroidOtaBundle = {
@@ -32,6 +34,7 @@ export type InstalledAndroidVersion = {
   stagedOtaBundleCode?: number
   stagedOtaBundleVersion?: string
   quarantinedOtaBundleCode?: number
+  hasNativeInstaller?: boolean
 }
 
 export type UpdateDownloadStatus =
@@ -69,6 +72,19 @@ type CampusUpdateBridgeApi = {
   openInstallPermissionSettings?: () => void
 }
 
+type CampusUpdaterPluginApi = {
+  getAppVersionInfo: () => Promise<Record<string, unknown>>
+  checkRemoteManifest: (opts: { urlsJson: string; requestId: string }) => Promise<void>
+  downloadAndInstall: (opts: { apkUrl: string; expectedSha256: string; targetVersionCode: number }) => Promise<void>
+  downloadAndApplyOta: (opts: { otaUrl: string; expectedSha256: string; targetBundleCode: number; targetBundleVersion: string }) => Promise<void>
+  confirmOtaBootHealthy: () => Promise<void>
+  reloadIntoLatestBundle: () => Promise<void>
+  cancelDownload: () => Promise<void>
+  openInstallPermissionSettings: () => Promise<void>
+}
+
+const CampusUpdaterPlugin = registerPlugin<CampusUpdaterPluginApi>('CampusUpdater')
+
 const RELEASE_MANIFEST_URL = 'https://github.com/sarthakmulik/CAMPUS/releases/latest/download/android-version.json'
 const RAW_MANIFEST_URL = 'https://raw.githubusercontent.com/sarthakmulik/CAMPUS/main/public/android-version.json'
 
@@ -84,13 +100,26 @@ function getBridge(): CampusUpdateBridgeApi | null {
   return b && typeof b.getAppVersionInfo === 'function' ? b : null
 }
 
+function hasCapacitorUpdaterPlugin(): boolean {
+  try {
+    return Capacitor.isNativePlatform() && Capacitor.isPluginAvailable('CampusUpdater')
+  } catch {
+    return false
+  }
+}
+
 export function isAndroidUpdaterSupported(): boolean {
-  return Boolean(isNativeApp && getBridge())
+  return Boolean(isNativeApp && (getBridge() || hasCapacitorUpdaterPlugin() || Capacitor.getPlatform() === 'android'))
 }
 
 export function confirmAndroidOtaBootHealthy(): void {
   try {
-    getBridge()?.confirmOtaBootHealthy?.()
+    const bridge = getBridge()
+    if (bridge?.confirmOtaBootHealthy) {
+      bridge.confirmOtaBootHealthy()
+    } else if (hasCapacitorUpdaterPlugin()) {
+      void CampusUpdaterPlugin.confirmOtaBootHealthy()
+    }
   } catch {
     /* ignore */
   }
@@ -98,32 +127,84 @@ export function confirmAndroidOtaBootHealthy(): void {
 
 export function reloadAndroidIntoLatestBundle(): boolean {
   const bridge = getBridge()
-  if (!bridge?.reloadIntoLatestBundle) return false
-  bridge.reloadIntoLatestBundle()
-  return true
+  if (bridge?.reloadIntoLatestBundle) {
+    bridge.reloadIntoLatestBundle()
+    return true
+  }
+  if (hasCapacitorUpdaterPlugin()) {
+    void CampusUpdaterPlugin.reloadIntoLatestBundle()
+    return true
+  }
+  return false
+}
+
+function normalizeVersionPayload(parsed: Partial<Record<string, unknown>>, hasNativeInstaller: boolean): InstalledAndroidVersion | null {
+  const versionCode = Number(parsed.versionCode ?? 0)
+  if (!Number.isFinite(versionCode) || versionCode <= 0) return null
+  return {
+    versionCode,
+    versionName: typeof parsed.versionName === 'string' ? parsed.versionName : '',
+    packageName: typeof parsed.packageName === 'string' ? parsed.packageName : 'com.campus.app',
+    canRequestPackageInstalls: Boolean(parsed.canRequestPackageInstalls),
+    sdkInt: typeof parsed.sdkInt === 'number' ? parsed.sdkInt : 0,
+    runningOtaBundleCode: Number(parsed.runningOtaBundleCode ?? 0) || 0,
+    runningOtaBundleVersion: typeof parsed.runningOtaBundleVersion === 'string' ? parsed.runningOtaBundleVersion : '',
+    stagedOtaBundleCode: Number(parsed.stagedOtaBundleCode ?? 0) || 0,
+    stagedOtaBundleVersion: typeof parsed.stagedOtaBundleVersion === 'string' ? parsed.stagedOtaBundleVersion : '',
+    quarantinedOtaBundleCode: Number(parsed.quarantinedOtaBundleCode ?? 0) || 0,
+    hasNativeInstaller,
+  }
 }
 
 export function getInstalledAndroidVersion(): InstalledAndroidVersion | null {
   const bridge = getBridge()
   if (!bridge?.getAppVersionInfo) return null
   try {
-    const parsed = JSON.parse(bridge.getAppVersionInfo()) as Partial<InstalledAndroidVersion>
-    if (typeof parsed.versionCode !== 'number' || parsed.versionCode <= 0) return null
-    return {
-      versionCode: parsed.versionCode,
-      versionName: typeof parsed.versionName === 'string' ? parsed.versionName : '',
-      packageName: typeof parsed.packageName === 'string' ? parsed.packageName : 'com.campus.app',
-      canRequestPackageInstalls: Boolean(parsed.canRequestPackageInstalls),
-      sdkInt: typeof parsed.sdkInt === 'number' ? parsed.sdkInt : 0,
-      runningOtaBundleCode: Number(parsed.runningOtaBundleCode ?? 0) || 0,
-      runningOtaBundleVersion: typeof parsed.runningOtaBundleVersion === 'string' ? parsed.runningOtaBundleVersion : '',
-      stagedOtaBundleCode: Number(parsed.stagedOtaBundleCode ?? 0) || 0,
-      stagedOtaBundleVersion: typeof parsed.stagedOtaBundleVersion === 'string' ? parsed.stagedOtaBundleVersion : '',
-      quarantinedOtaBundleCode: Number(parsed.quarantinedOtaBundleCode ?? 0) || 0,
-    }
+    const parsed = JSON.parse(bridge.getAppVersionInfo()) as Partial<Record<string, unknown>>
+    return normalizeVersionPayload(parsed, true)
   } catch {
     return null
   }
+}
+
+/**
+ * Resolves installed version across 3 tiers so race conditions never hide updates:
+ * 1) Synchronous window.CampusUpdateBridge
+ * 2) Capacitor @CapacitorPlugin CampusUpdater (injected pre-loadUrl)
+ * 3) @capacitor/app App.getInfo() fallback (versionCode + versionName)
+ */
+export async function resolveInstalledAndroidVersion(): Promise<InstalledAndroidVersion | null> {
+  const sync = getInstalledAndroidVersion()
+  if (sync) return sync
+  if (!isNativeApp) return null
+
+  if (hasCapacitorUpdaterPlugin()) {
+    try {
+      const data = await CampusUpdaterPlugin.getAppVersionInfo()
+      const normalized = normalizeVersionPayload(data, true)
+      if (normalized) return normalized
+    } catch {
+      /* fall through to App.getInfo */
+    }
+  }
+
+  try {
+    const info = await CapApp.getInfo()
+    const buildNum = Number(info.build)
+    if (Number.isFinite(buildNum) && buildNum > 0) {
+      return {
+        versionCode: buildNum,
+        versionName: info.version || '',
+        packageName: info.id || 'com.campus.app',
+        canRequestPackageInstalls: false,
+        sdkInt: 0,
+        hasNativeInstaller: false,
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+  return null
 }
 
 export function isTrustedApkDownloadUrl(rawUrl: string): boolean {
@@ -230,7 +311,6 @@ export function decideAndroidUpdateAction(
   const effectiveCode = Math.max(runningCode, stagedCode)
   const ota = manifest.ota
 
-  // Can this release be satisfied silently by an OTA bundle?
   const otaCompatibleWithNative = Boolean(
     ota
     && installed.versionCode >= ota.minNativeVersionCode
@@ -258,7 +338,6 @@ export function decideAndroidUpdateAction(
     return { kind: 'none' }
   }
 
-  // Otherwise check Layer A native APK upgrade requirement
   if (manifest.versionCode > installed.versionCode) {
     const mandatory = Boolean(
       manifest.minSupportedVersionCode && installed.versionCode < manifest.minSupportedVersionCode,
@@ -266,7 +345,6 @@ export function decideAndroidUpdateAction(
     return { kind: 'apk', mandatory }
   }
 
-  // Also notice if a staged OTA exists locally ahead of current running session
   if (stagedCode > runningCode) {
     return {
       kind: 'ota_ready',
@@ -303,7 +381,6 @@ export function snoozeAndroidUpdate(versionCode: number): void {
 function shouldSkipAutomaticCheck(force: boolean): boolean {
   if (force) return false
   try {
-    // Allow every fresh app launch (cold WebView session) to check once immediately.
     if (typeof window.sessionStorage !== 'undefined' && !window.sessionStorage.getItem(KEY_BOOT_CHECKED)) {
       window.sessionStorage.setItem(KEY_BOOT_CHECKED, '1')
       return false
@@ -325,7 +402,9 @@ function markCheckedNow(): void {
 
 async function fetchManifestViaNative(urls: string[]): Promise<AndroidUpdateManifest | null> {
   const bridge = getBridge()
-  if (!bridge?.checkRemoteManifest) return null
+  const usePlugin = !bridge?.checkRemoteManifest && hasCapacitorUpdaterPlugin()
+  if (!bridge?.checkRemoteManifest && !usePlugin) return null
+
   const requestId = `upd_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
   return await new Promise<AndroidUpdateManifest | null>(resolve => {
     let settled = false
@@ -348,7 +427,12 @@ async function fetchManifestViaNative(urls: string[]): Promise<AndroidUpdateMani
     const timer = window.setTimeout(() => done(null), 12000)
     window.addEventListener('campus:app-update', onEvent)
     try {
-      bridge.checkRemoteManifest!(JSON.stringify(urls), requestId)
+      const urlsJson = JSON.stringify(urls)
+      if (bridge?.checkRemoteManifest) {
+        bridge.checkRemoteManifest(urlsJson, requestId)
+      } else {
+        void CampusUpdaterPlugin.checkRemoteManifest({ urlsJson, requestId }).catch(() => done(null))
+      }
     } catch {
       done(null)
     }
@@ -373,12 +457,29 @@ async function fetchManifestViaWeb(): Promise<AndroidUpdateManifest | null> {
   }
 }
 
+/** Fetches the latest manifest directly (useful in web/PWA browser settings view). */
+export async function fetchLatestReleaseManifest(): Promise<AndroidUpdateManifest | null> {
+  const native = await fetchManifestViaNative([RELEASE_MANIFEST_URL, RAW_MANIFEST_URL])
+  if (native) return native
+  return await fetchManifestViaWeb()
+}
+
 async function triggerSilentOta(ota: AndroidOtaBundle, awaitCompletion: boolean): Promise<'ready' | 'updating' | 'error'> {
   const bridge = getBridge()
-  if (!bridge?.downloadAndApplyOta) return 'error'
+  const usePlugin = !bridge?.downloadAndApplyOta && hasCapacitorUpdaterPlugin()
+  if (!bridge?.downloadAndApplyOta && !usePlugin) return 'error'
 
   if (!awaitCompletion) {
-    bridge.downloadAndApplyOta(ota.url, ota.sha256, ota.bundleCode, ota.bundleVersion)
+    if (bridge?.downloadAndApplyOta) {
+      bridge.downloadAndApplyOta(ota.url, ota.sha256, ota.bundleCode, ota.bundleVersion)
+    } else {
+      void CampusUpdaterPlugin.downloadAndApplyOta({
+        otaUrl: ota.url,
+        expectedSha256: ota.sha256,
+        targetBundleCode: ota.bundleCode,
+        targetBundleVersion: ota.bundleVersion,
+      })
+    }
     return 'updating'
   }
 
@@ -402,7 +503,16 @@ async function triggerSilentOta(ota: AndroidOtaBundle, awaitCompletion: boolean)
     const timer = window.setTimeout(() => done('updating'), 25000)
     window.addEventListener('campus:app-update', onEvent)
     try {
-      bridge.downloadAndApplyOta!(ota.url, ota.sha256, ota.bundleCode, ota.bundleVersion)
+      if (bridge?.downloadAndApplyOta) {
+        bridge.downloadAndApplyOta(ota.url, ota.sha256, ota.bundleCode, ota.bundleVersion)
+      } else {
+        void CampusUpdaterPlugin.downloadAndApplyOta({
+          otaUrl: ota.url,
+          expectedSha256: ota.sha256,
+          targetBundleCode: ota.bundleCode,
+          targetBundleVersion: ota.bundleVersion,
+        }).catch(() => done('error'))
+      }
     } catch {
       done('error')
     }
@@ -420,7 +530,7 @@ export type UpdateCheckOutcome =
 
 export async function checkForAndroidUpdate(options?: { force?: boolean }): Promise<UpdateCheckOutcome> {
   const force = Boolean(options?.force)
-  const installed = getInstalledAndroidVersion()
+  const installed = await resolveInstalledAndroidVersion()
   if (!isNativeApp || !installed) {
     return { available: false, reason: 'unsupported' }
   }
@@ -428,11 +538,7 @@ export async function checkForAndroidUpdate(options?: { force?: boolean }): Prom
     return { available: false, reason: 'throttled', installed }
   }
 
-  const urls = [RELEASE_MANIFEST_URL, RAW_MANIFEST_URL]
-  let manifest = await fetchManifestViaNative(urls)
-  if (!manifest) {
-    manifest = await fetchManifestViaWeb()
-  }
+  const manifest = await fetchLatestReleaseManifest()
   if (!manifest) {
     return { available: false, reason: 'unavailable', installed }
   }
@@ -459,7 +565,6 @@ export async function checkForAndroidUpdate(options?: { force?: boolean }): Prom
         otaVersion: decision.ota.bundleVersion,
       }
     }
-    // If silent OTA failed and a native APK update exists, fall through only when APK itself is newer
     if (manifest.versionCode <= installed.versionCode) {
       return { available: false, reason: 'unavailable', installed }
     }
@@ -494,17 +599,37 @@ export async function checkForAndroidUpdate(options?: { force?: boolean }): Prom
 
 export function startAndroidUpdate(manifest: AndroidUpdateManifest): boolean {
   const bridge = getBridge()
-  if (!bridge?.downloadAndInstall) return false
-  bridge.downloadAndInstall(manifest.apkUrl, manifest.sha256, manifest.versionCode)
-  return true
+  if (bridge?.downloadAndInstall) {
+    bridge.downloadAndInstall(manifest.apkUrl, manifest.sha256, manifest.versionCode)
+    return true
+  }
+  if (hasCapacitorUpdaterPlugin()) {
+    void CampusUpdaterPlugin.downloadAndInstall({
+      apkUrl: manifest.apkUrl,
+      expectedSha256: manifest.sha256,
+      targetVersionCode: manifest.versionCode,
+    })
+    return true
+  }
+  return false
 }
 
 export function cancelAndroidUpdate(): void {
-  getBridge()?.cancelDownload?.()
+  const bridge = getBridge()
+  if (bridge?.cancelDownload) {
+    bridge.cancelDownload()
+  } else if (hasCapacitorUpdaterPlugin()) {
+    void CampusUpdaterPlugin.cancelDownload()
+  }
 }
 
 export function openInstallPermissionSettings(): void {
-  getBridge()?.openInstallPermissionSettings?.()
+  const bridge = getBridge()
+  if (bridge?.openInstallPermissionSettings) {
+    bridge.openInstallPermissionSettings()
+  } else if (hasCapacitorUpdaterPlugin()) {
+    void CampusUpdaterPlugin.openInstallPermissionSettings()
+  }
 }
 
 export function subscribeAndroidUpdateProgress(cb: (ev: UpdateProgressEvent) => void): () => void {

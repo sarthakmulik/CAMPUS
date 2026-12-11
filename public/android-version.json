@@ -1,19 +1,19 @@
 {
-  "versionCode": 37,
-  "versionName": "1.0.36",
+  "versionCode": 38,
+  "versionName": "1.0.37",
   "minSupportedVersionCode": 33,
   "apkUrl": "https://github.com/sarthakmulik/CAMPUS/releases/latest/download/CAMPUS.apk",
-  "sha256": "6d77794c0b299a71984daa8376ca47d454fe7a6a386dc12c9dba3fb27b851b08",
-  "sizeBytes": 10304359,
+  "sha256": "3e1d26de7b26a9a86ccd34b1114beda1e688eb76725bbe9eeaa1a7f354830929",
+  "sizeBytes": 10304943,
   "ota": {
-    "bundleCode": 37,
-    "bundleVersion": "1.0.36",
-    "minNativeVersionCode": 37,
+    "bundleCode": 38,
+    "bundleVersion": "1.0.37",
+    "minNativeVersionCode": 38,
     "url": "https://github.com/sarthakmulik/CAMPUS/releases/latest/download/campus-web-bundle.zip",
-    "sha256": "b8dbf21f81eca53a36456d412affbf0388f302669923a67d1b5ed8a1f686708a",
-    "sizeBytes": 1637698
+    "sha256": "ba6b9b1e63575fa0889b91e756094689b28071d44ef58fd933eefe89f13525b7",
+    "sizeBytes": 1638153
   },
-  "publishedAt": "2026-12-11T21:16:48.751Z",
+  "publishedAt": "2026-12-11T21:33:50.929Z",
   "notes": [
     "Silent background OTA web updates so new features & fixes arrive automatically.",
     "In-app Android self-updater with SHA-256 verification and 2-strike rollback safety.",

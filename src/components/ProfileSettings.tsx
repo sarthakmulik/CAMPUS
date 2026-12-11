@@ -6,11 +6,15 @@ import {
 import * as db from '../lib/db'
 import {
   checkForAndroidUpdate,
+  fetchLatestReleaseManifest,
   getInstalledAndroidVersion,
-  isAndroidUpdaterSupported,
   reloadAndroidIntoLatestBundle,
+  resolveInstalledAndroidVersion,
   subscribeAndroidOtaEvents,
+  type AndroidUpdateManifest,
+  type InstalledAndroidVersion,
 } from '../platform/appUpdater'
+import { isNativeApp } from '../platform/platform'
 import { isHybridMediaEnabled } from '../services/mediaUploadService'
 import type { Caps, Profile as DbProfile, RelationRow, ReportRow, UsernameCheck } from '../lib/db'
 import type { BlockedRow } from '../lib/db'
@@ -36,8 +40,17 @@ export default function ProfileSettings({ profile, userId, caps, patchProfile, r
   const [busy, setBusy] = useState(false)
   const [checkingUpdate, setCheckingUpdate] = useState(false)
   const [otaReadyVersion, setOtaReadyVersion] = useState<string | null>(null)
+  const [latestWebManifest, setLatestWebManifest] = useState<AndroidUpdateManifest | null>(null)
   const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null)
-  const androidVersion = isAndroidUpdaterSupported() ? getInstalledAndroidVersion() : null
+  const [androidVersion, setAndroidVersion] = useState<InstalledAndroidVersion | null>(() => getInstalledAndroidVersion())
+
+  useEffect(() => {
+    let alive = true
+    void resolveInstalledAndroidVersion().then(info => {
+      if (alive && info) setAndroidVersion(info)
+    })
+    return () => { alive = false }
+  }, [])
 
   useEffect(() => {
     if (!androidVersion) return
@@ -56,6 +69,7 @@ export default function ProfileSettings({ profile, userId, caps, patchProfile, r
     if (checkingUpdate) return
     setCheckingUpdate(true)
     setMessage(null)
+    setLatestWebManifest(null)
     try {
       const outcome = await checkForAndroidUpdate({ force: true })
       if (outcome.available) {
@@ -68,6 +82,16 @@ export default function ProfileSettings({ profile, userId, caps, patchProfile, r
       } else if (outcome.reason === 'up_to_date') {
         const runningLabel = outcome.installed?.runningOtaBundleVersion || outcome.installed?.versionName || outcome.installed?.versionCode
         note(true, `You are on the latest version (v${runningLabel}).`)
+      } else if (outcome.reason === 'unsupported') {
+        const webManifest = await fetchLatestReleaseManifest()
+        if (webManifest) {
+          setLatestWebManifest(webManifest)
+          note(true, isNativeApp
+            ? `Latest Android release is v${webManifest.versionName} (Build ${webManifest.versionCode}) — tap below to download.`
+            : `You are using CAMPUS Web. Latest Android APK is v${webManifest.versionName}.`)
+        } else {
+          note(false, 'Could not reach update server — check your connection and try again.')
+        }
       } else if (outcome.reason === 'unavailable') {
         note(false, 'Could not reach update server — check your connection and try again.')
       }
@@ -442,29 +466,40 @@ export default function ProfileSettings({ profile, userId, caps, patchProfile, r
       <button className="settings-item" onClick={() => { setView('data'); setMessage(null) }}>
         <FileText size={17}/><span><b>Data &amp; Algorithm</b><small>Personalization, training data consent &amp; reports</small></span>
       </button>
-      {androidVersion && (
-        <>
-          <button className="settings-item" disabled={checkingUpdate} onClick={() => void runManualUpdateCheck()}>
-            {checkingUpdate ? <Loader2 size={17} className="spinner-ic"/> : <Download size={17}/>}
-            <span>
-              <b>App updates</b>
-              <small>
-                {checkingUpdate
-                  ? 'Checking for latest release…'
-                  : `Installed v${androidVersion.versionName || androidVersion.versionCode}${androidVersion.runningOtaBundleVersion ? ` · Live ${androidVersion.runningOtaBundleVersion}` : ` (Build ${androidVersion.versionCode})`} — tap to check`}
-              </small>
-            </span>
-          </button>
-          {otaReadyVersion && (
-            <button className="settings-item" onClick={() => reloadAndroidIntoLatestBundle()}>
-              <Sparkles size={17}/>
-              <span>
-                <b>Restart to apply {otaReadyVersion}</b>
-                <small>Already downloaded silently — tap to switch right now</small>
-              </span>
-            </button>
-          )}
-        </>
+      <button className="settings-item" disabled={checkingUpdate} onClick={() => void runManualUpdateCheck()}>
+        {checkingUpdate ? <Loader2 size={17} className="spinner-ic"/> : <Download size={17}/>}
+        <span>
+          <b>Check for updates</b>
+          <small>
+            {checkingUpdate
+              ? 'Checking for latest release…'
+              : androidVersion
+                ? `Installed v${androidVersion.versionName || androidVersion.versionCode}${androidVersion.runningOtaBundleVersion ? ` · Live ${androidVersion.runningOtaBundleVersion}` : ` (Build ${androidVersion.versionCode})`} · Tap to check`
+                : 'Check for the latest CAMPUS release & APK'}
+          </small>
+        </span>
+      </button>
+      {otaReadyVersion && (
+        <button className="settings-item" onClick={() => reloadAndroidIntoLatestBundle()}>
+          <Sparkles size={17}/>
+          <span>
+            <b>Restart to apply {otaReadyVersion}</b>
+            <small>Downloaded silently — tap to switch right now</small>
+          </span>
+        </button>
+      )}
+      {latestWebManifest && (
+        <button
+          type="button"
+          className="settings-item"
+          onClick={() => window.open(latestWebManifest.apkUrl, '_blank', 'noopener,noreferrer')}
+        >
+          <Download size={17}/>
+          <span>
+            <b>Download CAMPUS v{latestWebManifest.versionName}</b>
+            <small>Tap to download the signed Android APK from GitHub Releases</small>
+          </span>
+        </button>
       )}
       <button className="settings-item danger" onClick={onSignOut}>
         <LogOut size={17}/><span><b>Sign out</b><small>End this session on CAMPUS</small></span>

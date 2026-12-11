@@ -57,6 +57,8 @@ public final class CampusUpdateBridge {
     private static final String KEY_PENDING_BOOT_ATTEMPTS = "pending_boot_attempts";
     private static final String KEY_QUARANTINED_CODE = "quarantined_bundle_code";
 
+    private static volatile CampusUpdateBridge activeInstance = null;
+
     private final Activity activity;
     private final WebView webView;
     private final ExecutorService executor = Executors.newSingleThreadExecutor(r -> {
@@ -64,6 +66,24 @@ public final class CampusUpdateBridge {
         t.setDaemon(true);
         return t;
     });
+
+    /**
+     * Attaches (or reuses) CampusUpdateBridge on the given WebView idempotently.
+     * Safe to invoke both from CampusUpdaterPlugin.load() (pre-URL load) and MainActivity.onCreate().
+     */
+    public static synchronized CampusUpdateBridge attach(Activity activity, WebView webView) {
+        CampusUpdateBridge cur = activeInstance;
+        if (cur != null && cur.activity == activity && cur.webView == webView) {
+            return cur;
+        }
+        if (cur != null) {
+            cur.shutdown();
+        }
+        CampusUpdateBridge created = new CampusUpdateBridge(activity, webView);
+        webView.addJavascriptInterface(created, "CampusUpdateBridge");
+        activeInstance = created;
+        return created;
+    }
 
     private final AtomicBoolean activeDownload = new AtomicBoolean(false);
     private final AtomicBoolean activeOtaDownload = new AtomicBoolean(false);
@@ -492,6 +512,11 @@ public final class CampusUpdateBridge {
     }
 
     public void shutdown() {
+        synchronized (CampusUpdateBridge.class) {
+            if (activeInstance == this) {
+                activeInstance = null;
+            }
+        }
         cancelDownload();
         executor.shutdownNow();
     }

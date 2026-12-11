@@ -161,7 +161,8 @@ test('Native Android updater bridge (Layer A + Layer B OTA rollback) and UI wiri
     'utf8',
   )
   assert.match(mainActivity, /CampusUpdateBridge\.prepareOtaBeforeBoot\(this\)/)
-  assert.match(mainActivity, /addJavascriptInterface\(updateBridge,\s*"CampusUpdateBridge"\)/)
+  assert.match(mainActivity, /registerPlugin\(CampusUpdaterPlugin\.class\)/)
+  assert.match(mainActivity, /CampusUpdateBridge\.attach\(this,\s*web\)/)
 
   const appSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8')
   assert.match(appSrc, /confirmAndroidOtaBootHealthy/)
@@ -172,6 +173,7 @@ test('Native Android updater bridge (Layer A + Layer B OTA rollback) and UI wiri
     path.resolve(process.cwd(), 'src/components/ProfileSettings.tsx'),
     'utf8',
   )
-  assert.match(settingsSrc, /App updates/)
+  assert.match(settingsSrc, /Check for updates/)
+  assert.match(settingsSrc, /resolveInstalledAndroidVersion/)
   assert.match(settingsSrc, /reloadAndroidIntoLatestBundle/)
 })
