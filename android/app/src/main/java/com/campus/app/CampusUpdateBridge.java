@@ -1,7 +1,9 @@
 package com.campus.app;
 
 import android.app.Activity;
+import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.net.Uri;
@@ -27,15 +29,14 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
 
 /**
- * Native Android in-app updater bridge for direct signed GitHub Releases distribution.
- *
- * Security & reliability invariants:
- * - Enforces strict HTTPS + trusted host allowlist across initial URLs AND redirects.
- * - Requires a 64-char SHA-256 hex digest and verifies every downloaded APK before install.
- * - Loops cross-host HTTP redirects manually (HttpURLConnection won't cross github.com -> CDN).
- * - Handles Android 8+ REQUEST_INSTALL_PACKAGES permission seamlessly on onResume().
+ * Native Android updater bridge supporting:
+ * - Layer A: Signed GitHub Releases APK download, SHA-256 verification, and FileProvider install.
+ * - Layer B: Silent background Capacitor OTA web-bundle download, SHA-256 verification,
+ *            Zip-Slip-guarded extraction, CAP_SERVER_PATH switching, and 2-strike auto-rollback.
  */
 public final class CampusUpdateBridge {
 
@@ -45,6 +46,16 @@ public final class CampusUpdateBridge {
     private static final int READ_TIMEOUT_MS = 30000;
     private static final int MAX_REDIRECTS = 6;
     private static final int MAX_MANIFEST_BYTES = 128 * 1024;
+    private static final long MAX_OTA_UNCOMPRESSED_BYTES = 64L * 1024L * 1024L;
+    private static final int MAX_OTA_ZIP_ENTRIES = 2500;
+
+    private static final String OTA_PREFS = "campus_ota_state";
+    private static final String KEY_ACTIVE_CODE = "active_bundle_code";
+    private static final String KEY_ACTIVE_VERSION = "active_bundle_version";
+    private static final String KEY_ACTIVE_PATH = "active_bundle_path";
+    private static final String KEY_PENDING_VERIFY_CODE = "pending_verify_code";
+    private static final String KEY_PENDING_BOOT_ATTEMPTS = "pending_boot_attempts";
+    private static final String KEY_QUARANTINED_CODE = "quarantined_bundle_code";
 
     private final Activity activity;
     private final WebView webView;
@@ -55,24 +66,120 @@ public final class CampusUpdateBridge {
     });
 
     private final AtomicBoolean activeDownload = new AtomicBoolean(false);
+    private final AtomicBoolean activeOtaDownload = new AtomicBoolean(false);
     private final AtomicBoolean cancelled = new AtomicBoolean(false);
     private final AtomicLong generation = new AtomicLong(0);
+
+    private final long bootActiveBundleCode;
+    private final String bootActiveBundleVersion;
+    private final String bootActiveBundlePath;
 
     private volatile File pendingInstallFile = null;
     private volatile String pendingInstallSha = null;
     private volatile boolean awaitingPermissionReturn = false;
 
+    /**
+     * Must run in MainActivity.onCreate() BEFORE super.onCreate() so Capacitor's Bridge
+     * reads the validated (or rolled-back) CAP_SERVER_PATH on startup.
+     */
+    public static void prepareOtaBeforeBoot(Context context) {
+        if (context == null) return;
+        try {
+            long installedCode = readInstalledVersionCode(context);
+            SharedPreferences capPrefs = context.getSharedPreferences(
+                    com.getcapacitor.plugin.WebView.WEBVIEW_PREFS_NAME,
+                    Context.MODE_PRIVATE);
+            SharedPreferences otaPrefs = context.getSharedPreferences(OTA_PREFS, Context.MODE_PRIVATE);
+
+            String capPath = capPrefs.getString(com.getcapacitor.plugin.WebView.CAP_SERVER_PATH, "");
+            long activeCode = otaPrefs.getLong(KEY_ACTIVE_CODE, 0L);
+            String activePath = otaPrefs.getString(KEY_ACTIVE_PATH, "");
+            long pendingVerify = otaPrefs.getLong(KEY_PENDING_VERIFY_CODE, 0L);
+            int attempts = otaPrefs.getInt(KEY_PENDING_BOOT_ATTEMPTS, 0);
+
+            // If a newer native APK was installed (or active OTA isn't strictly newer), revert to built-in APK bundle.
+            if (activeCode > 0 && installedCode > 0 && activeCode <= installedCode) {
+                rollbackOtaPrefs(capPrefs, otaPrefs, 0L);
+                return;
+            }
+
+            if (capPath == null || capPath.isEmpty()) {
+                if (activeCode > 0 || pendingVerify > 0) {
+                    rollbackOtaPrefs(capPrefs, otaPrefs, 0L);
+                }
+                return;
+            }
+
+            File bundleDir = new File(capPath);
+            boolean dirOk = !activePath.isEmpty()
+                    && capPath.equals(activePath)
+                    && isValidOtaDir(bundleDir);
+
+            if (!dirOk) {
+                long badCode = pendingVerify > 0 ? pendingVerify : activeCode;
+                rollbackOtaPrefs(capPrefs, otaPrefs, badCode);
+                return;
+            }
+
+            if (pendingVerify > 0) {
+                if (attempts >= 2) {
+                    // Quarantine broken bundle so Bridge loads cleanly from built-in APK assets.
+                    rollbackOtaPrefs(capPrefs, otaPrefs, pendingVerify);
+                    return;
+                }
+                otaPrefs.edit().putInt(KEY_PENDING_BOOT_ATTEMPTS, attempts + 1).commit();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void rollbackOtaPrefs(SharedPreferences capPrefs, SharedPreferences otaPrefs, long quarantineCode) {
+        capPrefs.edit()
+                .putString(com.getcapacitor.plugin.WebView.CAP_SERVER_PATH, "")
+                .commit();
+        SharedPreferences.Editor ed = otaPrefs.edit()
+                .putLong(KEY_ACTIVE_CODE, 0L)
+                .putString(KEY_ACTIVE_VERSION, "")
+                .putString(KEY_ACTIVE_PATH, "")
+                .putLong(KEY_PENDING_VERIFY_CODE, 0L)
+                .putInt(KEY_PENDING_BOOT_ATTEMPTS, 0);
+        if (quarantineCode > 0) {
+            ed.putLong(KEY_QUARANTINED_CODE, quarantineCode);
+        }
+        ed.commit();
+    }
+
     public CampusUpdateBridge(Activity activity, WebView webView) {
         this.activity = activity;
         this.webView = webView;
-        cleanupStaleApks();
+
+        SharedPreferences capPrefs = activity.getSharedPreferences(
+                com.getcapacitor.plugin.WebView.WEBVIEW_PREFS_NAME,
+                Context.MODE_PRIVATE);
+        SharedPreferences otaPrefs = activity.getSharedPreferences(OTA_PREFS, Context.MODE_PRIVATE);
+        String capPath = capPrefs.getString(com.getcapacitor.plugin.WebView.CAP_SERVER_PATH, "");
+        long activeCode = otaPrefs.getLong(KEY_ACTIVE_CODE, 0L);
+        String activeVersion = otaPrefs.getString(KEY_ACTIVE_VERSION, "");
+        String activePath = otaPrefs.getString(KEY_ACTIVE_PATH, "");
+
+        if (capPath != null && !capPath.isEmpty() && capPath.equals(activePath) && activeCode > 0) {
+            this.bootActiveBundleCode = activeCode;
+            this.bootActiveBundleVersion = activeVersion != null ? activeVersion : "";
+            this.bootActiveBundlePath = activePath;
+        } else {
+            this.bootActiveBundleCode = 0L;
+            this.bootActiveBundleVersion = "";
+            this.bootActiveBundlePath = "";
+        }
+
+        cleanupStaleStorage();
     }
 
     @JavascriptInterface
     public String getAppVersionInfo() {
         JSONObject out = new JSONObject();
         try {
-            PackageInfo info = getCurrentPackageInfo();
+            PackageInfo info = getCurrentPackageInfo(activity);
             long code = 0;
             String name = "";
             if (info != null) {
@@ -81,11 +188,17 @@ public final class CampusUpdateBridge {
                         : info.versionCode;
                 name = info.versionName != null ? info.versionName : "";
             }
+            SharedPreferences otaPrefs = activity.getSharedPreferences(OTA_PREFS, Context.MODE_PRIVATE);
             out.put("versionCode", code);
             out.put("versionName", name);
             out.put("packageName", activity.getPackageName());
             out.put("canRequestPackageInstalls", canInstallPackages());
             out.put("sdkInt", Build.VERSION.SDK_INT);
+            out.put("runningOtaBundleCode", bootActiveBundleCode);
+            out.put("runningOtaBundleVersion", bootActiveBundleVersion);
+            out.put("stagedOtaBundleCode", otaPrefs.getLong(KEY_ACTIVE_CODE, 0L));
+            out.put("stagedOtaBundleVersion", otaPrefs.getString(KEY_ACTIVE_VERSION, ""));
+            out.put("quarantinedOtaBundleCode", otaPrefs.getLong(KEY_QUARANTINED_CODE, 0L));
         } catch (Throwable ignored) {}
         return out.toString();
     }
@@ -98,6 +211,28 @@ public final class CampusUpdateBridge {
         } catch (Throwable ignored) {
             return false;
         }
+    }
+
+    @JavascriptInterface
+    public void confirmOtaBootHealthy() {
+        try {
+            SharedPreferences otaPrefs = activity.getSharedPreferences(OTA_PREFS, Context.MODE_PRIVATE);
+            if (otaPrefs.getLong(KEY_PENDING_VERIFY_CODE, 0L) != 0L || otaPrefs.getInt(KEY_PENDING_BOOT_ATTEMPTS, 0) != 0) {
+                otaPrefs.edit()
+                        .putLong(KEY_PENDING_VERIFY_CODE, 0L)
+                        .putInt(KEY_PENDING_BOOT_ATTEMPTS, 0)
+                        .apply();
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    @JavascriptInterface
+    public void reloadIntoLatestBundle() {
+        activity.runOnUiThread(() -> {
+            try {
+                activity.recreate();
+            } catch (Throwable ignored) {}
+        });
     }
 
     /**
@@ -146,12 +281,12 @@ public final class CampusUpdateBridge {
 
     @JavascriptInterface
     public void downloadAndInstall(final String apkUrl, final String expectedSha256, final long targetVersionCode) {
-        final String cleanSha = expectedSha256 != null ? expectedSha256.trim().toLowerCase(Locale.US) : "";
-        if (!isTrustedApkUrl(apkUrl)) {
+        final String cleanSha = normalizeSha256(expectedSha256);
+        if (!isTrustedReleaseUrl(apkUrl)) {
             emitState("error", 0, 0, "Untrusted update download source.");
             return;
         }
-        if (!cleanSha.matches("^[0-9a-f]{64}$")) {
+        if (cleanSha == null) {
             emitState("error", 0, 0, "Missing update verification signature.");
             return;
         }
@@ -168,7 +303,6 @@ public final class CampusUpdateBridge {
         emitState("downloading", 0, 0, null);
 
         executor.execute(() -> {
-            HttpURLConnection conn = null;
             File updatesDir = new File(activity.getCacheDir(), "updates");
             File partFile = new File(updatesDir, "campus-update-" + targetVersionCode + ".apk.part");
             File finalFile = new File(updatesDir, "campus-update-" + targetVersionCode + ".apk");
@@ -186,57 +320,16 @@ public final class CampusUpdateBridge {
                         proceedToInstall(finalFile, cleanSha);
                         return;
                     }
-                    // Integrity mismatch on cached file -> discard
                     //noinspection ResultOfMethodCallIgnored
                     finalFile.delete();
                 }
 
-                // Clean previous incomplete partial files
                 if (partFile.exists()) {
                     //noinspection ResultOfMethodCallIgnored
                     partFile.delete();
                 }
 
-                conn = openFollowedConnection(apkUrl, false);
-                long totalBytes = conn.getContentLengthLong();
-                long downloaded = 0;
-                long lastEmitAt = 0;
-                int lastPct = -1;
-
-                MessageDigest digest = MessageDigest.getInstance("SHA-256");
-                byte[] buf = new byte[32 * 1024];
-
-                try (InputStream in = new BufferedInputStream(conn.getInputStream(), buf.length);
-                     FileOutputStream out = new FileOutputStream(partFile, false)) {
-                    int read;
-                    while ((read = in.read(buf)) != -1) {
-                        if (cancelled.get() || generation.get() != gen) {
-                            throw new InterruptedException("Update download cancelled.");
-                        }
-                        out.write(buf, 0, read);
-                        digest.update(buf, 0, read);
-                        downloaded += read;
-
-                        long now = System.currentTimeMillis();
-                        int pct = totalBytes > 0 ? (int) Math.min(100, (downloaded * 100L) / totalBytes) : -1;
-                        if (now - lastEmitAt >= 120 || (pct >= 0 && pct - lastPct >= 2) || (totalBytes > 0 && downloaded == totalBytes)) {
-                            lastEmitAt = now;
-                            lastPct = pct;
-                            emitState("downloading", downloaded, totalBytes, null);
-                        }
-                    }
-                    out.getFD().sync();
-                }
-
-                if (cancelled.get() || generation.get() != gen) {
-                    throw new InterruptedException("Update download cancelled.");
-                }
-
-                emitState("verifying", downloaded, totalBytes > 0 ? totalBytes : downloaded, null);
-                String actualSha = bytesToHex(digest.digest());
-                if (!constantTimeHexEquals(actualSha, cleanSha)) {
-                    throw new SecurityException("Downloaded APK checksum mismatch.");
-                }
+                streamVerifiedDownload(apkUrl, partFile, cleanSha, gen, true);
 
                 if (finalFile.exists()) {
                     //noinspection ResultOfMethodCallIgnored
@@ -259,8 +352,93 @@ public final class CampusUpdateBridge {
                 partFile.delete();
                 String msg = err.getMessage();
                 emitState("error", 0, 0, (msg != null && !msg.isEmpty()) ? msg : "Update download failed.");
+            }
+        });
+    }
+
+    /**
+     * Silently downloads a web bundle zip over HTTPS, verifies its SHA-256, extracts with
+     * Zip-Slip + size limits, and stages CAP_SERVER_PATH for the next launch.
+     */
+    @JavascriptInterface
+    public void downloadAndApplyOta(
+            final String otaUrl,
+            final String expectedSha256,
+            final long targetBundleCode,
+            final String targetBundleVersion
+    ) {
+        final String cleanSha = normalizeSha256(expectedSha256);
+        final String cleanVersion = targetBundleVersion != null ? targetBundleVersion.trim() : "";
+        if (!isTrustedReleaseUrl(otaUrl) || cleanSha == null || targetBundleCode <= 0) {
+            emitOtaEvent("error", targetBundleCode, cleanVersion, "Invalid silent update metadata.");
+            return;
+        }
+
+        SharedPreferences otaPrefs = activity.getSharedPreferences(OTA_PREFS, Context.MODE_PRIVATE);
+        long quarantined = otaPrefs.getLong(KEY_QUARANTINED_CODE, 0L);
+        long stagedCode = otaPrefs.getLong(KEY_ACTIVE_CODE, 0L);
+        if (targetBundleCode == quarantined) {
+            emitOtaEvent("skipped", targetBundleCode, cleanVersion, null);
+            return;
+        }
+        if (stagedCode >= targetBundleCode) {
+            emitOtaEvent("ready", stagedCode, otaPrefs.getString(KEY_ACTIVE_VERSION, cleanVersion), null);
+            return;
+        }
+        if (!activeOtaDownload.compareAndSet(false, true)) {
+            return;
+        }
+
+        executor.execute(() -> {
+            File otaRoot = new File(activity.getFilesDir(), "campus_ota");
+            File zipPart = new File(otaRoot, "bundle_" + targetBundleCode + ".zip.part");
+            File stagingDir = new File(otaRoot, "staging_" + targetBundleCode);
+            File finalDir = new File(otaRoot, "bundle_" + targetBundleCode);
+            try {
+                if (!otaRoot.exists() && !otaRoot.mkdirs()) {
+                    throw new IllegalStateException("Could not create OTA directory.");
+                }
+                if (zipPart.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    zipPart.delete();
+                }
+                deleteRecursive(stagingDir);
+
+                streamVerifiedDownload(otaUrl, zipPart, cleanSha, -1L, false);
+                extractZipSafely(zipPart, stagingDir);
+
+                if (!isValidOtaDir(stagingDir)) {
+                    throw new IllegalStateException("Extracted bundle missing index.html or assets.");
+                }
+
+                deleteRecursive(finalDir);
+                if (!stagingDir.renameTo(finalDir)) {
+                    throw new IllegalStateException("Could not promote extracted bundle.");
+                }
+
+                SharedPreferences capPrefs = activity.getSharedPreferences(
+                        com.getcapacitor.plugin.WebView.WEBVIEW_PREFS_NAME,
+                        Context.MODE_PRIVATE);
+                capPrefs.edit()
+                        .putString(com.getcapacitor.plugin.WebView.CAP_SERVER_PATH, finalDir.getAbsolutePath())
+                        .commit();
+                otaPrefs.edit()
+                        .putLong(KEY_ACTIVE_CODE, targetBundleCode)
+                        .putString(KEY_ACTIVE_VERSION, cleanVersion)
+                        .putString(KEY_ACTIVE_PATH, finalDir.getAbsolutePath())
+                        .putLong(KEY_PENDING_VERIFY_CODE, targetBundleCode)
+                        .putInt(KEY_PENDING_BOOT_ATTEMPTS, 0)
+                        .commit();
+
+                emitOtaEvent("ready", targetBundleCode, cleanVersion, null);
+            } catch (Throwable err) {
+                deleteRecursive(stagingDir);
+                String msg = err.getMessage();
+                emitOtaEvent("error", targetBundleCode, cleanVersion, (msg != null && !msg.isEmpty()) ? msg : "Silent update failed.");
             } finally {
-                if (conn != null) conn.disconnect();
+                //noinspection ResultOfMethodCallIgnored
+                zipPart.delete();
+                activeOtaDownload.set(false);
             }
         });
     }
@@ -318,6 +496,116 @@ public final class CampusUpdateBridge {
         executor.shutdownNow();
     }
 
+    private void streamVerifiedDownload(
+            String urlStr,
+            File destFile,
+            String expectedSha,
+            long expectedGen,
+            boolean emitApkProgress
+    ) throws Exception {
+        HttpURLConnection conn = null;
+        try {
+            conn = openFollowedConnection(urlStr, false);
+            long totalBytes = conn.getContentLengthLong();
+            long downloaded = 0;
+            long lastEmitAt = 0;
+            int lastPct = -1;
+
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            byte[] buf = new byte[32 * 1024];
+
+            try (InputStream in = new BufferedInputStream(conn.getInputStream(), buf.length);
+                 FileOutputStream out = new FileOutputStream(destFile, false)) {
+                int read;
+                while ((read = in.read(buf)) != -1) {
+                    if (expectedGen > 0 && (cancelled.get() || generation.get() != expectedGen)) {
+                        throw new InterruptedException("Update download cancelled.");
+                    }
+                    out.write(buf, 0, read);
+                    digest.update(buf, 0, read);
+                    downloaded += read;
+
+                    if (emitApkProgress) {
+                        long now = System.currentTimeMillis();
+                        int pct = totalBytes > 0 ? (int) Math.min(100, (downloaded * 100L) / totalBytes) : -1;
+                        if (now - lastEmitAt >= 120 || (pct >= 0 && pct - lastPct >= 2) || (totalBytes > 0 && downloaded == totalBytes)) {
+                            lastEmitAt = now;
+                            lastPct = pct;
+                            emitState("downloading", downloaded, totalBytes, null);
+                        }
+                    }
+                }
+                out.getFD().sync();
+            }
+
+            if (expectedGen > 0 && (cancelled.get() || generation.get() != expectedGen)) {
+                throw new InterruptedException("Update download cancelled.");
+            }
+            if (emitApkProgress) {
+                emitState("verifying", downloaded, totalBytes > 0 ? totalBytes : downloaded, null);
+            }
+
+            String actualSha = bytesToHex(digest.digest());
+            if (!constantTimeHexEquals(actualSha, expectedSha)) {
+                throw new SecurityException("Downloaded update checksum mismatch.");
+            }
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private static void extractZipSafely(File zipFile, File destDir) throws Exception {
+        if (!destDir.exists() && !destDir.mkdirs()) {
+            throw new IllegalStateException("Could not prepare staging directory.");
+        }
+        String destCanonPrefix = destDir.getCanonicalPath() + File.separator;
+        long totalBytes = 0;
+        int entryCount = 0;
+        byte[] buf = new byte[32 * 1024];
+
+        try (ZipInputStream zis = new ZipInputStream(new BufferedInputStream(new FileInputStream(zipFile), buf.length))) {
+            ZipEntry entry;
+            while ((entry = zis.getNextEntry()) != null) {
+                entryCount++;
+                if (entryCount > MAX_OTA_ZIP_ENTRIES) {
+                    throw new SecurityException("Archive contains too many entries.");
+                }
+                String rawName = entry.getName();
+                if (rawName == null || rawName.isEmpty()) continue;
+                String normalized = rawName.replace('\\', '/').replaceAll("^/+", "");
+                if (normalized.isEmpty()) continue;
+
+                File outFile = new File(destDir, normalized);
+                String outCanon = outFile.getCanonicalPath();
+                if (!outCanon.startsWith(destCanonPrefix) && !outCanon.equals(destDir.getCanonicalPath())) {
+                    throw new SecurityException("Blocked unsafe path in archive: " + normalized);
+                }
+
+                if (entry.isDirectory()) {
+                    if (!outFile.exists() && !outFile.mkdirs()) {
+                        throw new IllegalStateException("Could not create directory: " + normalized);
+                    }
+                } else {
+                    File parent = outFile.getParentFile();
+                    if (parent != null && !parent.exists() && !parent.mkdirs()) {
+                        throw new IllegalStateException("Could not create parent directory.");
+                    }
+                    try (FileOutputStream fos = new FileOutputStream(outFile, false)) {
+                        int read;
+                        while ((read = zis.read(buf)) != -1) {
+                            totalBytes += read;
+                            if (totalBytes > MAX_OTA_UNCOMPRESSED_BYTES) {
+                                throw new SecurityException("Archive exceeded uncompressed safety limit.");
+                            }
+                            fos.write(buf, 0, read);
+                        }
+                    }
+                }
+                zis.closeEntry();
+            }
+        }
+    }
+
     private void proceedToInstall(File apkFile, String expectedSha) {
         if (!canInstallPackages()) {
             pendingInstallFile = apkFile;
@@ -372,7 +660,7 @@ public final class CampusUpdateBridge {
     private HttpURLConnection openFollowedConnection(String startUrl, boolean manifestMode) throws Exception {
         String current = startUrl;
         for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
-            boolean allowed = manifestMode ? isTrustedManifestUrl(current) : isTrustedApkUrl(current);
+            boolean allowed = manifestMode ? isTrustedManifestUrl(current) : isTrustedReleaseUrl(current);
             if (!allowed) {
                 throw new SecurityException("Blocked untrusted redirect host.");
             }
@@ -382,7 +670,7 @@ public final class CampusUpdateBridge {
             conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
             conn.setReadTimeout(READ_TIMEOUT_MS);
             conn.setUseCaches(false);
-            conn.setRequestProperty("User-Agent", "CAMPUS-Android-Updater/1.0");
+            conn.setRequestProperty("User-Agent", "CAMPUS-Android-Updater/1.1");
             conn.setRequestProperty("Accept-Encoding", "identity");
             if (manifestMode) {
                 conn.setRequestProperty("Cache-Control", "no-cache");
@@ -411,7 +699,7 @@ public final class CampusUpdateBridge {
         throw new IllegalStateException("Too many redirects fetching update.");
     }
 
-    private boolean isTrustedApkUrl(String raw) {
+    private boolean isTrustedReleaseUrl(String raw) {
         if (raw == null || raw.isEmpty()) return false;
         try {
             URL u = new URL(raw);
@@ -428,7 +716,7 @@ public final class CampusUpdateBridge {
 
     private boolean isTrustedManifestUrl(String raw) {
         if (raw == null || raw.isEmpty()) return false;
-        if (isTrustedApkUrl(raw)) return true;
+        if (isTrustedReleaseUrl(raw)) return true;
         try {
             URL u = new URL(raw);
             if (!"https".equalsIgnoreCase(u.getProtocol())) return false;
@@ -440,50 +728,96 @@ public final class CampusUpdateBridge {
         }
     }
 
-    private void cleanupStaleApks() {
+    private void cleanupStaleStorage() {
         executor.execute(() -> {
+            // 1. Clean old APK update cache files
             try {
                 File updatesDir = new File(activity.getCacheDir(), "updates");
-                if (!updatesDir.exists() || !updatesDir.isDirectory()) return;
-                PackageInfo info = getCurrentPackageInfo();
-                long currentCode = info != null
-                        ? ((Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) ? info.getLongVersionCode() : info.versionCode)
-                        : 0;
-                File[] files = updatesDir.listFiles();
-                if (files == null) return;
-                long now = System.currentTimeMillis();
-                for (File f : files) {
-                    String name = f.getName();
-                    boolean remove = name.endsWith(".part") || (now - f.lastModified() > 7L * 24 * 3600 * 1000);
-                    if (!remove && name.startsWith("campus-update-") && name.endsWith(".apk")) {
-                        try {
-                            String num = name.substring("campus-update-".length(), name.length() - ".apk".length());
-                            long fileCode = Long.parseLong(num);
-                            if (currentCode > 0 && fileCode <= currentCode) remove = true;
-                        } catch (NumberFormatException ignored) {
-                            remove = true;
+                if (updatesDir.exists() && updatesDir.isDirectory()) {
+                    long currentCode = readInstalledVersionCode(activity);
+                    File[] files = updatesDir.listFiles();
+                    if (files != null) {
+                        long now = System.currentTimeMillis();
+                        for (File f : files) {
+                            String name = f.getName();
+                            boolean remove = name.endsWith(".part") || (now - f.lastModified() > 7L * 24 * 3600 * 1000);
+                            if (!remove && name.startsWith("campus-update-") && name.endsWith(".apk")) {
+                                try {
+                                    String num = name.substring("campus-update-".length(), name.length() - ".apk".length());
+                                    long fileCode = Long.parseLong(num);
+                                    if (currentCode > 0 && fileCode <= currentCode) remove = true;
+                                } catch (NumberFormatException ignored) {
+                                    remove = true;
+                                }
+                            }
+                            if (remove) {
+                                //noinspection ResultOfMethodCallIgnored
+                                f.delete();
+                            }
                         }
                     }
-                    if (remove) {
-                        //noinspection ResultOfMethodCallIgnored
-                        f.delete();
-                    }
+                }
+            } catch (Throwable ignored) {}
+
+            // 2. Clean unused OTA directories while keeping BOTH currently running path and staged path intact
+            try {
+                File otaRoot = new File(activity.getFilesDir(), "campus_ota");
+                if (!otaRoot.exists() || !otaRoot.isDirectory()) return;
+                SharedPreferences otaPrefs = activity.getSharedPreferences(OTA_PREFS, Context.MODE_PRIVATE);
+                String activePath = otaPrefs.getString(KEY_ACTIVE_PATH, "");
+                File[] children = otaRoot.listFiles();
+                if (children == null) return;
+                for (File child : children) {
+                    String abs = child.getAbsolutePath();
+                    if (abs.equals(bootActiveBundlePath) || abs.equals(activePath)) continue;
+                    deleteRecursive(child);
                 }
             } catch (Throwable ignored) {}
         });
     }
 
-    private PackageInfo getCurrentPackageInfo() {
+    private static boolean isValidOtaDir(File dir) {
+        if (dir == null || !dir.isDirectory()) return false;
+        File idx = new File(dir, "index.html");
+        File assets = new File(dir, "assets");
+        return idx.isFile() && idx.length() > 100 && assets.isDirectory();
+    }
+
+    private static void deleteRecursive(File target) {
+        if (target == null || !target.exists()) return;
+        File[] children = target.listFiles();
+        if (children != null) {
+            for (File c : children) deleteRecursive(c);
+        }
+        //noinspection ResultOfMethodCallIgnored
+        target.delete();
+    }
+
+    private static long readInstalledVersionCode(Context context) {
+        PackageInfo info = getCurrentPackageInfo(context);
+        if (info == null) return 0L;
+        return (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
+                ? info.getLongVersionCode()
+                : info.versionCode;
+    }
+
+    private static PackageInfo getCurrentPackageInfo(Context context) {
         try {
-            PackageManager pm = activity.getPackageManager();
+            PackageManager pm = context.getPackageManager();
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                return pm.getPackageInfo(activity.getPackageName(), PackageManager.PackageInfoFlags.of(0));
+                return pm.getPackageInfo(context.getPackageName(), PackageManager.PackageInfoFlags.of(0));
             }
             //noinspection deprecation
-            return pm.getPackageInfo(activity.getPackageName(), 0);
+            return pm.getPackageInfo(context.getPackageName(), 0);
         } catch (Throwable ignored) {
             return null;
         }
+    }
+
+    private static String normalizeSha256(String sha) {
+        if (sha == null) return null;
+        String s = sha.trim().toLowerCase(Locale.US);
+        return s.matches("^[0-9a-f]{64}$") ? s : null;
     }
 
     private static String sha256File(File file) throws Exception {
@@ -521,6 +855,18 @@ public final class CampusUpdateBridge {
             detail.put("status", status);
             detail.put("downloaded", downloaded);
             detail.put("total", total);
+            if (error != null) detail.put("error", error);
+            emit(detail);
+        } catch (Throwable ignored) {}
+    }
+
+    private void emitOtaEvent(String status, long bundleCode, String bundleVersion, String error) {
+        try {
+            JSONObject detail = new JSONObject();
+            detail.put("type", "ota");
+            detail.put("status", status);
+            detail.put("bundleCode", bundleCode);
+            if (bundleVersion != null) detail.put("bundleVersion", bundleVersion);
             if (error != null) detail.put("error", error);
             emit(detail);
         } catch (Throwable ignored) {}

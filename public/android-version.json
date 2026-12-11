@@ -1,14 +1,22 @@
 {
-  "versionCode": 36,
-  "versionName": "1.0.35",
+  "versionCode": 37,
+  "versionName": "1.0.36",
   "minSupportedVersionCode": 33,
   "apkUrl": "https://github.com/sarthakmulik/CAMPUS/releases/latest/download/CAMPUS.apk",
-  "sha256": "f25041e4208c6d993c41ccd3d901c9c4c06a02df969336c876dfd48afcca9a2b",
-  "sizeBytes": 10302651,
-  "publishedAt": "2026-12-11T20:54:26.924Z",
+  "sha256": "6d77794c0b299a71984daa8376ca47d454fe7a6a386dc12c9dba3fb27b851b08",
+  "sizeBytes": 10304359,
+  "ota": {
+    "bundleCode": 37,
+    "bundleVersion": "1.0.36",
+    "minNativeVersionCode": 37,
+    "url": "https://github.com/sarthakmulik/CAMPUS/releases/latest/download/campus-web-bundle.zip",
+    "sha256": "b8dbf21f81eca53a36456d412affbf0388f302669923a67d1b5ed8a1f686708a",
+    "sizeBytes": 1637698
+  },
+  "publishedAt": "2026-12-11T21:16:48.751Z",
   "notes": [
-    "In-app Android self-updater with SHA-256 verification and progress indicator",
-    "120Hz Android display mode unlock and smoother scroll physics",
-    "My College editorial feed redesign, collapsed expired poll verdicts, and pinned Chats searchbar"
+    "Silent background OTA web updates so new features & fixes arrive automatically.",
+    "In-app Android self-updater with SHA-256 verification and 2-strike rollback safety.",
+    "120Hz Android display mode, pinned Chats searchbar, and compact expired poll verdicts."
   ]
 }

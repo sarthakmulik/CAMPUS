@@ -53,6 +53,7 @@ import ConsentModal from './components/ConsentModal'
 import UpdateModal from './components/UpdateModal'
 import {
   checkForAndroidUpdate,
+  confirmAndroidOtaBootHealthy,
   isAndroidUpdaterSupported,
   type AndroidUpdateManifest,
   type InstalledAndroidVersion,
@@ -583,6 +584,7 @@ function CAMPUSApp() {
 
   useEffect(() => {
     if (!isAndroidUpdaterSupported()) return
+    confirmAndroidOtaBootHealthy()
     let alive = true
     const runCheck = () => {
       void checkForAndroidUpdate().then(res => {
@@ -591,7 +593,7 @@ function CAMPUSApp() {
         }
       })
     }
-    const timer = window.setTimeout(runCheck, 3200)
+    const timer = window.setTimeout(runCheck, 2200)
     const offResume = onAppResume(runCheck)
     return () => {
       alive = false

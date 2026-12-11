@@ -107,6 +107,7 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        CampusUpdateBridge.prepareOtaBeforeBoot(this);
         registerPlugin(CampusCameraPlugin.class);
         super.onCreate(savedInstanceState);
         Bridge bridge = getBridge();

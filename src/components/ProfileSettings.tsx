@@ -4,7 +4,13 @@ import {
   Search, ShieldAlert, ShieldCheck, Sparkles, Trash2, UserCog, VolumeX, X,
 } from 'lucide-react'
 import * as db from '../lib/db'
-import { checkForAndroidUpdate, getInstalledAndroidVersion, isAndroidUpdaterSupported } from '../platform/appUpdater'
+import {
+  checkForAndroidUpdate,
+  getInstalledAndroidVersion,
+  isAndroidUpdaterSupported,
+  reloadAndroidIntoLatestBundle,
+  subscribeAndroidOtaEvents,
+} from '../platform/appUpdater'
 import { isHybridMediaEnabled } from '../services/mediaUploadService'
 import type { Caps, Profile as DbProfile, RelationRow, ReportRow, UsernameCheck } from '../lib/db'
 import type { BlockedRow } from '../lib/db'
@@ -29,8 +35,22 @@ export default function ProfileSettings({ profile, userId, caps, patchProfile, r
   const [view, setView] = useState<View>('menu')
   const [busy, setBusy] = useState(false)
   const [checkingUpdate, setCheckingUpdate] = useState(false)
+  const [otaReadyVersion, setOtaReadyVersion] = useState<string | null>(null)
   const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null)
   const androidVersion = isAndroidUpdaterSupported() ? getInstalledAndroidVersion() : null
+
+  useEffect(() => {
+    if (!androidVersion) return
+    if (androidVersion.stagedOtaBundleCode && androidVersion.stagedOtaBundleCode > Math.max(androidVersion.versionCode, androidVersion.runningOtaBundleCode ?? 0)) {
+      setOtaReadyVersion(androidVersion.stagedOtaBundleVersion || `build ${androidVersion.stagedOtaBundleCode}`)
+    }
+    return subscribeAndroidOtaEvents(ev => {
+      if (ev.status === 'ready') {
+        setOtaReadyVersion(ev.bundleVersion || `build ${ev.bundleCode}`)
+        note(true, `Latest update (${ev.bundleVersion || `build ${ev.bundleCode}`}) is ready — tap below to restart.`)
+      }
+    })
+  }, [androidVersion?.stagedOtaBundleCode, androidVersion?.runningOtaBundleCode, androidVersion?.versionCode])
 
   async function runManualUpdateCheck() {
     if (checkingUpdate) return
@@ -40,8 +60,14 @@ export default function ProfileSettings({ profile, userId, caps, patchProfile, r
       const outcome = await checkForAndroidUpdate({ force: true })
       if (outcome.available) {
         window.dispatchEvent(new CustomEvent('campus:show-update-offer', { detail: outcome }))
+      } else if (outcome.reason === 'ota_ready') {
+        setOtaReadyVersion(outcome.otaVersion || 'latest')
+        note(true, `Update ${outcome.otaVersion || ''} downloaded silently — tap "Restart to apply" below.`.trim())
+      } else if (outcome.reason === 'ota_updating') {
+        note(true, 'Downloading latest update silently in the background — it will apply automatically on your next open.')
       } else if (outcome.reason === 'up_to_date') {
-        note(true, `You are on the latest version (v${outcome.installed?.versionName || outcome.installed?.versionCode}).`)
+        const runningLabel = outcome.installed?.runningOtaBundleVersion || outcome.installed?.versionName || outcome.installed?.versionCode
+        note(true, `You are on the latest version (v${runningLabel}).`)
       } else if (outcome.reason === 'unavailable') {
         note(false, 'Could not reach update server — check your connection and try again.')
       }
@@ -417,17 +443,28 @@ export default function ProfileSettings({ profile, userId, caps, patchProfile, r
         <FileText size={17}/><span><b>Data &amp; Algorithm</b><small>Personalization, training data consent &amp; reports</small></span>
       </button>
       {androidVersion && (
-        <button className="settings-item" disabled={checkingUpdate} onClick={() => void runManualUpdateCheck()}>
-          {checkingUpdate ? <Loader2 size={17} className="spinner-ic"/> : <Download size={17}/>}
-          <span>
-            <b>App updates</b>
-            <small>
-              {checkingUpdate
-                ? 'Checking for latest release…'
-                : `Installed v${androidVersion.versionName || androidVersion.versionCode} (Build ${androidVersion.versionCode}) — tap to check`}
-            </small>
-          </span>
-        </button>
+        <>
+          <button className="settings-item" disabled={checkingUpdate} onClick={() => void runManualUpdateCheck()}>
+            {checkingUpdate ? <Loader2 size={17} className="spinner-ic"/> : <Download size={17}/>}
+            <span>
+              <b>App updates</b>
+              <small>
+                {checkingUpdate
+                  ? 'Checking for latest release…'
+                  : `Installed v${androidVersion.versionName || androidVersion.versionCode}${androidVersion.runningOtaBundleVersion ? ` · Live ${androidVersion.runningOtaBundleVersion}` : ` (Build ${androidVersion.versionCode})`} — tap to check`}
+              </small>
+            </span>
+          </button>
+          {otaReadyVersion && (
+            <button className="settings-item" onClick={() => reloadAndroidIntoLatestBundle()}>
+              <Sparkles size={17}/>
+              <span>
+                <b>Restart to apply {otaReadyVersion}</b>
+                <small>Already downloaded silently — tap to switch right now</small>
+              </span>
+            </button>
+          )}
+        </>
       )}
       <button className="settings-item danger" onClick={onSignOut}>
         <LogOut size={17}/><span><b>Sign out</b><small>End this session on CAMPUS</small></span>
