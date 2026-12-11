@@ -24,6 +24,9 @@ export default function ReelPlayer({
   preloadMode = 'metadata',
   playbackKey,
   allowAutoplay = true,
+  loop = true,
+  className = '',
+  objectFit = 'contain',
   onOpenFullReel,
   onDimensions,
   onMediaError,
@@ -34,12 +37,16 @@ export default function ReelPlayer({
   preloadMode?: 'none' | 'metadata' | 'auto'
   playbackKey?: string
   allowAutoplay?: boolean
+  loop?: boolean
+  className?: string
+  objectFit?: 'contain' | 'cover'
   onOpenFullReel?: () => void
   onDimensions?: (width: number, height: number, sourceKind: MediaDimSource) => void
   onMediaError?: () => void
 }) {
   const playerRef = useRef<HTMLDivElement | null>(null)
   const videoRef = useRef<HTMLVideoElement | null>(null)
+  const scrubbingRef = useRef(false)
   const instanceId = useId()
   const stableMediaKey = playbackKey ?? (canonicalMediaKey(src) || src)
   const registrationId = `feed:${stableMediaKey}:${instanceId}`
@@ -230,13 +237,44 @@ export default function ReelPlayer({
     setPreferredVideoMuted(nextMuted)
   }
 
-  const seek = (event: React.MouseEvent<HTMLDivElement>) => {
-    event.stopPropagation()
+  const seekToClientX = (el: HTMLDivElement, clientX: number) => {
     const video = videoRef.current
     if (!video || !duration) return
-    const rect = event.currentTarget.getBoundingClientRect()
-    const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width))
-    video.currentTime = ratio * duration
+    const rect = el.getBoundingClientRect()
+    if (rect.width <= 0) return
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width))
+    const nextTime = ratio * duration
+    video.currentTime = nextTime
+    setCurrent(nextTime)
+  }
+
+  const seek = (event: React.MouseEvent<HTMLDivElement>) => {
+    event.stopPropagation()
+    seekToClientX(event.currentTarget, event.clientX)
+  }
+
+  const onProgressPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
+    event.stopPropagation()
+    scrubbingRef.current = true
+    try { event.currentTarget.setPointerCapture(event.pointerId) } catch { /* ignore unsupported */ }
+    seekToClientX(event.currentTarget, event.clientX)
+  }
+
+  const onProgressPointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (!scrubbingRef.current) return
+    event.stopPropagation()
+    seekToClientX(event.currentTarget, event.clientX)
+  }
+
+  const onProgressPointerEnd = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (!scrubbingRef.current) return
+    event.stopPropagation()
+    scrubbingRef.current = false
+    try {
+      if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+        event.currentTarget.releasePointerCapture(event.pointerId)
+      }
+    } catch { /* ignore */ }
   }
 
   const fmt = (seconds: number) => {
@@ -250,7 +288,7 @@ export default function ReelPlayer({
   return (
     <div
       ref={playerRef}
-      className="reel-player"
+      className={className ? `reel-player ${className}` : 'reel-player'}
       style={aspectRatio ? { aspectRatio: String(aspectRatio) } : undefined}
       onClick={handleSurfaceActivate}
       role="button"
@@ -261,6 +299,7 @@ export default function ReelPlayer({
       {poster && (
         <img
           className={`reel-player-poster${posterReady ? ' loaded' : ''}${frameReady && playing ? ' hidden' : ''}`}
+          style={{ objectFit }}
           src={poster}
           alt=""
           aria-hidden="true"
@@ -277,10 +316,11 @@ export default function ReelPlayer({
       <video
         ref={videoRef}
         className={`reel-video${frameReady ? ' ready' : ''}`}
+        style={{ objectFit }}
         src={src}
         poster={poster || undefined}
         preload={effectivePreload}
-        loop
+        loop={loop}
         playsInline
         muted={muted}
         onError={() => onMediaError?.()}
@@ -295,15 +335,26 @@ export default function ReelPlayer({
         <span className="reel-buffering-pill" aria-label="Buffering video"><span className="reels-spinner small" aria-hidden="true"/></span>
       )}
       <div className="reel-bar" onClick={event => event.stopPropagation()}>
-        <button className="reel-bar-button" onClick={togglePlay} aria-label={playing ? 'Pause' : 'Play'}>
+        <button type="button" className="reel-bar-button" onClick={togglePlay} aria-label={playing ? 'Pause' : 'Play'}>
           {playing ? <Pause size={16} /> : <Play size={16} />}
         </button>
-        <div className="reel-progress" onClick={seek} role="slider" aria-label="Seek" aria-valuemin={0}
-          aria-valuemax={Math.round(duration)} aria-valuenow={Math.round(current)}>
+        <div
+          className="reel-progress"
+          onClick={seek}
+          onPointerDown={onProgressPointerDown}
+          onPointerMove={onProgressPointerMove}
+          onPointerUp={onProgressPointerEnd}
+          onPointerCancel={onProgressPointerEnd}
+          role="slider"
+          aria-label="Seek"
+          aria-valuemin={0}
+          aria-valuemax={Math.round(duration)}
+          aria-valuenow={Math.round(current)}
+        >
           <span className="reel-track"><i style={{ width: `${pct}%` }} /></span>
         </div>
         <span className="reel-time">{fmt(current)} / {fmt(duration)}</span>
-        <button className="reel-bar-button" onClick={toggleMute} aria-label={muted ? 'Unmute' : 'Mute'}>
+        <button type="button" className="reel-bar-button" onClick={toggleMute} aria-label={muted ? 'Unmute' : 'Mute'}>
           {muted ? <VolumeX size={16} /> : <Volume2 size={16} />}
         </button>
       </div>

@@ -164,3 +164,29 @@ test('Message context menu prefers above bubble, falls back below near header, a
   assert.ok(kbPos.top >= 64, `clamped above header: ${kbPos.top}`)
   assert.ok(kbPos.top + 220 <= 490 - 76, `clamped above composer/keyboard: ${kbPos.top + 220} <= ${490 - 76}`)
 })
+
+test('Chats inbox two-stage scroll chrome & mobile Android isolation guards', async () => {
+  const fs = await import('node:fs')
+  const path = await import('node:path')
+
+  const chatsSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/Chats.tsx'), 'utf8')
+  assert.match(chatsSrc, /onInboxChromeLockChange\?: \(locked: boolean\) => void/)
+  assert.match(chatsSrc, /className="chats-sticky-chrome"/)
+  assert.match(chatsSrc, /className="chats-global-search-wrap"/)
+  assert.match(chatsSrc, /className=\{groupPanel \? 'chats-inbox-body is-group-open' : 'chats-inbox-body'\}/)
+  assert.match(chatsSrc, /selectInboxFilter/)
+  assert.match(chatsSrc, /mainScroller/)
+
+  const appSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8')
+  assert.match(appSrc, /chats-filters-away/)
+  assert.match(appSrc, /chats-nav-away/)
+  assert.match(appSrc, /filtersHideAfter:\s*14/)
+  assert.match(appSrc, /chatsHideAfter:\s*18/)
+  assert.match(appSrc, /chatsChromeLocked/)
+
+  const cssSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/styles.ui4.css'), 'utf8')
+  assert.match(cssSrc, /\.app-shell:not\(\.nav-hidden\)\s+\.chats-sticky-chrome/)
+  assert.match(cssSrc, /\.app-shell\.chats-filters-away:not\(\.nav-hidden\)\s+\.chats-sticky-chrome > \.chats-filters/)
+  assert.match(cssSrc, /\.app-shell\.chats-nav-away\s+\.mobile-bottom-nav/)
+  assert.match(cssSrc, /\.chats-sticky-chrome,\s*\.chats-global-search-wrap,\s*\.chats-inbox-body\s*\{\s*display:\s*contents/)
+})

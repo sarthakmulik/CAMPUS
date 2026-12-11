@@ -1,8 +1,13 @@
-import { useCallback, useEffect, useId, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import {
-  Bookmark, Building2, Flag, Heart, MessageCircle, MoreHorizontal,
-  Pause, Play, Share2, Volume2, VolumeX,
+  Bookmark, Building2, ExternalLink, Flag, Heart, MessageCircle, MoreHorizontal,
+  Pause, Play, QrCode, Share2, ShieldCheck, Volume2, VolumeX,
 } from 'lucide-react'
+import type { SponsoredAd } from '../lib/ads'
+import { CTA_LABELS, recordAdClick, recordAdImpression } from '../lib/ads'
+import { safeHttpUrl } from '../lib/safeUrl'
+import AdExitSheet from './ads/AdExitSheet'
+import AdMediaPlayer from './ads/AdMediaPlayer'
 import {
   type FeedCursor,
   fetchPostById, fetchReels, peekCachedReels, postLink, readCachedReels,
@@ -54,6 +59,11 @@ type ReelsFeedProps = {
   /** already-hydrated post tapped inline from Feed so Discover opens immediately */
   autoOpenPost?: CampusPost | null
   onAutoOpened?: () => void
+  /** Sponsored Reels / Story ads targeting this viewer cleanly */
+  sponsoredAds?: SponsoredAd[]
+  onHideAd?: (id: string) => void
+  onMuteBrand?: (brandId: string) => void
+  onOpenBrand?: (slug: string, campaignId?: string | null) => void
 }
 
 const PAGE_SIZE = 8
@@ -65,7 +75,7 @@ const PAGE_SIZE = 8
  * caption + author overlay and a live progress line — everything reads its
  * numbers from the database (list_public_reels, migration 0004).
  */
-export default function ReelsFeed({ userId, identity, requireAuth, flash, onReport, onCreateReel, onOpenAuthor, onShareContent, autoOpenId, autoOpenPost, onAutoOpened }: ReelsFeedProps) {
+export default function ReelsFeed({ userId, identity, requireAuth, flash, onReport, onCreateReel, onOpenAuthor, onShareContent, autoOpenId, autoOpenPost, onAutoOpened, sponsoredAds = [], onHideAd, onMuteBrand, onOpenBrand }: ReelsFeedProps) {
   const autoOpenIdRef = useRef(autoOpenId)
   autoOpenIdRef.current = autoOpenId
   const autoOpenPostRef = useRef(autoOpenPost ?? null)
@@ -427,11 +437,36 @@ export default function ReelsFeed({ userId, identity, requireAuth, flash, onRepo
     )
   }
 
+  const feedSlots = useMemo(() => {
+    const out: Array<{ kind: 'reel'; post: CampusPost } | { kind: 'ad'; ad: SponsoredAd }> =
+      reels.map(post => ({ kind: 'reel', post }))
+    if (sponsoredAds.length > 0 && out.length >= 2) {
+      out.splice(2, 0, { kind: 'ad', ad: sponsoredAds[0] })
+    }
+    return out
+  }, [reels, sponsoredAds])
+
   return (
     <div className="reels-stage" ref={stageRef} onScroll={onStageScroll}>
       {reels.length === 0
         ? <div className="reels-status"><b>No reels yet</b><span>Be the first to post a reel to your campus.</span><button className="reels-retry" onClick={onCreateReel}>Post a reel</button></div>
-        : reels.map((post, index) => {
+        : feedSlots.map((slot, index) => {
+            if (slot.kind === 'ad') {
+              return (
+                <SponsoredReelSlide
+                  key={`reel-ad-${slot.ad.id}`}
+                  ad={slot.ad}
+                  active={index === activeIndex}
+                  muted={muted}
+                  onToggleMute={() => setPreferredVideoMuted(!muted)}
+                  onHide={() => onHideAd?.(slot.ad.id)}
+                  onMuteBrand={onMuteBrand}
+                  onOpenBrand={onOpenBrand}
+                  flash={flash}
+                />
+              )
+            }
+            const post = slot.post
             const budget = getAdaptivePreloadBudget()
             const diff = index - activeIndex
             const aheadRank = diff * swipeDir
@@ -833,6 +868,147 @@ function ReelSlide({
 
         <div className="reel-progressline" aria-hidden="true"><i style={{ width: `${progress}%` }}/></div>
       </div>
+    </div>
+  )
+}
+
+function SponsoredReelSlide({
+  ad,
+  active,
+  muted,
+  onToggleMute,
+  onHide,
+  onMuteBrand,
+  onOpenBrand,
+  flash,
+}: {
+  ad: SponsoredAd
+  active: boolean
+  muted: boolean
+  onToggleMute: () => void
+  onHide: () => void
+  onMuteBrand?: (brandId: string) => void
+  onOpenBrand?: (slug: string, campaignId?: string | null) => void
+  flash: (msg: string) => void
+}) {
+  const [controlsOpen, setControlsOpen] = useState(false)
+  const impressedRef = useRef(false)
+  const displayId = useMemo(
+    () => (globalThis.crypto?.randomUUID ? globalThis.crypto.randomUUID() : `${Date.now()}-${Math.random()}`),
+    [],
+  )
+
+  useEffect(() => {
+    if (!active || impressedRef.current) return
+    const t = window.setTimeout(() => {
+      if (!impressedRef.current) {
+        impressedRef.current = true
+        void recordAdImpression(ad.id, displayId)
+      }
+    }, 1000)
+    return () => window.clearTimeout(t)
+  }, [active, ad.id, displayId])
+
+  const initials = ad.advertiser_name.trim().split(/\s+/).filter(Boolean).map(p => p[0]).slice(0, 2).join('').toUpperCase() || 'SP'
+  const brandSlug = ad.brand_qr_slug || ad.brand_handle || ad.campaign_qr_slug || null
+  const safeDest = safeHttpUrl(ad.destination_url)
+
+  return (
+    <div className="reel-slide ad-reel-slide">
+      <div className="reel-frame">
+        <AdMediaPlayer
+          kind={ad.creative_kind}
+          src={ad.creative_url}
+          thumbSrc={ad.creative_thumb_url}
+          alt={ad.headline}
+          className="reel-video"
+          width={1080}
+          controls={false}
+          autoPlay={active && ad.creative_kind === 'video'}
+          loop
+          muted={muted}
+        />
+
+        <div className="reel-shade top" aria-hidden="true"/>
+        <div className="reel-shade" aria-hidden="true"/>
+
+        <div className="reel-top">
+          <span className="badge ad-sponsored-badge">Sponsored · {ad.ad_format === 'story' ? 'Story' : 'Reels Ad'}</span>
+          {ad.creative_kind === 'video' && (
+            <button className="reel-mute" onClick={onToggleMute} aria-label={muted ? 'Unmute' : 'Mute'}>
+              {muted ? <VolumeX size={16}/> : <Volume2 size={16}/>}
+            </button>
+          )}
+        </div>
+
+        <div className="reel-rail">
+          {brandSlug && (
+            <div className="reel-rail-item">
+              <button onClick={() => onOpenBrand?.(brandSlug, ad.id)} aria-label="Brand QR Pass">
+                <QrCode size={25}/>
+              </button>
+              <span>QR</span>
+            </div>
+          )}
+          <div className="reel-rail-item">
+            <button onClick={() => setControlsOpen(true)} aria-label="Ad controls and hide options">
+              <MoreHorizontal size={26}/>
+            </button>
+          </div>
+        </div>
+
+        <div className="reel-info">
+          <button
+            type="button"
+            className="reel-info-avatar reel-author-link"
+            onClick={() => (brandSlug && onOpenBrand ? onOpenBrand(brandSlug, ad.id) : setControlsOpen(true))}
+          >
+            {ad.advertiser_logo_url ? <img src={ad.advertiser_logo_url} alt=""/> : initials}
+          </button>
+          <div className="reel-meta">
+            <div className="reel-meta-line">
+              <button
+                type="button"
+                className="reel-author-link reel-author-name"
+                onClick={() => (brandSlug && onOpenBrand ? onOpenBrand(brandSlug, ad.id) : setControlsOpen(true))}
+              >
+                {ad.brand_name || ad.advertiser_name}
+                {ad.brand_verified && <ShieldCheck size={14} style={{ marginLeft: 4 }}/>}
+              </button>
+              <span className="reel-college-chip">Sponsored</span>
+            </div>
+            <p className="reel-caption">{ad.headline} — {ad.description}</p>
+            {safeDest && (
+              <a
+                className="ad-primary"
+                style={{ marginTop: 8, display: 'inline-flex', alignItems: 'center', gap: 6, textDecoration: 'none', padding: '8px 16px', fontSize: 12.5 }}
+                href={safeDest}
+                target="_blank"
+                rel="noopener noreferrer sponsored"
+                onClick={() => { void recordAdClick(ad.id, displayId) }}
+              >
+                {CTA_LABELS[ad.cta] ?? 'Learn more'} <ExternalLink size={13}/>
+              </a>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {controlsOpen && (
+        <AdExitSheet
+          ad={ad}
+          displayId={displayId}
+          placement="reels"
+          onClose={() => setControlsOpen(false)}
+          onExited={(exitClass, brandId) => {
+            setControlsOpen(false)
+            onHide()
+            if (exitClass === 'hide_brand' && brandId) onMuteBrand?.(brandId)
+          }}
+          onOpenBrand={onOpenBrand}
+          flash={flash}
+        />
+      )}
     </div>
   )
 }

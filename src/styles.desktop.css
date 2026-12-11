@@ -1624,12 +1624,14 @@
     display: block;
   }
 
-  /* Home Feed: cardless edge-to-edge Instagram-style posts separated by subtle 1px dividers */
-  .feed-list:not(.conf-feed) {
+  /* Home & Confessions Feeds: cardless edge-to-edge Instagram-style posts separated by subtle 1px dividers */
+  .feed-list:not(.conf-feed),
+  .feed-list.conf-feed {
     gap: 0;
     padding: 4px 0 28px;
   }
-  .feed-list:not(.conf-feed) > .post-card:not(.preview) {
+  .feed-list:not(.conf-feed) > .post-card:not(.preview),
+  .feed-list.conf-feed > .post-card:not(.preview) {
     position: relative;
     margin: 0;
     padding: 18px var(--desk-gutter) 16px;
@@ -1640,15 +1642,18 @@
     box-shadow: none;
     overflow-x: clip;
   }
-  .feed-list:not(.conf-feed) > .post-card:not(.preview):hover {
+  .feed-list:not(.conf-feed) > .post-card:not(.preview):hover,
+  .feed-list.conf-feed > .post-card:not(.preview):hover {
     border-color: var(--line);
     background: transparent;
     box-shadow: none;
   }
-  .feed-list:not(.conf-feed) > .post-card:not(.preview):last-child {
+  .feed-list:not(.conf-feed) > .post-card:not(.preview):last-child,
+  .feed-list.conf-feed > .post-card:not(.preview):last-child {
     border-bottom: 0;
   }
-  .feed-list:not(.conf-feed) > .post-card:not(.preview):has(.post-menu) {
+  .feed-list:not(.conf-feed) > .post-card:not(.preview):has(.post-menu),
+  .feed-list.conf-feed > .post-card:not(.preview):has(.post-menu) {
     z-index: 25;
   }
   .feed-list:not(.conf-feed) > .post-card:not(.preview) .post-media-box {

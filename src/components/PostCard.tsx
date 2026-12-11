@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { useSavedFlag } from '../lib/bookmarks'
 import {
-  BadgeCheck, BookOpen, Bookmark, Building2, ChartNoAxesColumn, Check, EyeOff, Flag, Heart,
-  MessageCircle, MoreHorizontal, Pencil, Pin, Play, Repeat2, Share2, Sparkles, Trash2, VolumeX,
+  BadgeCheck, BookOpen, Bookmark, Building2, ChartNoAxesColumn, Check, CheckCircle2, ChevronDown, Clock3,
+  EyeOff, Flag, Heart, MessageCircle, MoreHorizontal, Pencil, Pin, Play, Repeat2, Share2, Sparkles, Trash2, VolumeX,
 } from 'lucide-react'
 import { relativeTime } from '../lib/db'
+import { summarizeClosedPoll } from '../lib/polls'
 import { useMenuDismiss } from '../lib/menuDismiss'
 import { extractPostFeatures } from '../lib/algorithm/features'
 import * as telemetry from '../lib/telemetry'
@@ -17,6 +18,7 @@ import {
   subscribeMediaDims,
 } from '../lib/mediaAspect'
 import { useSignedMedia, useSignedMediaUrl } from '../lib/signedMedia'
+import { tapHaptic } from '../platform/haptics'
 import type { CampusPost, PollState } from '../types'
 import AvatarImage from './AvatarImage'
 import RichText from './RichText'
@@ -51,6 +53,10 @@ export interface PostCardProps {
   onNearViewport?: () => void
   /** Redirects Feed video taps straight into full-screen Discover Reels. */
   onOpenReel?: (post: CampusPost) => void
+  /** Hides redundant Confession/college pills inside the dedicated Confessions feed. */
+  hideConfessionBadges?: boolean
+  /** Hides duplicate college badge inside a campus-specific feed. */
+  hideCampusChip?: boolean
 }
 
 const VIDEO_URL_RE = /\.(mp4|webm|mov|m4v|ogv)(?:[?#]|$)/i
@@ -107,8 +113,7 @@ function PostHeader({
             {post.authorVerified && <BadgeCheck size={15} className="verified-tick" aria-label="Verified"/>}
           </span>
           <span className="post-idline">
-            {post.handle && <span>{post.handle}</span>}
-            <i>·</i>
+            {post.handle && <><span>{post.handle}</span><i>·</i></>}
             <span>{post.time}</span>
             {post.editedAt && <><i>·</i><span className="edited-marker">edited {relativeTime(post.editedAt)}</span></>}
             {post.college && <><i>·</i><span>{post.college}</span></>}
@@ -161,7 +166,7 @@ function PostActions({
 }) {
   return (
     <div className="post-actions" onMouseDown={e => { if ((e.target as HTMLElement).closest('button')) e.preventDefault() }}>
-      <button className={post.liked ? 'liked' : ''} onClick={onLike} aria-label={`Like post (${post.likes})`}>
+      <button className={post.liked ? 'liked' : ''} onClick={() => { if (!post.liked) tapHaptic(8); onLike() }} aria-label={`Like post (${post.likes})`}>
         <Heart size={19} fill={post.liked ? 'currentColor' : 'none'}/><span>{post.likes}</span>
       </button>
       <button onClick={onComment} aria-label={`Comment (${post.comments})`}>
@@ -184,13 +189,15 @@ function PostActions({
   )
 }
 
-function PostBadges({ post }: { post: CampusPost }) {
-  if (!post.trending && !post.anonymous && !post.tag && post.audience !== 'college') return null
+function PostBadges({ post, hideConfessionBadges = false, hideCampusChip = false }: { post: CampusPost; hideConfessionBadges?: boolean; hideCampusChip?: boolean }) {
+  const showConf = post.anonymous && !hideConfessionBadges
+  const showTag = Boolean(post.tag) && !((hideConfessionBadges || hideCampusChip) && post.college && post.tag === post.college)
+  if (!post.trending && !showConf && !showTag && post.audience !== 'college') return null
   return (
     <div className="post-badges">
       {post.trending && <span className="badge trending-badge"><Sparkles size={12}/> Trending</span>}
-      {post.anonymous && <span className="badge confession-badge">😳 Confession</span>}
-      {post.tag && <span className="badge college-badge">{post.tag}</span>}
+      {showConf && <span className="badge confession-badge">😳 Confession</span>}
+      {showTag && <span className="badge college-badge">{post.tag}</span>}
       {post.audience === 'college' && <span className="badge audience-badge"><Building2 size={12}/> My College</span>}
     </div>
   )
@@ -223,12 +230,17 @@ function closeLabel(state: PollState): string {
 export function PollBlock({ poll, onVote }: { poll: PollState; onVote?: (optionIds: string[]) => Promise<boolean> }) {
   const hasVoted = poll.options.some(option => option.mine)
   const [picking, setPicking] = useState(false)
+  const [closedExpanded, setClosedExpanded] = useState(false)
   const initialMineKey = poll.options.filter(option => option.mine).map(option => option.id).join(',')
   const [selection, setSelection] = useState<string[]>(() =>
     poll.options.filter(option => option.mine).map(option => option.id))
   const [busy, setBusy] = useState(false)
   const [selectionError, setSelectionError] = useState('')
   const lastMineKey = useRef(initialMineKey)
+
+  useEffect(() => {
+    setClosedExpanded(false)
+  }, [poll.postId])
 
   // A new authoritative state (e.g. after voting elsewhere, or state refresh)
   // re-syncs the local picker; the ref avoids fighting the user's edits.
@@ -277,14 +289,93 @@ export function PollBlock({ poll, onVote }: { poll: PollState; onVote?: (optionI
 
   const total = poll.totalVotes
 
+  if (!poll.isOpen) {
+    const summary = summarizeClosedPoll(poll)
+    const endedRel = poll.closesAt ? relativeTime(poll.closesAt) : ''
+    const winnerNames = summary.winners.map(w => w.label).join(' · ')
+    const winnerIds = new Set(summary.winners.map(w => w.id))
+
+    return (
+      <div className="poll-block poll-block-closed" role="group" aria-label="Closed campus poll results">
+        <div className={`poll-verdict${summary.isZeroVote ? ' is-empty' : ''}`}>
+          <div className="poll-verdict-meta">
+            <span className="poll-verdict-tag">
+              {summary.isZeroVote ? <Clock3 size={12}/> : <CheckCircle2 size={12}/>}
+              {summary.isZeroVote ? 'Poll closed' : 'Final results'}
+            </span>
+            <span className="poll-verdict-stats">
+              {summary.isZeroVote
+                ? (endedRel ? `No votes · ${endedRel}` : 'No votes recorded')
+                : `${summary.totalVotes} ${summary.totalVotes === 1 ? 'vote' : 'votes'}${endedRel ? ` · Ended ${endedRel}` : ''}`}
+            </span>
+          </div>
+
+          {!summary.isZeroVote && summary.winners.length > 0 && (
+            <div className="poll-verdict-winner">
+              <span className="poll-verdict-fill" style={{ width: `${Math.min(summary.topPct, 100)}%` }} aria-hidden="true"/>
+              <span className="poll-verdict-winner-inner">
+                <span className="poll-verdict-badge">{summary.isTie ? 'Tied' : 'Leading'}</span>
+                <span className="poll-verdict-title">{winnerNames}</span>
+                <span className="poll-verdict-pct">{summary.topPct}%{summary.isTie ? ' each' : ''}</span>
+              </span>
+            </div>
+          )}
+
+          <div className="poll-verdict-foot">
+            {summary.myPicks.length > 0 ? (
+              <span className="poll-verdict-mine">
+                <Check size={12}/> Your vote: {summary.myPicks.map(p => p.label).join(', ')}
+              </span>
+            ) : (
+              <span className="poll-verdict-closed-note">
+                {summary.isZeroVote ? 'Voting period ended with no responses' : 'Voting closed'}
+              </span>
+            )}
+            <button
+              type="button"
+              className="poll-verdict-toggle"
+              aria-expanded={closedExpanded}
+              onClick={() => setClosedExpanded(v => !v)}
+            >
+              <span>{closedExpanded ? 'Hide options' : `View ${summary.optionCount} options`}</span>
+              <ChevronDown size={14} className={closedExpanded ? 'open' : undefined}/>
+            </button>
+          </div>
+        </div>
+
+        {closedExpanded && (
+          <div className="poll-options is-closed">
+            {poll.options.map(option => {
+              const pct = summary.pctById[option.id] ?? 0
+              const pickedHere = Boolean(option.mine)
+              const isWinner = winnerIds.has(option.id)
+              return (
+                <div
+                  key={option.id}
+                  className={`poll-option result closed${pickedHere ? ' mine' : ''}${isWinner ? ' winner' : ''}`}
+                  aria-label={pickedHere ? `${option.label}, your pick, ${pct}% of ${summary.totalVotes} votes` : `${option.label}, ${pct}% of ${summary.totalVotes} votes`}
+                >
+                  {pickedHere && <Check size={14} className="poll-mine-tick" aria-hidden="true"/>}
+                  <span className="poll-bar" style={{ width: `${Math.min(pct, 100)}%` }} aria-hidden="true"/>
+                  <span className="poll-option-line">
+                    <span className="poll-option-label">{option.label}</span>
+                    <span className="poll-figures">{pct}% <i>·</i> {option.votes} {option.votes === 1 ? 'vote' : 'votes'}</span>
+                  </span>
+                </div>
+              )
+            })}
+          </div>
+        )}
+      </div>
+    )
+  }
+
   return (
     <div className="poll-block" role="group" aria-label="Campus poll">
       <div className="poll-status-row">
         {poll.multipleChoice && <span className="poll-chip multi">Multiple choices allowed</span>}
-        {poll.isOpen
-          ? <span className="poll-chip time">{closeLabel(poll)}</span>
-          : <span className="poll-chip ended">Poll ended</span>}
-        {showResults && poll.isOpen && <span className="poll-chip recorded"><Check size={12}/> Your vote is recorded</span>}
+        <span className="poll-chip time">{closeLabel(poll)}</span>
+        {showResults && <span className="poll-chip recorded"><Check size={12}/> Your vote is recorded</span>}
         {showResults && <span className="poll-chip results">Results <i>·</i> {total} {total === 1 ? 'vote' : 'votes'}</span>}
       </div>
 
@@ -310,7 +401,7 @@ export function PollBlock({ poll, onVote }: { poll: PollState; onVote?: (optionI
             <button
               key={option.id}
               className={`poll-option result ${pickedHere ? 'mine' : ''}`}
-              onClick={() => { if (poll.isOpen && pickedHere && onVote) setPicking(true) }}
+              onClick={() => { if (pickedHere && onVote) setPicking(true) }}
               aria-label={pickedHere ? `${option.label}, your pick, ${pct}% of ${total} votes` : `${option.label}, ${pct}% of ${total} votes`}
             >
               {pickedHere && showResults && <Check size={14} className="poll-mine-tick" aria-hidden="true"/>}
@@ -324,7 +415,7 @@ export function PollBlock({ poll, onVote }: { poll: PollState; onVote?: (optionI
         })}
       </div>
 
-      {total === 0 && showResults && <p className="poll-hint">No votes yet{showPickers ? ' — tap an option above to vote.' : ' — be the first to vote once it opens.'}</p>}
+      {total === 0 && showResults && <p className="poll-hint">No votes yet — tap an option above to vote.</p>}
       {selectionError && <p className="poll-error" role="alert">{selectionError}</p>}
 
       {poll.multipleChoice && showPickers && votingAllowed && (
@@ -332,7 +423,7 @@ export function PollBlock({ poll, onVote }: { poll: PollState; onVote?: (optionI
           {busy ? 'Recording…' : `Submit vote${selection.length > 1 ? ` (${selection.length})` : ''}`}
         </button>
       )}
-      {poll.isOpen && hasVoted && !picking && votingAllowed && (
+      {hasVoted && !picking && votingAllowed && (
         <button className="poll-change" onClick={() => {
           setSelection(poll.options.filter(option => option.mine).map(option => option.id))
           setPicking(true)
@@ -340,7 +431,6 @@ export function PollBlock({ poll, onVote }: { poll: PollState; onVote?: (optionI
           Change your vote
         </button>
       )}
-      {!poll.isOpen && <p className="poll-hint">This poll is closed — results are final.</p>}
     </div>
   )
 }
@@ -348,7 +438,7 @@ export function PollBlock({ poll, onVote }: { poll: PollState; onVote?: (optionI
 export function PostCard({
   post, isOwn, onLike, onSave, onComment, onShare, onReport, onRepost,
   onBlock, onMute, onEdit, onDelete, onMessage, onPin, onOpenMention, onOpenTag,
-  poll, onVote, eager = false, onNearViewport, onOpenReel,
+  poll, onVote, eager = false, onNearViewport, onOpenReel, hideConfessionBadges = false, hideCampusChip = false,
 }: PostCardProps) {
   const [menuOpen, setMenuOpen] = useState(false)
   const menuWrapRef = useRef<HTMLDivElement>(null)
@@ -654,7 +744,7 @@ export function PostCard({
               <RichText text={post.body} onMention={onOpenMention} onHashtag={onOpenTag}/>
             </p>
           )}
-          <PostBadges post={post}/>
+          <PostBadges post={post} hideConfessionBadges={hideConfessionBadges} hideCampusChip={hideCampusChip}/>
           {pollBlock}
         </div>
       </article>
@@ -667,7 +757,7 @@ export function PostCard({
       <div className="post-content">
         {/* meaningful scope chip only: a college-scoped post announces exactly
             who can see it (0049). Ordinary public posts get no label. */}
-        <PostBadges post={post}/>
+        <PostBadges post={post} hideConfessionBadges={hideConfessionBadges} hideCampusChip={hideCampusChip}/>
         {(!hasVisibleMedia && post.kind !== 'poll') && <p className="post-body"><RichText text={post.body} onMention={onOpenMention} onHashtag={onOpenTag}/></p>}
         {post.kind === 'poll' && <p className="post-body poll-question">{!hasVisibleMedia ? <RichText text={post.body} onMention={onOpenMention} onHashtag={onOpenTag}/> : post.body}</p>}
         {mediaBlock && <PostMedia>{mediaBlock}</PostMedia>}

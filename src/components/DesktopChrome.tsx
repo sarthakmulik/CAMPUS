@@ -2,7 +2,7 @@ import type { ReactNode } from 'react'
 import type { LucideIcon } from 'lucide-react'
 import {
   Bell, Bookmark, BookOpen, BriefcaseBusiness, Building2, CalendarDays, ChevronDown,
-  CircleDollarSign, Compass, Gamepad2, Home, MessageCircle, Plus, Search, Shield, Sparkles,
+  CircleDollarSign, Compass, Gamepad2, Home, Megaphone, MessageCircle, Plus, Search, Shield, Sparkles,
   Trophy, UserRound, Users,
 } from 'lucide-react'
 import AvatarImage from './AvatarImage'
@@ -24,7 +24,7 @@ type NavIcon = LucideIcon
 export const DESK_NAV_GROUPS: { title: string; items: string[] }[] = [
   { title: 'Main', items: ['Home', 'Discover', 'Search'] },
   { title: 'Campus', items: ['Campus Pulse', 'Campus Games', 'Communities', 'Events', 'Clubs', 'Leaderboard'] },
-  { title: 'Explore', items: ['Opportunities', 'Marketplace'] },
+  { title: 'Explore', items: ['Opportunities', 'Marketplace', 'Advertising'] },
   { title: 'Personal', items: ['Chats', 'Notifications', 'Bookmarks'] },
   { title: 'Other', items: ['My College', 'Safety Centre'] },
 ]
@@ -41,6 +41,7 @@ const DESK_NAV_ICONS: Record<string, NavIcon> = {
   Leaderboard: Trophy,
   Opportunities: BriefcaseBusiness,
   Marketplace: CircleDollarSign,
+  Advertising: Megaphone,
   Chats: MessageCircle,
   Notifications: Bell,
   Bookmarks: Bookmark,
@@ -97,14 +98,6 @@ export function DesktopNav({ activeNav, onNavigate, isStaff, onCreatePost, unrea
             >
               <Shield size={18}/>
               <span>Staff Console</span>
-            </button>
-            <button
-              className={`desk-nav-item${activeNav === 'Advertising' ? ' active' : ''}`}
-              onClick={() => onNavigate('Advertising')}
-              title="Advertising"
-            >
-              <Sparkles size={18}/>
-              <span>Advertising</span>
             </button>
           </div>
         )}

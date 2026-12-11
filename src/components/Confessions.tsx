@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from 'react'
-import { ArrowLeft, HelpCircle, Info, MessageCircleOff, PencilRuler } from 'lucide-react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { ArrowLeft, BookOpen, Building2, HelpCircle, Info, MessageCircleOff, PencilRuler } from 'lucide-react'
 import * as db from '../lib/db'
 import type { CampusPost } from '../types'
 import PostCard from './PostCard'
@@ -13,8 +13,10 @@ export interface ConfessionsProps {
   configured: boolean
   requireAuth: (what: string) => boolean
   notify: (message: string) => void
-  /** opens the EXISTING composer in confession mode (source stays Confessions) */
-  onShareConfession: () => void
+  /** opens the EXISTING composer in confession mode (fallback if inline handler absent) */
+  onShareConfession?: () => void
+  /** publishes an anonymous confession inline directly from the Confessions feed */
+  onPublishConfession?: (body: string, audience: 'public' | 'college', postId: string) => Promise<boolean>
   /** in-app back arrow: the shell pops history OR closes this page itself */
   onBack: () => void
   /** bumps after a confession is published from the composer → reload */
@@ -54,7 +56,7 @@ function ConfessionSkeleton() {
  */
 export default function Confessions({
   userId, myCollegeId, myCollegeShort, configured, requireAuth, notify,
-  onShareConfession, onBack, refreshSeq, patch, onLike, onSave, onComment,
+  onShareConfession, onPublishConfession, onBack, refreshSeq, patch, onLike, onSave, onComment,
   onShare, onReport, onRepost, onBlock, onMute, onMessage, onOpenMention, onOpenTag,
 }: ConfessionsProps) {
   const [mode, setMode] = useState<'latest' | 'trending' | 'college'>('latest')
@@ -64,6 +66,12 @@ export default function Confessions({
   const [loadingMore, setLoadingMore] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [noteOpen, setNoteOpen] = useState(false)
+  const [composerOpen, setComposerOpen] = useState(false)
+  const [draft, setDraft] = useState('')
+  const [collegeOnly, setCollegeOnly] = useState(false)
+  const [publishing, setPublishing] = useState(false)
+  const pendingIdRef = useRef<string | null>(null)
+  const inputRef = useRef<HTMLTextAreaElement | null>(null)
   const hadCollege = Boolean(myCollegeId)
 
   /** collect the confessions actually eligible for the chosen filter */
@@ -115,7 +123,51 @@ export default function Confessions({
   const hasMore = items.length < total
   const sharingBegins = () => {
     if (!requireAuth('share a confession')) return
-    onShareConfession()
+    if (!onPublishConfession && onShareConfession) {
+      onShareConfession()
+      return
+    }
+    setComposerOpen(true)
+    window.setTimeout(() => inputRef.current?.focus(), 20)
+  }
+
+  const cancelComposer = () => {
+    if (publishing) return
+    setComposerOpen(false)
+    setDraft('')
+    setCollegeOnly(false)
+    pendingIdRef.current = null
+  }
+
+  const submitInlineConfession = async () => {
+    const clean = draft.trim()
+    if (!clean) {
+      notify('Write your confession before posting.')
+      inputRef.current?.focus()
+      return
+    }
+    if (!onPublishConfession) {
+      onShareConfession?.()
+      return
+    }
+    if (!requireAuth('share a confession')) return
+    const postId = pendingIdRef.current ?? db.newPostId()
+    pendingIdRef.current = postId
+    setPublishing(true)
+    try {
+      const ok = await onPublishConfession(clean, collegeOnly && hadCollege ? 'college' : 'public', postId)
+      if (ok) {
+        setDraft('')
+        setCollegeOnly(false)
+        pendingIdRef.current = null
+        setComposerOpen(false)
+        notify(collegeOnly && hadCollege
+          ? `Shared anonymously with ${myCollegeShort || 'your college'}.`
+          : 'Anonymous confession posted.')
+      }
+    } finally {
+      setPublishing(false)
+    }
   }
 
   return <section className="conf-page" aria-label="Confessions">
@@ -124,8 +176,8 @@ export default function Confessions({
         <ArrowLeft size={20}/>
       </button>
       <div className="conf-titles">
-        <h1><MessageCircleOff size={17}/> Confessions</h1>
-        <p>Anonymous thoughts. Your campus.</p>
+        <h1><MessageCircleOff size={17} aria-hidden="true"/> Confessions</h1>
+        <p>Anonymous thoughts · Zero profile trail</p>
       </div>
       <button className="icon-button conf-info" aria-label="How anonymity works" aria-expanded={noteOpen} onClick={() => setNoteOpen(v => !v)}>
         <HelpCircle size={20}/>
@@ -133,27 +185,108 @@ export default function Confessions({
     </header>
 
     {noteOpen && <div className="conf-note" role="note">
-      <Info size={14}/>
+      <Info size={15} aria-hidden="true"/>
       <p>Every confession posts under <b>no name</b> — not even CAMPUS shows it. Confessions cannot be edited or deleted after posting, and the author never appears in profiles, chats or suggestions.</p>
     </div>}
 
-    <div className="conf-controls">
-      <div className="community-tabs conf-tabs" data-no-page-swipe="true" role="tablist" aria-label="Confession feed filters">
-        {([['latest', 'Latest'], ['trending', 'Trending'], ['college', hadCollege ? `My College${myCollegeShort ? ` · ${myCollegeShort}` : ''}` : 'My College']] as const).map(([key, label]) => (
-          <button
-            key={key}
-            role="tab"
-            aria-selected={mode === key}
-            disabled={key === 'college' && !hadCollege}
-            title={key === 'college' && !hadCollege ? 'Pick your college to see campus confessions' : undefined}
-            className={`community-tab ${mode === key ? 'on' : ''}`}
-            onClick={() => setMode(key)}
-          >{label}</button>
-        ))}
+    <div className="feed-tabs conf-feed-tabs" data-no-page-swipe="true" role="tablist" aria-label="Confession feed filters">
+      {([['latest', 'Latest'], ['trending', 'Trending'], ['college', hadCollege ? `My College${myCollegeShort ? ` · ${myCollegeShort}` : ''}` : 'My College']] as const).map(([key, label]) => (
+        <button
+          key={key}
+          role="tab"
+          aria-selected={mode === key}
+          disabled={key === 'college' && !hadCollege}
+          title={key === 'college' && !hadCollege ? 'Pick your college to see campus confessions' : undefined}
+          className={mode === key ? 'selected' : ''}
+          onClick={() => setMode(key)}
+        >{label}</button>
+      ))}
+    </div>
+
+    <div className="composer-inline conf-inline-prompt">
+      <div className="avatar post-avatar anonymous-avatar" aria-hidden="true">
+        <BookOpen size={18}/>
       </div>
-      <button className="conf-share-action" onClick={sharingBegins} aria-label="Share a confession">
-        <PencilRuler size={16}/> Share a confession
-      </button>
+      {composerOpen ? (
+        <div className="inline-composer-open conf-composer-box">
+          <textarea
+            ref={inputRef}
+            disabled={publishing}
+            value={draft}
+            onChange={e => setDraft(e.target.value)}
+            onKeyDown={e => {
+              if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                e.preventDefault()
+                void submitInlineConfession()
+              }
+            }}
+            placeholder="What's on your mind? Posts completely anonymously…"
+            maxLength={500}
+            rows={3}
+            autoFocus
+          />
+
+          <button
+            type="button"
+            role="switch"
+            aria-checked={collegeOnly && hadCollege}
+            disabled={!hadCollege || publishing}
+            className={`conf-scope-row${collegeOnly && hadCollege ? ' on' : ''}`}
+            onClick={() => {
+              if (!hadCollege) {
+                notify('Pick your college in My College to limit visibility to your campus.')
+                return
+              }
+              setCollegeOnly(v => !v)
+            }}
+          >
+            <span className="conf-scope-icon" aria-hidden="true">
+              <Building2 size={15}/>
+            </span>
+            <span className="conf-scope-copy">
+              <b>Only show to my college</b>
+              <small>
+                {!hadCollege
+                  ? 'Pick your college in My College to unlock campus-only visibility'
+                  : collegeOnly
+                    ? `Only visible to students at ${myCollegeShort || 'your college'}`
+                    : 'Visible across all campuses on Confessions'}
+              </small>
+            </span>
+            <span className={`conf-toggle-track${collegeOnly && hadCollege ? ' on' : ''}`} aria-hidden="true">
+              <span className="conf-toggle-thumb"/>
+            </span>
+          </button>
+
+          <div className="conf-composer-footer">
+            <span className="conf-char-hint">
+              Anonymous · {draft.trim().length}/500
+            </span>
+            <div className="inline-composer-buttons">
+              <button type="button" className="inline-cancel" disabled={publishing} onClick={cancelComposer}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="conf-share-action"
+                disabled={publishing || !draft.trim()}
+                onClick={() => void submitInlineConfession()}
+              >
+                {publishing ? 'Posting…' : 'Post confession'}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : (
+        <>
+          <button type="button" className="composer-prompt conf-prompt-btn" onClick={sharingBegins}>
+            Share an anonymous confession…
+          </button>
+          <button type="button" className="conf-share-action" onClick={sharingBegins} aria-label="Share a confession">
+            <PencilRuler size={14} aria-hidden="true"/> Share
+          </button>
+        </>
+      )}
     </div>
 
     <div className="feed-list conf-feed">
@@ -176,6 +309,7 @@ export default function Confessions({
       {!loading && items.map(item => <PostCard
         key={item.id}
         post={item}
+        hideConfessionBadges
         isOwn={Boolean(userId && item.authorId && item.authorId === userId && !item.anonymous)}
         onLike={() => onLike(item)}
         onSave={() => onSave(item)}

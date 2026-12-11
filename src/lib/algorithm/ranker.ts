@@ -15,7 +15,8 @@
  */
 
 import { seededJitter } from '../pulse/engine'
-import type { CampusPost } from '../../types'
+import { closedPollExpiryPenalty } from '../polls'
+import type { CampusPost, PollState } from '../../types'
 
 export type PersonCandidate = {
   id: string
@@ -88,6 +89,8 @@ export type RankingContext = {
   nowMs?: number
   /** Disable heavy author diversity when viewing a single person's feed. */
   singleAuthorMode?: boolean
+  /** Optional hydrated poll states so recently closed polls decay below active polls. */
+  pollStates?: Record<string, PollState | null | undefined>
 }
 
 export type ScoreBreakdown = {
@@ -216,9 +219,12 @@ export function scorePost(
   const freshUnexplored = features.ageHours < 36 && post.likes < 6 ? 0.35 : 0
   const exploration = ((jitter * 0.45) + unseenAuthorBoost + freshUnexplored) * w.exploration_weight
 
-  // 8. Repetition & explicit negative feedback penalty
+  // 8. Repetition, expired-poll grace decay & explicit negative feedback penalty
   const seen = model?.seenCounts[post.id]?.count ?? 0
   const fatiguePenalty = seen > 0 ? Math.min(3.2, Math.log2(1 + seen) * 1.15) * w.fatigue_weight : 0
+  const pollPenalty = post.kind === 'poll'
+    ? closedPollExpiryPenalty(post, ctx.pollStates?.[post.id], { following: ctx.followHandles, nowMs })
+    : 0
   const hiddenPenalty = model?.hiddenIds.includes(post.id) ? 100 : 0
 
   const baseScore =
@@ -230,6 +236,7 @@ export function scorePost(
     campusMatch +
     exploration -
     fatiguePenalty -
+    pollPenalty -
     hiddenPenalty
 
   const breakdown: ScoreBreakdown = {

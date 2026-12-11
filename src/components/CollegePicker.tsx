@@ -2,19 +2,23 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { Search, X } from 'lucide-react'
 import type { AdCollegeChip, AdCollegeHit } from '../lib/ads'
 import { searchAdColleges } from '../lib/ads'
+import { searchCollegesForBrandTargeting } from '../lib/brandMarketing'
 
 /**
  * Searchable, server-paginated college selector for campaign targeting.
- * Never loads the whole directory: typing queries `search_colleges_for_ads`
- * (name / short_name / city / state / domain) and pages through results.
+ * Never loads the whole directory: admin mode queries `search_colleges_for_ads`
+ * (includes student counts), while brand mode queries `search_colleges_for_brand_targeting`
+ * (verified campuses only, zero student headcount exposure).
  * The parent owns the selection array; an EMPTY selection is invalid and the
  * server-side targeting RPC refuses it — empty must never mean "everyone".
  */
 export function CollegePicker({
+  mode = 'admin',
   selected,
   onChange,
   flash,
 }: {
+  mode?: 'admin' | 'brand'
   selected: AdCollegeChip[]
   onChange: (next: AdCollegeChip[]) => void
   flash?: (message: string) => void
@@ -34,7 +38,9 @@ export function CollegePicker({
     setLoading(true)
     setError(null)
     try {
-      const rows = await searchAdColleges(q, PAGE, from)
+      const rows = mode === 'brand'
+        ? await searchCollegesForBrandTargeting(q, PAGE, from)
+        : await searchAdColleges(q, PAGE, from)
       if (runId !== runIdRef.current) return
       setHits(prev => (append ? [...prev.filter(prevRow => !rows.some(row => row.id === prevRow.id)), ...rows] : rows))
       setOffset(from + rows.length)
@@ -47,7 +53,7 @@ export function CollegePicker({
     } finally {
       if (runId === runIdRef.current) setLoading(false)
     }
-  }, [])
+  }, [mode])
 
   useEffect(() => {
     if (debounceRef.current) window.clearTimeout(debounceRef.current)
@@ -127,7 +133,11 @@ export function CollegePicker({
                     </span>
                     <span className="college-row-meta">
                       {hit.verified && <i className="college-verified">✓</i>}
-                      <i className="college-members">{hit.member_count} student{hit.member_count === 1 ? '' : 's'}</i>
+                      {hit.member_count != null ? (
+                        <i className="college-members">{hit.member_count} student{hit.member_count === 1 ? '' : 's'}</i>
+                      ) : (
+                        hit.verified && <i className="college-members">Verified campus</i>
+                      )}
                       {picked && <i className="college-picked-tick">✓</i>}
                     </span>
                   </button>

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Building2, ChartLine, FilePlus2, LayoutGrid, Search, Megaphone } from 'lucide-react'
+import { Building2, ChartLine, FilePlus2, LayoutGrid, Search, Megaphone, ShieldCheck, Sparkles } from 'lucide-react'
 import type {
   AdAnalytics,
   AdCampaignDetail,
@@ -20,9 +20,12 @@ import {
   searchAdColleges,
   setAdCampaignStatus,
 } from '../lib/ads'
+import { EXIT_CLASS_LABELS, type AdExitClass } from '../lib/brandMarketing'
+import BrandStudio from './ads/BrandStudio'
+import ReviewQueuePanel from './ads/ReviewQueuePanel'
 import CampaignWizard from './CampaignWizard'
 
-type Tab = 'overview' | 'campaigns' | 'colleges'
+type Tab = 'overview' | 'campaigns' | 'review' | 'colleges' | 'studio'
 
 const fmtDate = (iso: string | null) => {
   if (!iso) return '—'
@@ -173,8 +176,12 @@ export function AdsAdmin({ flash }: { flash: (message: string) => void }) {
 
       <nav className="ads-tabs" aria-label="Advertising sections">
         <button className={tab === 'overview' ? 'on' : ''} onClick={() => setTab('overview')}><LayoutGrid size={15}/> Overview</button>
+        <button className={tab === 'review' ? 'on' : ''} onClick={() => setTab('review')}>
+          <ShieldCheck size={15}/> Review &amp; Brands{(overview?.pending_review || 0) + (overview?.brands_pending || 0) > 0 ? ` (${(overview?.pending_review || 0) + (overview?.brands_pending || 0)})` : ''}
+        </button>
         <button className={tab === 'campaigns' ? 'on' : ''} onClick={() => setTab('campaigns')}><Megaphone size={15}/> Campaigns</button>
         <button className={tab === 'colleges' ? 'on' : ''} onClick={() => setTab('colleges')}><Building2 size={15}/> Colleges</button>
+        <button className={tab === 'studio' ? 'on' : ''} onClick={() => setTab('studio')}><Sparkles size={15}/> Brand Studio</button>
       </nav>
 
       {loadError && (
@@ -187,11 +194,19 @@ export function AdsAdmin({ flash }: { flash: (message: string) => void }) {
         <OverviewPanel overview={overview} campaigns={campaigns} onOpenDetail={openDetail} onOpenCreate={() => setTab('campaigns')}/>
       )}
 
+      {tab === 'review' && (
+        <ReviewQueuePanel flash={flash} onReviewed={() => void refresh()}/>
+      )}
+
       {tab === 'campaigns' && (
         <CampaignsPanel campaigns={campaigns} actionsFor={actionsFor} onOpenDetail={openDetail}/>
       )}
 
       {tab === 'colleges' && <CollegesPanel/>}
+
+      {tab === 'studio' && <BrandStudio isMember flash={flash} onOpenBrandLanding={(slug, cid) => {
+        window.location.hash = `#brand/${encodeURIComponent(slug)}${cid ? `?c=${encodeURIComponent(cid)}` : ''}`
+      }}/>}
     </section>
   )
 }
@@ -212,14 +227,14 @@ function OverviewPanel({
   if (!overview) return <p className="ads-state" role="status">Loading real advertising metrics…</p>
   const tiles: Array<{ label: string; value: string | number; hint?: string }> = [
     { label: 'Total campaigns', value: overview.total },
-    { label: 'Draft', value: overview.draft },
-    { label: 'Scheduled', value: overview.scheduled },
+    { label: 'Pending review', value: overview.pending_review ?? 0, hint: `${overview.brands_pending ?? 0} brands awaiting check` },
     { label: 'Active', value: overview.active },
-    { label: 'Paused', value: overview.paused },
-    { label: 'Completed', value: overview.completed },
+    { label: 'Scheduled', value: overview.scheduled },
     { label: 'Impressions', value: fmtInt(overview.impressions) },
     { label: 'Clicks', value: fmtInt(overview.clicks) },
     { label: 'Aggregate CTR', value: ctrOf(overview.clicks, overview.impressions) },
+    { label: 'QR Scans', value: fmtInt(overview.qr_scans ?? 0) },
+    { label: 'Ad Exits', value: fmtInt(overview.exits ?? 0) },
     { label: 'Ending within 3 days', value: overview.ending_soon, hint: 'active campaigns approaching their end date' },
   ]
   const endingSoon = (campaigns ?? [])
@@ -379,7 +394,7 @@ function CollegesPanel() {
               <b>{hit.short_name || hit.name}</b>
               <span>{hit.name}</span>
               <span>{[hit.city, hit.state].filter(Boolean).join(', ') || '—'}</span>
-              <span><i>{fmtInt(hit.member_count)} student{hit.member_count === 1 ? '' : 's'}</i>{hit.verified && <i className="college-verified">✓ verified</i>}</span>
+              <span>{hit.member_count != null && <i>{fmtInt(hit.member_count)} student{hit.member_count === 1 ? '' : 's'}</i>}{hit.verified && <i className="college-verified">✓ verified</i>}</span>
             </li>
           ))}
           {rows.length === 0 && <li className="ads-state">No colleges match “{q}”.</li>}
@@ -480,14 +495,36 @@ function CampaignDetail({
           </div>
 
           <div className="ads-detail-block">
-            <b>Performance</b>
-            <div className="ads-campaign-metrics">
+            <b>Performance &amp; Quality</b>
+            <div className="ads-campaign-metrics brand-metrics-5">
               <span><i>Impressions</i><b>{fmtInt(a.impressions)}</b></span>
               <span><i>Clicks</i><b>{fmtInt(a.clicks)}</b></span>
               <span><i>CTR</i><b>{ctrOf(a.clicks, a.impressions)}</b></span>
+              <span><i>QR Scans</i><b>{fmtInt(a.qr_scans ?? 0)}</b></span>
+              <span><i>Exits</i><b>{fmtInt(a.exits ?? 0)} ({a.exit_rate ?? 0}%)</b></span>
             </div>
             {a.impressions === 0 && <p className="ads-state">No impressions yet — CTR stays “—” until the campaign actually serves.</p>}
           </div>
+
+          {a.by_exit_class && a.by_exit_class.length > 0 && (
+            <div className="ads-detail-block">
+              <b>Ad Exit Class Breakdown</b>
+              <ul className="exit-breakdown-list">
+                {a.by_exit_class.map(row => {
+                  const totalExits = Math.max(1, a.exits ?? 1)
+                  const pct = Math.round((row.count / totalExits) * 100)
+                  const label = EXIT_CLASS_LABELS[row.exit_class as AdExitClass] || row.exit_class
+                  return (
+                    <li key={row.exit_class}>
+                      <span>{label}</span>
+                      <div className="exit-bar-track"><i style={{ width: `${pct}%` }}/></div>
+                      <b>{row.count} ({pct}%)</b>
+                    </li>
+                  )
+                })}
+              </ul>
+            </div>
+          )}
 
           {a.by_day.length > 0 && (
             <div className="ads-detail-block">
@@ -544,9 +581,11 @@ function CampaignDetail({
 function detailByStatus(status: CampaignStatus): Array<[CampaignStatus, string, string?]> | null {
   switch (status) {
     case 'draft': return [['scheduled', 'Schedule'], ['active', 'Publish now'], ['archived', 'Archive']]
+    case 'pending_review': return [['active', 'Publish now'], ['paused', 'Pause'], ['archived', 'Archive']]
     case 'scheduled': return [['paused', 'Pause'], ['draft', 'Back to draft'], ['archived', 'Archive']]
     case 'active': return [['paused', 'Pause'], ['completed', 'End now']]
     case 'paused': return [['active', 'Resume'], ['completed', 'End now'], ['draft', 'Back to draft'], ['archived', 'Archive']]
+    case 'rejected': return [['draft', 'Back to draft'], ['archived', 'Archive']]
     case 'completed': return [['archived', 'Archive']]
     case 'archived': return null
   }

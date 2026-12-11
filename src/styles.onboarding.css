@@ -1613,10 +1613,11 @@
 
 .reel-progress {
   flex: 1;
-  height: 18px;
+  height: 22px;
   display: flex;
   align-items: center;
   cursor: pointer;
+  touch-action: none;
 }
 
 .reel-track {

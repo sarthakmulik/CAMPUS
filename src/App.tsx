@@ -15,6 +15,8 @@ import { saveComposerDraft, loadComposerDraft, clearComposerDraft, type Composer
 import { DesktopHeader, DesktopNav } from './components/DesktopChrome'
 import { reconcilePush } from './lib/webPush'
 import { isNativeApp } from './platform/platform'
+import { isPollRetiredFromDiscovery } from './lib/polls'
+import { Keyboard } from '@capacitor/keyboard'
 import { hasNativeCamera, openNativeCamera } from './platform/nativeCamera'
 import { initNativeNavigation } from './platform/nativeNavigation'
 import { initNativePush, reconcileNativePush } from './platform/nativePush'
@@ -72,6 +74,8 @@ import { attachSheetDismiss } from './lib/sheetDismiss'
  */
 const StaffConsole = lazyWithRetry(() => import('./components/StaffConsole').then(m => ({ default: m.StaffConsole })))
 const AdsAdmin = lazyWithRetry(() => import('./components/AdsAdmin').then(m => ({ default: m.AdsAdmin })))
+const BrandStudio = lazyWithRetry(() => import('./components/ads/BrandStudio'))
+const BrandLandingModal = lazyWithRetry(() => import('./components/ads/BrandLandingModal'))
 const OnboardingWizard = lazyWithRetry(() => import('./components/OnboardingWizard'))
 const Communities = lazyWithRetry(() => import('./components/Communities'))
 const Events = lazyWithRetry(() => import('./components/Events'))
@@ -1036,7 +1040,7 @@ function CAMPUSApp() {
   useEffect(() => {
     if (didStaffLandingRef.current) return
     if (status !== 'member' || pendingNav || requestedView) return
-    if (typeof window !== 'undefined' && /^#(p|c|e|m|chat|u|pulse|confessions)/i.test(window.location.hash)) {
+    if (typeof window !== 'undefined' && /^#(p|c|e|m|chat|u|pulse|confessions|brand)/i.test(window.location.hash)) {
       didStaffLandingRef.current = true
       return
     }
@@ -1056,7 +1060,10 @@ function CAMPUSApp() {
       setMutedHandles([])
       setFollowPicks([])
       setSponsoredAds([])
+      setDiscoverAds([])
+      setReelsAds([])
       setHiddenAdIds([])
+      setMutedBrandIds([])
       sponsoredLoadedRef.current = false
       didStaffLandingRef.current = false
       warmedMemberRef.current = null
@@ -1391,6 +1398,14 @@ function CAMPUSApp() {
 
   const visiblePosts = useMemo(() => {
     const myCollegeId = profile?.college_id ?? null
+    const followSet = new Set(following)
+    const retiredPollSignature = feedTab === 'For You'
+      ? posts
+          .filter(p => p.kind === 'poll' && isPollRetiredFromDiscovery(p, pollStateMap[p.id], { following: followSet }))
+          .map(p => p.id)
+          .sort()
+          .join(',')
+      : ''
     const idSignature = posts.map(p => p.id).slice().sort().join(',')
     const structureKey = [
       feedTab,
@@ -1399,6 +1414,7 @@ function CAMPUSApp() {
       myCollegeId ?? '',
       consentState.personalizationEnabled ? '1' : '0',
       feedTab === 'Following' ? following.join(',') : '',
+      retiredPollSignature,
       blockedHandles.join(','),
       mutedHandles.join(','),
       idSignature,
@@ -1418,9 +1434,11 @@ function CAMPUSApp() {
     // used to match on display text.
     const isMine = (post: CampusPost) => Boolean(myCollegeId) && post.collegeId === myCollegeId
     if (feedTab === 'For You') {
-      const followSet = new Set(following)
       const scope = user?.id ?? 'anon'
-      const ranked = rankForYouFeed(result, {
+      const activeDiscoveryPool = result.filter(
+        p => !isPollRetiredFromDiscovery(p, pollStateMap[p.id], { following: followSet }),
+      )
+      const ranked = rankForYouFeed(activeDiscoveryPool, {
         model: peekUserModel(scope),
         personalizationEnabled: consentState.personalizationEnabled,
         followHandles: followSet,
@@ -1429,6 +1447,7 @@ function CAMPUSApp() {
         blockedHandles: new Set(blockedHandles),
         mutedHandles: new Set(mutedHandles),
         seedKey: `${scope}:${new Date().toISOString().slice(0, 10)}`,
+        pollStates: pollStateMap,
       })
       const ordered = ranked.map(entry => entry.post)
       feedOrderLockRef.current = { key: structureKey, ids: ordered.map(p => p.id) }
@@ -1453,7 +1472,7 @@ function CAMPUSApp() {
     }
     feedOrderLockRef.current = { key: structureKey, ids: result.map(p => p.id) }
     return result
-  }, [posts, feedTab, following, blockedHandles, mutedHandles, profile?.college_id, profile?.academic?.collegeName, profile?.academic?.collegeShortName, consentState.personalizationEnabled, algoVersion, user?.id])
+  }, [posts, feedTab, following, blockedHandles, mutedHandles, pollStateMap, profile?.college_id, profile?.academic?.collegeName, profile?.academic?.collegeShortName, consentState.personalizationEnabled, algoVersion, user?.id])
 
   // Warm the top slice whenever the active Home tab slice changes.
   useEffect(() => {
@@ -1468,27 +1487,47 @@ function CAMPUSApp() {
    * once per session. A student of a non-targeted college gets an empty
    * payload and sees no card at all; nothing presumes global reach. */
   const [sponsoredAds, setSponsoredAds] = useState<SponsoredAd[]>([])
+  const [discoverAds, setDiscoverAds] = useState<SponsoredAd[]>([])
+  const [reelsAds, setReelsAds] = useState<SponsoredAd[]>([])
   const [hiddenAdIds, setHiddenAdIds] = useState<string[]>([])
+  const [mutedBrandIds, setMutedBrandIds] = useState<string[]>([])
+  const [brandLanding, setBrandLanding] = useState<{
+    slug: string
+    campaignId?: string | null
+    source?: 'qr' | 'share_link' | 'profile_card'
+  } | null>(null)
   const hiddenAdRef = useRef<string[]>([])
   useEffect(() => { hiddenAdRef.current = hiddenAdIds }, [hiddenAdIds])
   const sponsoredLoadedRef = useRef(false)
   useEffect(() => {
     if (!configured || status !== 'member' || sponsoredLoadedRef.current) return
     sponsoredLoadedRef.current = true
-    ads.fetchSponsoredAds(2)
+    ads.fetchSponsoredAds(2, 'feed')
       .then(loaded => setSponsoredAds(loaded.filter(ad => !hiddenAdRef.current.includes(ad.id))))
       .catch(() => { /* no ads is a fine feed — never disturb it */ })
+    ads.fetchSponsoredAds(1, 'discover')
+      .then(loaded => setDiscoverAds(loaded.filter(ad => !hiddenAdRef.current.includes(ad.id))))
+      .catch(() => { /* optional discover placement */ })
+    ads.fetchSponsoredAds(1, 'reels')
+      .then(loaded => setReelsAds(loaded.filter(ad => !hiddenAdRef.current.includes(ad.id))))
+      .catch(() => { /* optional reels placement */ })
   }, [configured, status])
 
-  /** Hidden ads stay hidden for this session (the server keeps frequency caps). */
+  /** Hidden ads and muted brands stay hidden for this session (server enforces expiry). */
   const hideAd = (id: string) => setHiddenAdIds(prev => prev.includes(id) ? prev : [...prev, id])
+  const muteAdBrand = (brandId: string) => setMutedBrandIds(prev => prev.includes(brandId) ? prev : [...prev, brandId])
+  const openBrandLanding = (slug: string, campaignId?: string | null, source: 'qr' | 'share_link' | 'profile_card' = 'profile_card') => {
+    setBrandLanding({ slug, campaignId: campaignId ?? null, source })
+  }
 
   /** Feed list with sponsored cards interleaved: first slot after post 2,
    *  then every 8th post, capped by the (already server-capped) payload. */
   const feedItems = useMemo(() => {
     const items: Array<{ kind: 'post'; post: CampusPost } | { kind: 'sponsored'; ad: SponsoredAd }> =
       visiblePosts.map(post => ({ kind: 'post' as const, post }))
-    const eligibleAds = sponsoredAds.filter(ad => !hiddenAdIds.includes(ad.id))
+    const eligibleAds = sponsoredAds.filter(
+      ad => !hiddenAdIds.includes(ad.id) && (!ad.brand_id || !mutedBrandIds.includes(ad.brand_id)),
+    )
     if (!eligibleAds.length) return items
     const out: typeof items = [...items]
     let adIdx = 0
@@ -1496,7 +1535,7 @@ function CAMPUSApp() {
       out.splice(i === 1 ? 2 : i, 0, { kind: 'sponsored' as const, ad: eligibleAds[adIdx++] })
     }
     return out
-  }, [visiblePosts, sponsoredAds, hiddenAdIds])
+  }, [visiblePosts, sponsoredAds, hiddenAdIds, mutedBrandIds])
 
   /* ---- gated actions (visitors get the sign-up prompt) ----------------- */
 
@@ -1722,8 +1761,21 @@ function CAMPUSApp() {
       // a hash change is a same-document navigation that creates a fresh
       // history entry with native null state — stamp it as a CAMPUS entry
       // carrying the current view so the in-app chain is never severed
-      if (/^#(p|c|e|m|chat|u)\//i.test(window.location.hash)) {
+      if (/^#(p|c|e|m|chat|u|brand)\//i.test(window.location.hash)) {
         navHistory.preserveCurrentEntry()
+      }
+      // Brand QR / deep links: #brand/<slug>?c=<campaignId>&src=qr
+      const brandMatch = /^#brand\/([a-z0-9_-]+)(?:\?(.+))?$/i.exec(window.location.hash)
+      if (brandMatch) {
+        const slug = decodeURIComponent(brandMatch[1])
+        const qp = new URLSearchParams(brandMatch[2] || '')
+        const cid = qp.get('c')
+        const srcParam = qp.get('src')
+        const src = srcParam === 'share_link' || srcParam === 'profile_card' ? srcParam : 'qr'
+        markWelcomeSeen()
+        setExplored(true)
+        setBrandLanding({ slug, campaignId: cid, source: src })
+        return
       }
       // Pulse deep links (quiz, trending, recap and nudge pushes): #pulse.
       // These notifications have no single post/quiz destination — the Pulse
@@ -2381,6 +2433,7 @@ function CAMPUSApp() {
       return
     }
     if (label !== activeNav) {
+      if (isNativeApp) tapHaptic(8)
       const isMobile = typeof window !== 'undefined' && window.matchMedia('(max-width: 650px)').matches
       const scroller = isMobile ? mainRef.current : null
       pageScrollMemory.current[activeNav] = scroller ? scroller.scrollTop : window.scrollY
@@ -2467,18 +2520,17 @@ function CAMPUSApp() {
   // (`.chrome-away` hides header + bottom nav while reading down a feed;
   // `.kb-away` slides only the bottom nav clear of an open keyboard).
   // DOM-only — no React re-render per scroll event.
+  const [chatsChromeLocked, setChatsChromeLocked] = useState(false)
+  useEffect(() => {
+    if (activeNav !== 'Chats') setChatsChromeLocked(false)
+  }, [activeNav])
   const shellRef = useRef<HTMLElement | null>(null)
   const searchOpenRef = useRef(searchOpen); searchOpenRef.current = searchOpen
   const menuButtonRef = useRef<HTMLButtonElement | null>(null)
-  const chromeClock = useRef({ lastTop: 0, accum: 0, hidden: false, freezeUntil: 0 })
-  // Hysteresis (px of travel in ONE direction before the state flips):
-  // near the top both bars are always visible; a horizontal swipe, drawer or
-  // search panel freezes the state; upward travel reveals early so the bars
-  // are back before the user reaches the top. After a self-made toggle the
-  // released padding changes the scroll area and the browser's scroll
-  // anchoring fires a ±(paddingDelta) compensation event ~9ms later — those
-  // artifacts are ignored (freeze = 300ms), real position always tracked.
-  const CHROME = { topZone: 64, hideAfter: 64, showAfter: 16, freeze: 300 }
+  const chromeClock = useRef({ lastTop: 0, accum: 0, hidden: false, filtersHidden: false, chatsNavHidden: false })
+  const chromeRafRef = useRef<number | null>(null)
+  const mobileQueryRef = useRef<MediaQueryList | null>(null)
+  const CHROME = { topZone: 56, hideAfter: 56, showAfter: 16, chatsHideAfter: 18, filtersTopZone: 14, filtersHideAfter: 14 }
 
   const updateChrome = (reset = false) => {
     const scroller = mainRef.current
@@ -2486,31 +2538,79 @@ function CAMPUSApp() {
     const header = mobileHeaderRef.current
     if (!scroller || !header) return
     const top = scroller.scrollTop
-    header.classList.toggle('scrolled', top > 6)
+    const isScrolled = top > 6
+    if (header.classList.contains('scrolled') !== isScrolled) {
+      header.classList.toggle('scrolled', isScrolled)
+    }
+    const mq = mobileQueryRef.current ?? (mobileQueryRef.current = window.matchMedia('(max-width: 650px)'))
+    const clearChatsClasses = () => {
+      if (!shell) return
+      if (shell.classList.contains('chats-filters-away')) shell.classList.remove('chats-filters-away')
+      if (shell.classList.contains('chats-nav-away')) shell.classList.remove('chats-nav-away')
+    }
     // desktop: the window owns scrolling — chrome is never hidden there
-    if (!window.matchMedia('(max-width: 650px)').matches) { chromeClock.current = { lastTop: top, accum: 0, hidden: false, freezeUntil: 0 }; return }
-    if (reset || !shell || shell.classList.contains('chrome-keep')) {
-      chromeClock.current = { lastTop: top, accum: 0, hidden: false, freezeUntil: 0 }
-      if (shell) shell.classList.remove('chrome-away')
+    if (!mq.matches) {
+      chromeClock.current = { lastTop: top, accum: 0, hidden: false, filtersHidden: false, chatsNavHidden: false }
+      if (shell && shell.classList.contains('chrome-away')) shell.classList.remove('chrome-away')
+      clearChatsClasses()
       return
     }
+    if (reset || !shell || shell.classList.contains('chrome-keep')) {
+      chromeClock.current = { lastTop: top, accum: 0, hidden: false, filtersHidden: false, chatsNavHidden: false }
+      if (shell && shell.classList.contains('chrome-away')) shell.classList.remove('chrome-away')
+      clearChatsClasses()
+      return
+    }
+    const isChatsInbox = activeNavRef.current === 'Chats'
+    const shortChatsInbox = isChatsInbox && (scroller.scrollHeight - scroller.clientHeight < 28)
     const clock = chromeClock.current
     const delta = top - clock.lastTop
     clock.lastTop = top
-    if (top <= CHROME.topZone) {
-      clock.accum = 0
+
+    if (isChatsInbox) {
+      // Chats keeps the top bar, "Chats" heading, "New group", and search bar visible:
+      // scrolling down only tucks filter pills into the search bar and slides the bottom nav away.
       clock.hidden = false
-      clock.freezeUntil = 0
-    } else if (performance.now() < clock.freezeUntil) {
-      // inside the anchor-compensation window: track position, change nothing
-    } else if (delta > 0.5) {
-      clock.accum = clock.accum > 0 ? clock.accum + delta : delta
-      if (clock.accum >= CHROME.hideAfter) { clock.hidden = true; clock.accum = 0; clock.freezeUntil = performance.now() + CHROME.freeze }
-    } else if (delta < -0.5) {
-      clock.accum = clock.accum < 0 ? clock.accum + delta : delta
-      if (clock.accum <= -CHROME.showAfter) { clock.hidden = false; clock.accum = 0; clock.freezeUntil = performance.now() + CHROME.freeze }
+      if (shortChatsInbox || top <= CHROME.filtersTopZone) {
+        clock.accum = 0
+        clock.filtersHidden = false
+        clock.chatsNavHidden = false
+      } else if (delta > 0.5) {
+        clock.accum = clock.accum > 0 ? clock.accum + delta : delta
+        if (clock.accum >= CHROME.filtersHideAfter) clock.filtersHidden = true
+        if (clock.accum >= CHROME.chatsHideAfter) clock.chatsNavHidden = true
+      } else if (delta < -0.5) {
+        clock.accum = clock.accum < 0 ? clock.accum + delta : delta
+        if (clock.accum <= -CHROME.showAfter) {
+          clock.filtersHidden = false
+          clock.chatsNavHidden = false
+          clock.accum = 0
+        }
+      }
+    } else {
+      clock.filtersHidden = false
+      clock.chatsNavHidden = false
+      if (top <= CHROME.topZone) {
+        clock.accum = 0
+        clock.hidden = false
+      } else if (delta > 0.5) {
+        clock.accum = clock.accum > 0 ? clock.accum + delta : delta
+        if (clock.accum >= CHROME.hideAfter) { clock.hidden = true; clock.accum = 0 }
+      } else if (delta < -0.5) {
+        clock.accum = clock.accum < 0 ? clock.accum + delta : delta
+        if (clock.accum <= -CHROME.showAfter) { clock.hidden = false; clock.accum = 0 }
+      }
     }
-    shell.classList.toggle('chrome-away', clock.hidden)
+
+    if (shell.classList.contains('chrome-away') !== clock.hidden) {
+      shell.classList.toggle('chrome-away', clock.hidden)
+    }
+    if (shell.classList.contains('chats-filters-away') !== clock.filtersHidden) {
+      shell.classList.toggle('chats-filters-away', clock.filtersHidden)
+    }
+    if (shell.classList.contains('chats-nav-away') !== clock.chatsNavHidden) {
+      shell.classList.toggle('chats-nav-away', clock.chatsNavHidden)
+    }
   }
 
   // restore each page's scroll depth synchronously before paint (mobile only —
@@ -2520,7 +2620,7 @@ function CAMPUSApp() {
     if (!window.matchMedia('(max-width: 650px)').matches) return
     const scroller = mainRef.current
     if (!scroller) return
-    if (activeNav === 'Discover' || dmThread) {
+    if (activeNav === 'Discover' || dmThread || confessionsOpen) {
       scroller.scrollTop = 0
       updateChrome(true)
       return
@@ -2528,7 +2628,7 @@ function CAMPUSApp() {
     const saved = pageScrollMemory.current[activeNav]
     scroller.scrollTop = typeof saved === 'number' ? saved : 0
     updateChrome(true)
-  }, [activeNav, dmThread])
+  }, [activeNav, dmThread, confessionsOpen])
   const slideTimer = useRef<number | null>(null)
   const swipe = useRef({
     startX: 0, startY: 0, lastX: 0, lastT: 0, prevX: 0, prevT: 0,
@@ -2670,12 +2770,6 @@ function CAMPUSApp() {
         }
       }
 
-      if (!event.cancelable) {
-        state.active = false
-        clearDragStyles()
-        return
-      }
-
       const now = performance.now()
       const dt = now - state.prevT
       if (dt > 0) state.vel = (touch.clientX - state.prevX) / dt
@@ -2683,22 +2777,17 @@ function CAMPUSApp() {
       state.dx = dx
       state.lastX = touch.clientX; state.lastT = now
 
-      // once the gesture is ours, the page must not scroll natively — this
-      // keeps Chrome's toolbar (and the fixed bottom nav anchored to it)
-      // perfectly still during the drag
-      event.preventDefault()
-
       const width = main.clientWidth
       if (state.mode === 'page') {
         main.classList.add('swiping')
         const shift = Math.max(-width * 0.85, Math.min(width * 0.85, dx * 0.88))
-        main.style.transform = `translateX(${shift}px)`
+        main.style.transform = `translate3d(${shift}px, 0, 0)`
       } else if (state.mode === 'sidebar') {
         const sidebar = sidebarRef.current
         if (sidebar) {
           sidebar.classList.add('swiping')
           const shown = Math.min(Math.max(dx, 0), width)
-          sidebar.style.transform = `translateX(${shown - sidebar.offsetWidth}px)`
+          sidebar.style.transform = `translate3d(${shown - sidebar.offsetWidth}px, 0, 0)`
         }
       }
     }
@@ -2750,13 +2839,19 @@ function CAMPUSApp() {
     }
 
     main.addEventListener('touchstart', onSwipeStart, { passive: true })
-    // non-passive so a decided horizontal gesture can freeze native scrolling
-    main.addEventListener('touchmove', onSwipeMove, { passive: false })
+    // All touch listeners remain passive so Android/Blink compositor scrolling
+    // stays locked at 60/120fps without waiting on the JS main thread; `.swiping`
+    // locks vertical scroll via CSS `touch-action: none` once horizontal drag wins.
+    main.addEventListener('touchmove', onSwipeMove, { passive: true })
     main.addEventListener('touchend', finishOrCancel, { passive: true })
     main.addEventListener('touchcancel', finishOrCancel, { passive: true })
-    // scroll-edge header: track the scroller directly (on mobile the pages
-    // scroll inside .main-column — the window never scrolls)
-    const onScrollEdge = () => updateChrome()
+    const onScrollEdge = () => {
+      if (chromeRafRef.current !== null) return
+      chromeRafRef.current = window.requestAnimationFrame(() => {
+        chromeRafRef.current = null
+        updateChrome()
+      })
+    }
     main.addEventListener('scroll', onScrollEdge, { passive: true })
     onScrollEdge()
     cleanupRef.current = () => {
@@ -2765,6 +2860,10 @@ function CAMPUSApp() {
       main.removeEventListener('touchend', finishOrCancel)
       main.removeEventListener('touchcancel', finishOrCancel)
       main.removeEventListener('scroll', onScrollEdge)
+      if (chromeRafRef.current !== null) {
+        window.cancelAnimationFrame(chromeRafRef.current)
+        chromeRafRef.current = null
+      }
       if (slideTimer.current) window.clearTimeout(slideTimer.current)
       for (const id of pendingDragTimers.current) window.clearTimeout(id)
       pendingDragTimers.current = []
@@ -2833,10 +2932,11 @@ function CAMPUSApp() {
   }, [mobileMenu])
 
   /* ---- keyboard vs. the floating nav -----------------------------------------
-     interactive-widget=resizes-content already raises the whole layout when
-     the IME opens, but the floating nav would still sit on the composer's
-     action row — so a text-input focus slides ONLY the nav out of the way
-     (header + search stay reachable), and blur brings it back. */
+     Only hide the bottom pill when a REAL virtual IME keyboard reduces viewport
+     height (via @capacitor/keyboard on Android/iOS or visualViewport shrink on
+     mobile browsers). Simply focusing an inline textarea without a virtual
+     keyboard (e.g., hardware keyboard or desktop mobile preview) keeps the
+     bottom bar visible cleanly instead of breaking the UI. */
   useEffect(() => {
     const opensKeyboard = (el: Element | null) => {
       if (!(el instanceof HTMLElement)) return false
@@ -2846,19 +2946,53 @@ function CAMPUSApp() {
       }
       return false
     }
-    const onFocusIn = (event: FocusEvent) => {
-      if (opensKeyboard(event.target as Element) && isMobileViewport()) shellRef.current?.classList.add('kb-away')
+
+    let nativeImeVisible = false
+    let baselineHeight = typeof window !== 'undefined'
+      ? Math.max(window.innerHeight, window.visualViewport?.height ?? window.innerHeight)
+      : 0
+
+    const syncKbClass = () => {
+      if (!isMobileViewport()) {
+        shellRef.current?.classList.remove('kb-away')
+        return
+      }
+      const focusEditable = opensKeyboard(document.activeElement)
+      const vvHeight = window.visualViewport?.height ?? window.innerHeight
+      if (!focusEditable && !nativeImeVisible) {
+        baselineHeight = Math.max(baselineHeight, vvHeight, window.innerHeight)
+      }
+      const viewportShrunk = (baselineHeight - vvHeight) > 120
+      const shouldHide = nativeImeVisible || (focusEditable && viewportShrunk)
+      shellRef.current?.classList.toggle('kb-away', shouldHide)
     }
-    const onFocusOut = (event: FocusEvent) => {
-      if (!isMobileViewport()) return
-      const next = event.relatedTarget ?? document.activeElement
-      if (!opensKeyboard(next as Element | null)) shellRef.current?.classList.remove('kb-away')
+
+    const onFocusChange = () => { window.setTimeout(syncKbClass, 40) }
+    const onResize = () => syncKbClass()
+
+    document.addEventListener('focusin', onFocusChange)
+    document.addEventListener('focusout', onFocusChange)
+    window.visualViewport?.addEventListener('resize', onResize)
+    window.addEventListener('resize', onResize)
+
+    const nativeHandles: Array<{ remove: () => Promise<void> }> = []
+    if (isNativeApp) {
+      Promise.all([
+        Keyboard.addListener('keyboardWillShow', () => { nativeImeVisible = true; syncKbClass() }),
+        Keyboard.addListener('keyboardDidShow', () => { nativeImeVisible = true; syncKbClass() }),
+        Keyboard.addListener('keyboardWillHide', () => { nativeImeVisible = false; syncKbClass() }),
+        Keyboard.addListener('keyboardDidHide', () => { nativeImeVisible = false; syncKbClass() }),
+      ])
+        .then(hs => { nativeHandles.push(...hs) })
+        .catch(() => { /* ignore if Keyboard plugin unavailable */ })
     }
-    document.addEventListener('focusin', onFocusIn)
-    document.addEventListener('focusout', onFocusOut)
+
     return () => {
-      document.removeEventListener('focusin', onFocusIn)
-      document.removeEventListener('focusout', onFocusOut)
+      document.removeEventListener('focusin', onFocusChange)
+      document.removeEventListener('focusout', onFocusChange)
+      window.visualViewport?.removeEventListener('resize', onResize)
+      window.removeEventListener('resize', onResize)
+      nativeHandles.forEach(h => { void h.remove() })
     }
   }, [])
 
@@ -2951,6 +3085,7 @@ function CAMPUSApp() {
       audience?: 'public' | 'college'
       thumbnailUrl?: string | null
       storageProvider?: StorageProvider
+      stayOnConfessions?: boolean
     } = {},
   ): Promise<'posted' | 'error'> => {
     const anonymous = kind === 'confession'
@@ -2993,7 +3128,7 @@ function CAMPUSApp() {
         setPosts(current => current.some(p => p.id === post.id)
           ? current.map(p => p.id === post.id ? post : p)
           : [post, ...current])
-        if (composerSource === 'confessions' && kind === 'confession') {
+        if ((composerSource === 'confessions' || options.stayOnConfessions) && kind === 'confession') {
           // published from the Confessions page: stay on it and let it refresh
           setConfRefreshSeq(seq => seq + 1)
           return 'posted'
@@ -3020,12 +3155,32 @@ function CAMPUSApp() {
           kind, tag: identity.college,
         }
     setPosts(current => [post, ...current])
+    if (options.stayOnConfessions && kind === 'confession') {
+      setConfRefreshSeq(seq => seq + 1)
+      return 'posted'
+    }
     setActiveNav('Home'); setFeedTab('For You')
     onProgress?.('')
     flash(anonymous
       ? 'Confession added to your feed — stored on this device only (no database connected).'
       : 'Post added to your feed — stored on this device only (no database connected).')
     return 'posted'
+  }
+
+  /** Inline publish directly from the Confessions destination (no drawer modal). */
+  const publishInlineConfession = async (
+    body: string,
+    audience: 'public' | 'college',
+    postId: string,
+  ): Promise<boolean> => {
+    if (!body.trim()) return false
+    if (!assertCanPublish()) return false
+    const result = await publishPostCore(body, 'confession', null, undefined, {
+      postId,
+      audience,
+      stayOnConfessions: true,
+    })
+    return result === 'posted'
   }
 
   /* ---- edit / delete own posts ------------------------------------------- */
@@ -3390,8 +3545,8 @@ function CAMPUSApp() {
   }
 
   /* detail screens own page-level sticky bars and search keeps the header in
-     reach — the scroll-away behavior only applies to plain feed-style tabs */
-  const chromePersistent = Boolean(dmThread || confessionsOpen || searchOpen || openCommunityId || openEventSlug || openListingSlug)
+     reach — Confessions slides bars away on scroll just like the Home Feed */
+  const chromePersistent = Boolean(dmThread || searchOpen || openCommunityId || openEventSlug || openListingSlug || (activeNav === 'Chats' && chatsChromeLocked))
 
   /* One search surface, mounted once. Desktop puts it in the header's search
      slot; mobile keeps it in the flow above the feed. The query, the debounce
@@ -3471,15 +3626,13 @@ function CAMPUSApp() {
               <Icon size={21} strokeWidth={activeNav === label ? 2.4 : 2}/><span>{label}</span>
             </button>
           ))}
+          <button className={`nav-item ${activeNav === 'Advertising' ? 'active' : ''}`} onClick={() => navigate('Advertising')} title={isStaff ? 'Advertising' : 'Brand Studio'}>
+            <Megaphone size={21} strokeWidth={activeNav === 'Advertising' ? 2.4 : 2}/><span>{isStaff ? 'Advertising' : 'Brand Studio'}</span>
+          </button>
           {isStaff && (
-            <>
-              <button className={`nav-item ${activeNav === 'Staff Console' ? 'active' : ''}`} onClick={() => navigate('Staff Console')} title="Staff Console">
-                <ShieldCheck size={21} strokeWidth={activeNav === 'Staff Console' ? 2.4 : 2}/><span>Staff Console</span>
-              </button>
-              <button className={`nav-item ${activeNav === 'Advertising' ? 'active' : ''}`} onClick={() => navigate('Advertising')} title="Advertising">
-                <Megaphone size={21} strokeWidth={activeNav === 'Advertising' ? 2.4 : 2}/><span>Advertising</span>
-              </button>
-            </>
+            <button className={`nav-item ${activeNav === 'Staff Console' ? 'active' : ''}`} onClick={() => navigate('Staff Console')} title="Staff Console">
+              <ShieldCheck size={21} strokeWidth={activeNav === 'Staff Console' ? 2.4 : 2}/><span>Staff Console</span>
+            </button>
           )}
         </nav>
         {/* Desktop-only grouped nav (display:none below 651px). The flat
@@ -3544,6 +3697,7 @@ function CAMPUSApp() {
             requireAuth={requireAuth}
             notify={message => { flash(message) }}
             onShareConfession={() => { openComposer('confession', 'confessions') }}
+            onPublishConfession={publishInlineConfession}
             onBack={() => { if (!navHistory.popSubviewEntry()) setConfessionsOpen(false) }}
             refreshSeq={confRefreshSeq}
             patch={confessPatch}
@@ -3630,8 +3784,11 @@ function CAMPUSApp() {
               ? <SponsoredCard
                   key={`ad-${item.ad.id}`}
                   ad={item.ad}
+                  placement="feed"
                   flash={flash}
                   onHide={() => hideAd(item.ad.id)}
+                  onMuteBrand={muteAdBrand}
+                  onOpenBrand={(slug, cid) => openBrandLanding(slug, cid, 'profile_card')}
                 />
               : <PostCard
               key={item.post.id}
@@ -3686,6 +3843,10 @@ function CAMPUSApp() {
                 autoOpenId={reelAutoOpen?.id ?? null}
                 autoOpenPost={reelAutoOpen?.seedPost ?? null}
                 onAutoOpened={() => setReelAutoOpen(null)}
+                sponsoredAds={reelsAds.filter(ad => !hiddenAdIds.includes(ad.id) && (!ad.brand_id || !mutedBrandIds.includes(ad.brand_id)))}
+                onHideAd={hideAd}
+                onMuteBrand={muteAdBrand}
+                onOpenBrand={(slug, cid) => openBrandLanding(slug, cid, 'profile_card')}
               />
             : activeNav === 'Chats'
               ? <Chats
@@ -3700,6 +3861,7 @@ function CAMPUSApp() {
                   onMobileThreadChange={handleMobileThreadChange}
                   closeThreadRequest={threadCloseSeq}
                   requestThreadBack={() => navHistory.popThreadEntry()}
+                  onInboxChromeLockChange={setChatsChromeLocked}
                 />
               : activeNav === 'Profile'
               ? <Profile
@@ -3848,43 +4010,60 @@ function CAMPUSApp() {
                       }}
                     />
                 : activeNav === 'Search'
-                  ? <Discovery
-                      key="search"
-                      identity={identity && user ? { id: user.id, name: identity.name, username: identity.username, initials: identity.initials, college: identity.college } : null}
-                      isMember={status === 'member'}
-                      configured={configured}
-                      caps={caps}
-                      colleges={colleges}
-                      clubs={clubs}
-                      following={following}
-                      trends={trends}
-                      trendsPending={trendsPending}
-                      blockedHandles={blockedHandles}
-                      mutedHandles={mutedHandles}
-                      query={searchQuery}
-                      myCollegeId={profile?.college_id ?? null}
-                      requireAuth={requireAuth}
-                      notify={flash}
-                      onQuery={submitSearch}
-                      onClearQuery={clearSearchQuery}
-                      onOpenSearch={() => setSearchOpen(true)}
-                      onOpenProfile={openMentionProfile}
-                      onToggleFollow={toggleFollowFor}
-                      onOpenPost={post => openPostDetail(post)}
-                      pollStateMap={pollStateMap}
-                      onPollStates={map => setPollStateMap(current => ({ ...current, ...map }))}
-                      onVote={votePoll}
-                      onLike={toggleLike}
-                      onSave={toggleSave}
-                      onRepost={toggleRepost}
-                      onComment={openComments}
-                      onShare={sharePost}
-                      onOpenCommunity={clubId => { navigate('Communities'); setOpenCommunityId(clubId); setCommunityTab(null) }}
-                      onOpenEvent={slug => { navigate('Events'); setOpenEventSlug(slug) }}
-                      onNavigate={navigate}
-                      collegeToOpen={exploreCollegeHit}
-                      onCollegeConsumed={() => setExploreCollegeHit(null)}
-                    />
+                  ? <>
+                      <Discovery
+                        key="search"
+                        identity={identity && user ? { id: user.id, name: identity.name, username: identity.username, initials: identity.initials, college: identity.college } : null}
+                        isMember={status === 'member'}
+                        configured={configured}
+                        caps={caps}
+                        colleges={colleges}
+                        clubs={clubs}
+                        following={following}
+                        trends={trends}
+                        trendsPending={trendsPending}
+                        blockedHandles={blockedHandles}
+                        mutedHandles={mutedHandles}
+                        query={searchQuery}
+                        myCollegeId={profile?.college_id ?? null}
+                        requireAuth={requireAuth}
+                        notify={flash}
+                        onQuery={submitSearch}
+                        onClearQuery={clearSearchQuery}
+                        onOpenSearch={() => setSearchOpen(true)}
+                        onOpenProfile={openMentionProfile}
+                        onToggleFollow={toggleFollowFor}
+                        onOpenPost={post => openPostDetail(post)}
+                        pollStateMap={pollStateMap}
+                        onPollStates={map => setPollStateMap(current => ({ ...current, ...map }))}
+                        onVote={votePoll}
+                        onLike={toggleLike}
+                        onSave={toggleSave}
+                        onRepost={toggleRepost}
+                        onComment={openComments}
+                        onShare={sharePost}
+                        onOpenCommunity={clubId => { navigate('Communities'); setOpenCommunityId(clubId); setCommunityTab(null) }}
+                        onOpenEvent={slug => { navigate('Events'); setOpenEventSlug(slug) }}
+                        onNavigate={navigate}
+                        collegeToOpen={exploreCollegeHit}
+                        onCollegeConsumed={() => setExploreCollegeHit(null)}
+                      />
+                      {discoverAds
+                        .filter(ad => !hiddenAdIds.includes(ad.id) && (!ad.brand_id || !mutedBrandIds.includes(ad.brand_id)))
+                        .slice(0, 1)
+                        .map(ad => (
+                          <div key={`disc-ad-${ad.id}`} style={{ marginTop: 12 }}>
+                            <SponsoredCard
+                              ad={ad}
+                              placement="discover"
+                              flash={flash}
+                              onHide={() => hideAd(ad.id)}
+                              onMuteBrand={muteAdBrand}
+                              onOpenBrand={(slug, cid) => openBrandLanding(slug, cid, 'profile_card')}
+                            />
+                          </div>
+                        ))}
+                    </>
                 : infoNav.includes(activeNav)
               ? <InfoPage name={activeNav}/>
               : activeNav === 'Staff Console'
@@ -3894,7 +4073,12 @@ function CAMPUSApp() {
               : activeNav === 'Advertising'
                 ? isStaff
                   ? <AdsAdmin flash={flash}/>
-                  : <SectionPage name="Advertising" onCreate={openComposer} onSignIn={() => setAuthMode('signup')} isMember={status === 'member'} displayName={identity.name}/>
+                  : <BrandStudio
+                      isMember={status === 'member'}
+                      onSignIn={() => setAuthMode('signup')}
+                      onOpenBrandLanding={(slug, cid) => openBrandLanding(slug, cid, 'profile_card')}
+                      flash={flash}
+                    />
               : activeNav === 'Campus Pulse'
                 ? <Pulse
                     key="pulse"
@@ -4026,7 +4210,7 @@ function CAMPUSApp() {
           </section>
         )}
 
-        <button className="advertise-panel" onClick={() => { if (isStaff) navigate('Advertising'); else flash('Advertising on CAMPUS is managed by the campus admin team.') }}><span><Megaphone size={17}/> Advertise on CAMPUS</span><small>{isStaff ? 'Manage sponsored campaigns, college targeting and analytics.' : 'First-party sponsored posts, delivered by college targeting.'}</small></button>
+        <button className="advertise-panel" onClick={() => navigate('Advertising')}><span><Megaphone size={17}/> {isStaff ? 'Advertise on CAMPUS' : 'Brand Studio & Ads'}</span><small>{isStaff ? 'Manage sponsored campaigns, reviews, brands and analytics.' : 'Create your Brand ID, QR Pass and campus-targeted ads.'}</small></button>
 
         <footer className="right-footer">
           <div className="footer-links">
@@ -4296,6 +4480,23 @@ function CAMPUSApp() {
           onCancel={() => setTrimOpen(false)}
         />
       ) : null}
+
+      {brandLanding && (
+        <PageSuspense>
+          <BrandLandingModal
+            slug={brandLanding.slug}
+            campaignId={brandLanding.campaignId}
+            source={brandLanding.source}
+            flash={flash}
+            onClose={() => {
+              setBrandLanding(null)
+              if (window.location.hash.startsWith('#brand/')) {
+                window.history.replaceState(null, '', window.location.pathname + window.location.search)
+              }
+            }}
+          />
+        </PageSuspense>
+      )}
 
       {modals}
     </div>

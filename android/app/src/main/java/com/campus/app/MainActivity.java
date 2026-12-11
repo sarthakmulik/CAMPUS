@@ -22,6 +22,8 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.provider.Settings;
+import android.view.Display;
+import android.view.WindowManager;
 import androidx.annotation.NonNull;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
@@ -154,6 +156,7 @@ public class MainActivity extends BridgeActivity {
                 }
             });
         }
+        enableHighRefreshRate();
         dismissSourceNotification(getIntent());
     }
 
@@ -936,9 +939,44 @@ public class MainActivity extends BridgeActivity {
                 null));
     }
 
+    /**
+     * Request the display's maximum supported refresh rate (90Hz/120Hz) at the
+     * current physical resolution so Chromium WebView vsyncs at 120fps on ProMotion/LTPO panels.
+     */
+    private void enableHighRefreshRate() {
+        try {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return;
+            Display display = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
+                    ? getDisplay()
+                    : getWindowManager().getDefaultDisplay();
+            if (display == null) return;
+            Display.Mode current = display.getMode();
+            Display.Mode[] modes = display.getSupportedModes();
+            if (current == null || modes == null || modes.length == 0) return;
+
+            Display.Mode best = current;
+            float bestRate = current.getRefreshRate();
+            for (Display.Mode m : modes) {
+                if (m.getPhysicalWidth() == current.getPhysicalWidth()
+                        && m.getPhysicalHeight() == current.getPhysicalHeight()
+                        && m.getRefreshRate() > bestRate + 0.5f) {
+                    best = m;
+                    bestRate = m.getRefreshRate();
+                }
+            }
+            WindowManager.LayoutParams lp = getWindow().getAttributes();
+            if (lp.preferredDisplayModeId != best.getModeId() || lp.preferredRefreshRate != bestRate) {
+                lp.preferredDisplayModeId = best.getModeId();
+                lp.preferredRefreshRate = bestRate;
+                getWindow().setAttributes(lp);
+            }
+        } catch (Throwable ignored) {}
+    }
+
     @Override
     public void onResume() {
         super.onResume();
+        enableHighRefreshRate();
         CampusMessagingService.setAppVisible(true);
         if (motionBridge != null) motionBridge.resumeIfNeeded();
         if (gpsBridge != null) gpsBridge.resumeIfNeeded();

@@ -65,6 +65,8 @@ type Props = {
   closeThreadRequest?: number
   /** In-app back arrow: let the shell pop the thread's history entry. */
   requestThreadBack?: () => boolean
+  /** Notifies app shell when inbox search/group input needs scroll chrome kept visible. */
+  onInboxChromeLockChange?: (locked: boolean) => void
 }
 
 const REACTIONS = ['👍', '❤️', '😂', '🎉', '🙏', '🔥', '👀', '💯'] as const
@@ -89,7 +91,7 @@ type ConfirmKind =
  */
 export default function Chats({
   identity, configured, autoOpen, onAutoOpened, initialDraft, onDraftConsumed, onOpenProfile,
-  onMobileThreadChange, closeThreadRequest, requestThreadBack,
+  onMobileThreadChange, closeThreadRequest, requestThreadBack, onInboxChromeLockChange,
 }: Props) {
   const [conversations, setConversations] = useState<ChatSummary[]>(() => db.peekChatInbox() ?? [])
   const conversationsRef = useRef<ChatSummary[]>([])
@@ -124,6 +126,7 @@ export default function Chats({
   } | null>(null)
   const [pressingRowId, setPressingRowId] = useState<string | null>(null)
   const [globalQuery, setGlobalQuery] = useState('')
+  const [searchFocused, setSearchFocused] = useState(false)
   const [globalPeopleHits, setGlobalPeopleHits] = useState<UnifiedSearchEntity[] | null>(null)
   const [globalHits, setGlobalHits] = useState<AllChatsSearchHit[] | null>(null)
   const [globalHasMore, setGlobalHasMore] = useState(false)
@@ -323,6 +326,8 @@ export default function Chats({
   const micStreamRef = useRef<MediaStream | null>(null)
   /** transient windows announce themselves for the scroll-dismiss listener */
   const attachMenuRootRef = useRef<HTMLDivElement | null>(null)
+  const listPaneRef = useRef<HTMLDivElement | null>(null)
+  const stickyChromeRef = useRef<HTMLDivElement | null>(null)
   const chatListScrollRef = useRef<HTMLDivElement | null>(null)
   const listFiltersRef = useRef<HTMLDivElement | null>(null)
   const listMenuRef = useRef<HTMLDivElement | null>(null)
@@ -1638,13 +1643,17 @@ export default function Chats({
     const vh = typeof window !== 'undefined'
       ? (window.visualViewport?.height ?? window.innerHeight)
       : 844
-    const filtersBottom = listFiltersRef.current?.getBoundingClientRect().bottom ?? 0
-    const listTop = chatListScrollRef.current?.getBoundingClientRect().top ?? 64
+    const filtersRect = listFiltersRef.current?.getBoundingClientRect()
+    const stickyRect = stickyChromeRef.current?.getBoundingClientRect()
+    const shell = listPaneRef.current?.closest('.app-shell')
+    const filtersTucked = Boolean(shell?.classList.contains('chats-filters-away') || shell?.classList.contains('chrome-away'))
+    const filtersBottom = filtersRect && !filtersTucked && filtersRect.bottom > 0 ? filtersRect.bottom : 0
+    const stickyBottom = stickyRect && stickyRect.bottom > 0 ? stickyRect.bottom : 0
     const isNarrow = vw <= 650
-    const mobileHeaderBottom = isNarrow
-      ? (document.querySelector('.mobile-header')?.getBoundingClientRect().bottom ?? 50)
-      : 64
-    const safeTopBoundary = Math.max(filtersBottom + 6, listTop, mobileHeaderBottom + 6)
+    const mobileHeaderRect = isNarrow ? document.querySelector('.mobile-header')?.getBoundingClientRect() : null
+    const mobileHeaderBottom = mobileHeaderRect && mobileHeaderRect.bottom > 0 ? mobileHeaderRect.bottom : 0
+    const desktopFloor = isNarrow ? 14 : 64
+    const safeTopBoundary = Math.max(filtersBottom + 6, stickyBottom + 6, mobileHeaderBottom + 6, desktopFloor)
     const bottomNavVisible = isNarrow && !kbOpen && !mobileThread
     const navRect = bottomNavVisible
       ? document.querySelector('.mobile-bottom-nav')?.getBoundingClientRect()
@@ -1854,8 +1863,10 @@ export default function Chats({
     const onScroll = (event: Event) => {
       cancelRowLongPress()
       const target = event.target
+      const mainScroller = chatListScrollRef.current?.closest('.main-column') ?? null
       const isChatScroller =
         target === chatListScrollRef.current
+        || target === mainScroller
         || target === scrollRef.current
         || target === document
       if (!isChatScroller) return
@@ -2198,11 +2209,41 @@ export default function Chats({
   })
 
   const searchActive = globalQuery.trim().length > 0
+  const inboxChromeLocked = Boolean(!mobileThread && (searchActive || searchFocused || groupPanel || listMenuState))
+
+  useEffect(() => {
+    onInboxChromeLockChange?.(inboxChromeLocked)
+    return () => onInboxChromeLockChange?.(false)
+  }, [inboxChromeLocked, onInboxChromeLockChange])
+
+  const totalUnread = conversations.reduce((sum, c) => sum + (c.archived ? 0 : c.unread), 0)
+
+  useLayoutEffect(() => {
+    const pane = listPaneRef.current
+    const filtersEl = listFiltersRef.current
+    if (!pane || !filtersEl || searchActive || groupPanel) return
+    const syncHeight = () => {
+      const h = filtersEl.offsetHeight
+      if (h > 0) pane.style.setProperty('--chats-filters-h', `${h}px`)
+    }
+    syncHeight()
+    if (typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(syncHeight)
+    ro.observe(filtersEl)
+    return () => ro.disconnect()
+  }, [searchActive, groupPanel, totalUnread])
+
+  const selectInboxFilter = useCallback((nextFilter: ListFilter) => {
+    if (nextFilter !== filter) tapHaptic(8)
+    setFilter(nextFilter)
+    const scroller = listPaneRef.current?.closest('.main-column')
+    if (scroller && scroller.scrollTop > 0) {
+      scroller.scrollTo({ top: 0, behavior: 'smooth' })
+    }
+  }, [filter])
   const menuConversation = listMenuState
     ? conversations.find(c => c.id === listMenuState.conversationId) ?? null
     : null
-
-  const totalUnread = conversations.reduce((sum, c) => sum + (c.archived ? 0 : c.unread), 0)
 
   /* receipts on my own newest message */
   const lastMineMessage = [...messages].reverse().find(m => m.senderId === identity?.id && !m.deletedAt)
@@ -2250,34 +2291,56 @@ export default function Chats({
 
   /* ---- render ------------------------------------------------------------- */
 
+  const unreadCount = conversations.filter(c => !c.archived && c.unread > 0).length
+  const filterPills = (
+    <div className="chats-filters" ref={listFiltersRef} role="tablist" aria-label="Conversation filters">
+      {([
+        ['all', `All${totalUnread ? ` (${unreadCount})` : ''}`],
+        ['unread', 'Unread'],
+        ['groups', 'Groups'],
+        ['archived', 'Archived'],
+      ] as [ListFilter, string][]).map(([key, label]) => (
+        <button key={key} className={`chats-filter-chip ${filter === key ? 'active' : ''}`} onClick={() => selectInboxFilter(key)}>{label}</button>
+      ))}
+    </div>
+  )
+
   return (
     <section className={`chats-page${kbOpen ? ' kb-open' : ''}`}>
-      <div className={`chats-list-pane ${mobileThread ? 'thread-open' : ''}`}>
-        <div className="chats-list-head">
-          <h1>Chats</h1>
-          <button className="new-group-button" onClick={() => { setGroupPanel(v => !v); setGroupError(null) }}>
-            <Users size={15}/><span>New group</span>
-          </button>
-        </div>
-
-        <div className="chats-global-search">
-          <Search size={15}/>
-          <input
-            aria-label="Search people or messages"
-            placeholder="Search people or messages..."
-            value={globalQuery}
-            maxLength={60}
-            onChange={event => setGlobalQuery(event.target.value)}
-          />
-          {globalQuery && (
-            <button
-              className="icon-button chats-search-clear"
-              aria-label="Clear search"
-              onClick={() => setGlobalQuery('')}
-            >
-              <X size={14}/>
+      <div ref={listPaneRef} className={`chats-list-pane ${mobileThread ? 'thread-open' : ''}`}>
+        <div className="chats-sticky-chrome" ref={stickyChromeRef}>
+          <div className="chats-list-head">
+            <h1>Chats</h1>
+            <button className="new-group-button" onClick={() => { setGroupPanel(v => !v); setGroupError(null) }}>
+              <Users size={15}/><span>New group</span>
             </button>
-          )}
+          </div>
+
+          <div className="chats-global-search-wrap">
+            <div className="chats-global-search">
+              <Search size={15}/>
+              <input
+                aria-label="Search people or messages"
+                placeholder="Search people or messages..."
+                value={globalQuery}
+                maxLength={60}
+                onFocus={() => setSearchFocused(true)}
+                onBlur={() => setSearchFocused(false)}
+                onChange={event => setGlobalQuery(event.target.value)}
+              />
+              {globalQuery && (
+                <button
+                  className="icon-button chats-search-clear"
+                  aria-label="Clear search"
+                  onClick={() => setGlobalQuery('')}
+                >
+                  <X size={14}/>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {!searchActive && !groupPanel && filterPills}
         </div>
 
         {searchActive && (
@@ -2437,17 +2500,8 @@ export default function Chats({
         )}
 
         {!searchActive && (
-          <>
-            <div className="chats-filters" ref={listFiltersRef} role="tablist" aria-label="Conversation filters">
-              {([
-                ['all', `All${totalUnread ? ` (${conversations.filter(c => !c.archived && c.unread > 0).length})` : ''}`],
-                ['unread', 'Unread'],
-                ['groups', 'Groups'],
-                ['archived', 'Archived'],
-              ] as [ListFilter, string][]).map(([key, label]) => (
-                <button key={key} className={`chats-filter-chip ${filter === key ? 'active' : ''}`} onClick={() => setFilter(key)}>{label}</button>
-              ))}
-            </div>
+          <div className={groupPanel ? 'chats-inbox-body is-group-open' : 'chats-inbox-body'}>
+            {groupPanel && filterPills}
 
             {listNotice && (
               <div className="chats-hint ok" role="status">
@@ -2571,7 +2625,7 @@ export default function Chats({
                 )
               })}
             </div>
-          </>
+          </div>
         )}
       </div>
 

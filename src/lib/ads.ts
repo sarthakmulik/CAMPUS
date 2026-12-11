@@ -35,19 +35,52 @@ export const CTA_LABELS: Record<CtaKey, string> = {
 
 export type CampaignStatus =
   | 'draft'
+  | 'pending_review'
   | 'scheduled'
   | 'active'
   | 'paused'
+  | 'rejected'
   | 'completed'
   | 'archived'
 
 export const STATUS_LABELS: Record<CampaignStatus, string> = {
   draft: 'Draft',
+  pending_review: 'In Review',
   scheduled: 'Scheduled',
   active: 'Active',
   paused: 'Paused',
+  rejected: 'Needs Changes',
   completed: 'Completed',
   archived: 'Archived',
+}
+
+export type AdFormat =
+  | 'image'
+  | 'video'
+  | 'carousel'
+  | 'slideshow'
+  | 'collection'
+  | 'story'
+  | 'reels'
+
+export type AdCreativeSlide = {
+  id: string
+  kind: 'image' | 'video'
+  media_url: string
+  thumb_url?: string | null
+  storage_provider?: 'imagekit' | 'b2' | 'supabase'
+  headline?: string | null
+  destination_url?: string | null
+  cta?: CtaKey | null
+}
+
+export type AdCollectionItem = {
+  id: string
+  title: string
+  price?: string | null
+  badge?: string | null
+  image_url: string
+  destination_url: string
 }
 
 /** Ad as served to a feed viewer (public-safe columns only). */
@@ -64,6 +97,20 @@ export type SponsoredAd = {
   creative_mime: string | null
   creative_thumb_url: string | null
   creative_duration_seconds: number | null
+  ad_format?: AdFormat
+  media_provider?: 'supabase' | 'imagekit' | 'b2' | 'hybrid'
+  creative_slides?: AdCreativeSlide[]
+  collection_items?: AdCollectionItem[]
+  brand_id?: string | null
+  brand_handle?: string | null
+  brand_name?: string | null
+  brand_verified?: boolean
+  brand_category?: string | null
+  brand_qr_slug?: string | null
+  objective?: 'awareness' | 'traffic' | 'event' | 'offer' | 'engagement'
+  campaign_qr_slug?: string | null
+  placements?: Array<'feed' | 'discover' | 'reels'>
+  target_college_name?: string | null
 }
 
 export type AdCollegeChip = {
@@ -138,20 +185,30 @@ export type AdAnalytics = {
   impressions: number
   clicks: number
   ctr: number
-  by_day: Array<{ day: string; impressions: number; clicks: number }>
+  exits?: number
+  qr_scans?: number
+  exit_rate?: number
+  by_exit_class?: Array<{ exit_class: string; count: number }>
+  by_day: Array<{ day: string; impressions: number; clicks: number; exits?: number }>
   by_college: Array<{ college: string; impressions: number; clicks: number; ctr: number }>
 }
 
 export type AdOverview = {
   total: number
   draft: number
+  pending_review?: number
   scheduled: number
   active: number
   paused: number
+  rejected?: number
   completed: number
   archived: number
   impressions: number
   clicks: number
+  exits?: number
+  qr_scans?: number
+  brands_total?: number
+  brands_pending?: number
   ctr: number
   ending_soon: number
 }
@@ -163,16 +220,18 @@ export type AdCollegeHit = {
   city: string | null
   state: string | null
   verified: boolean
-  member_count: number
+  member_count: number | null
 }
 
 /* --------------------------------------------------------------- helpers -- */
 
-const SITE_URL = (import.meta.env.VITE_SUPABASE_URL as string | undefined)?.replace(/\/$/, '') ?? ''
+const SITE_URL = (((import.meta as { env?: Record<string, string | undefined> }).env?.VITE_SUPABASE_URL) ?? '').replace(/\/$/, '')
 
-/** Public URL of a file stored in the `ad-media` bucket. */
+/** Public URL of a file stored in `ad-media`, ImageKit CDN, or Backblaze B2. */
 export function adMediaUrl(path: string | null | undefined): string | null {
-  if (!path || !SITE_URL) return null
+  if (!path) return null
+  if (/^https?:\/\//i.test(path) || path.startsWith('blob:') || path.startsWith('data:')) return path
+  if (!SITE_URL) return null
   return `${SITE_URL}/storage/v1/object/public/ad-media/${path}`
 }
 
@@ -185,14 +244,33 @@ async function rpc<T>(name: string, args: Record<string, unknown>, fallbackError
 
 /* ================================================================ DELIVERY */
 
-/** Ads currently serving for THIS signed-in viewer (server enforces targeting). */
-export async function fetchSponsoredAds(limit = 2): Promise<SponsoredAd[]> {
+/** Ads currently serving for THIS signed-in viewer (server enforces targeting & placement). */
+export async function fetchSponsoredAds(
+  limit = 2,
+  placement: 'feed' | 'discover' | 'reels' = 'feed',
+): Promise<SponsoredAd[]> {
   if (!supabase) return []
-  const rows = await rpc<Array<Record<string, unknown>>>('serve_sponsored_ads', { p_limit: limit }, 'Could not load sponsored posts.')
+  let rows: Array<Record<string, unknown>>
+  try {
+    rows = await rpc<Array<Record<string, unknown>>>(
+      'serve_sponsored_ads',
+      { p_limit: limit, p_placement: placement },
+      'Could not load sponsored posts.',
+    )
+  } catch {
+    if (placement !== 'feed') return []
+    rows = await rpc<Array<Record<string, unknown>>>(
+      'serve_sponsored_ads',
+      { p_limit: limit },
+      'Could not load sponsored posts.',
+    )
+  }
   return (rows ?? []).map(row => ({
     id: String(row.id),
     advertiser_name: String(row.advertiser_name),
-    advertiser_logo_url: (row.advertiser_logo_url as string | null) ?? null,
+    advertiser_logo_url:
+      (row.advertiser_logo_url as string | null) ??
+      adMediaUrl((row.brand_logo_path as string | null) ?? null),
     headline: String(row.headline),
     description: String(row.description),
     cta: row.cta as CtaKey,
@@ -202,6 +280,20 @@ export async function fetchSponsoredAds(limit = 2): Promise<SponsoredAd[]> {
     creative_mime: (row.creative_mime as string | null) ?? null,
     creative_thumb_url: adMediaUrl(row.creative_thumb_path as string),
     creative_duration_seconds: (row.creative_duration_seconds as number | null) ?? null,
+    ad_format: (row.ad_format as AdFormat) ?? undefined,
+    media_provider: (row.media_provider as SponsoredAd['media_provider']) ?? undefined,
+    creative_slides: Array.isArray(row.creative_slides) ? (row.creative_slides as AdCreativeSlide[]) : [],
+    collection_items: Array.isArray(row.collection_items) ? (row.collection_items as AdCollectionItem[]) : [],
+    brand_id: (row.brand_id as string | null) ?? null,
+    brand_handle: (row.brand_handle as string | null) ?? null,
+    brand_name: (row.brand_name as string | null) ?? null,
+    brand_verified: Boolean(row.brand_verified),
+    brand_category: (row.brand_category as string | null) ?? null,
+    brand_qr_slug: (row.brand_qr_slug as string | null) ?? null,
+    objective: (row.objective as SponsoredAd['objective']) ?? undefined,
+    campaign_qr_slug: (row.campaign_qr_slug as string | null) ?? null,
+    placements: (row.placements as SponsoredAd['placements']) ?? undefined,
+    target_college_name: (row.target_college_name as string | null) ?? null,
   }))
 }
 
@@ -317,10 +409,14 @@ export type AttachCreativeInput = {
   sizeBytes: number
   durationSeconds?: number | null
   thumbPath?: string | null
+  adFormat?: AdFormat
+  mediaProvider?: 'supabase' | 'imagekit' | 'b2' | 'hybrid'
+  creativeSlides?: AdCreativeSlide[]
+  collectionItems?: AdCollectionItem[]
 }
 
 export async function attachAdCreative(input: AttachCreativeInput): Promise<void> {
-  await rpc<void>('attach_sponsored_creative', {
+  const payload: Record<string, unknown> = {
     p_campaign: input.campaignId,
     p_kind: input.kind,
     p_mime: input.mime,
@@ -328,7 +424,12 @@ export async function attachAdCreative(input: AttachCreativeInput): Promise<void
     p_size_bytes: input.sizeBytes,
     p_duration_seconds: input.durationSeconds ?? null,
     p_thumb_path: input.thumbPath ?? null,
-  }, 'Could not attach the creative.')
+  }
+  if (input.adFormat) payload.p_ad_format = input.adFormat
+  if (input.mediaProvider) payload.p_media_provider = input.mediaProvider
+  if (input.creativeSlides) payload.p_creative_slides = input.creativeSlides
+  if (input.collectionItems) payload.p_collection_items = input.collectionItems
+  await rpc<void>('attach_sponsored_creative', payload, 'Could not attach the creative.')
 }
 
 export async function updateAdCampaign(

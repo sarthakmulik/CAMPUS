@@ -31,6 +31,7 @@ import type { CampusPost, PollState } from '../types'
 import type { AccountStatus } from '../lib/auth'
 import PostCard from './PostCard'
 import { registrationState } from './Events'
+import { tapHaptic } from '../platform/haptics'
 
 /**
  * My College — the personalized hub for the signed-in student's college.
@@ -305,10 +306,15 @@ export default function MyCollege({
     return withStamp
   }, [collegePosts])
 
-  const pollsFeed = useMemo(
-    () => collegePosts.filter(p => p.kind === 'poll'),
-    [collegePosts],
-  )
+  const pollsFeed = useMemo(() => {
+    const list = collegePosts.filter(p => p.kind === 'poll')
+    return list.sort((a, b) => {
+      const aOpen = (pollStateMap[a.id] ?? localPolls[a.id])?.isOpen !== false
+      const bOpen = (pollStateMap[b.id] ?? localPolls[b.id])?.isOpen !== false
+      if (aOpen !== bOpen) return aOpen ? -1 : 1
+      return (b.createdAt ?? '').localeCompare(a.createdAt ?? '') || b.id.localeCompare(a.id)
+    })
+  }, [collegePosts, pollStateMap, localPolls])
 
   const pollFor = useCallback(
     (post: CampusPost): PollState | null | undefined =>
@@ -966,6 +972,7 @@ export default function MyCollege({
               onMessage={() => onMessage(post)}
               onOpenMention={onOpenProfile}
               onOpenTag={onOpenTag}
+              hideCampusChip
             />
           ))
         : !feedLoading && (
@@ -1033,6 +1040,7 @@ export default function MyCollege({
               onMessage={() => onMessage(post)}
               onOpenMention={onOpenProfile}
               onOpenTag={onOpenTag}
+              hideCampusChip
             />
           ))
         : <div className="mcl-empty mcl-empty-inner"><Dices size={24} className="mcl-empty-icon"/><b>No polls yet</b><span>Create one from the Home composer's poll tool.</span></div>}
@@ -1078,6 +1086,8 @@ export default function MyCollege({
               onMessage={() => undefined}
               onOpenMention={onOpenProfile}
               onOpenTag={onOpenTag}
+              hideConfessionBadges
+              hideCampusChip
             />
           ))
         : !confLoading && confState && (
@@ -1557,6 +1567,23 @@ export default function MyCollege({
               .filter(Boolean).join(' · ')}
           </small>
         </span>
+        <button
+          className="icon-button mcl-refresh-icon"
+          disabled={feedLoading}
+          aria-label="Refresh this section"
+          onClick={() => {
+            tapHaptic(8)
+            if (FEED_TABS.includes(tab)) reloadFeed()
+            else if (tab === 'group') { groupLoadedRef.current = false; void loadGroupPosts(false) }
+            else if (tab === 'confessions') void loadConfessions(false)
+            else if (tab === 'events') void loadEvents()
+            else if (tab === 'communities') void loadCommunities()
+            else if (tab === 'students') { void loadStudents(false); if (caps.groupDiscovery) void loadGroupPeers(false) }
+            else if (tab === 'market') void loadListings()
+          }}
+        >
+          <RefreshCw size={17} className={feedLoading ? 'mcl-spin' : undefined}/>
+        </button>
         <button className="icon-button" aria-label="Open notifications" onClick={() => onNavigate('Notifications')}>
           <Bell size={18}/>
         </button>
@@ -1575,33 +1602,17 @@ export default function MyCollege({
             role="tab"
             aria-selected={tab === t.key}
             className={tab === t.key ? 'selected' : ''}
-            onClick={() => setTab(t.key)}
+            onClick={() => { if (t.key !== tab) tapHaptic(8); setTab(t.key) }}
           >
             {t.label}
           </button>)}
       </nav>
 
-      <div className="mcl-refreshrow">
-        <button
-          className="secondary-button"
-          disabled={feedLoading}
-          aria-label="Refresh this section"
-          onClick={() => {
-            if (FEED_TABS.includes(tab)) reloadFeed()
-            else if (tab === 'group') { groupLoadedRef.current = false; void loadGroupPosts(false) }
-            else if (tab === 'confessions') void loadConfessions(false)
-            else if (tab === 'events') void loadEvents()
-            else if (tab === 'communities') void loadCommunities()
-            else if (tab === 'students') { void loadStudents(false); if (caps.groupDiscovery) void loadGroupPeers(false) }
-            else if (tab === 'market') void loadListings()
-          }}
-        >
-          <RefreshCw size={14}/> Refresh
-        </button>
-        {feedSource === 'local' && FEED_TABS.includes(tab) && (
+      {feedSource === 'local' && FEED_TABS.includes(tab) && (
+        <div className="mcl-flag-row">
           <span className="mcl-flag">Sample posts — database not connected</span>
-        )}
-      </div>
+        </div>
+      )}
 
       {pane}
 
