@@ -4,6 +4,7 @@ import {
   decideAndroidUpdateAction,
   isTrustedApkDownloadUrl,
   parseAndroidUpdateManifest,
+  selectFreshestManifest,
   type InstalledAndroidVersion,
 } from './appUpdater'
 
@@ -160,6 +161,9 @@ test('Native Android updater bridge (Layer A + Layer B OTA rollback) and UI wiri
   assert.match(bridgeJava, /downloadAndApplyOta/)
   assert.match(bridgeJava, /confirmOtaBootHealthy/)
   assert.match(bridgeJava, /openAppPermissionSettings/)
+  assert.match(bridgeJava, /openNotificationSettings/)
+  assert.match(bridgeJava, /manifestExecutor/)
+  assert.match(bridgeJava, /cdn\.jsdelivr\.net/)
   assert.match(bridgeJava, /CAP_SERVER_PATH/)
   assert.match(bridgeJava, /MessageDigest\.getInstance\("SHA-256"\)/)
   assert.match(bridgeJava, /constantTimeHexEquals/)
@@ -186,4 +190,50 @@ test('Native Android updater bridge (Layer A + Layer B OTA rollback) and UI wiri
   assert.match(settingsSrc, /Check for updates/)
   assert.match(settingsSrc, /resolveInstalledAndroidVersion/)
   assert.match(settingsSrc, /reloadAndroidIntoLatestBundle/)
+})
+
+test('selectFreshestManifest picks highest versionCode and freshest ota bundleCode on ties', () => {
+  const older = parseAndroidUpdateManifest({
+    versionCode: 39,
+    versionName: '1.0.38',
+    apkUrl: 'https://github.com/sarthakmulik/CAMPUS/releases/latest/download/CAMPUS.apk',
+    sha256: VALID_SHA,
+    ota: {
+      bundleCode: 39,
+      bundleVersion: '1.0.38',
+      minNativeVersionCode: 39,
+      url: 'https://github.com/sarthakmulik/CAMPUS/releases/latest/download/campus-web-bundle.zip',
+      sha256: OTA_SHA,
+    },
+  })
+  const newerBase = parseAndroidUpdateManifest({
+    versionCode: 41,
+    versionName: '1.0.40',
+    apkUrl: 'https://github.com/sarthakmulik/CAMPUS/releases/latest/download/CAMPUS.apk',
+    sha256: VALID_SHA,
+    ota: {
+      bundleCode: 41,
+      bundleVersion: '1.0.40',
+      minNativeVersionCode: 41,
+      url: 'https://github.com/sarthakmulik/CAMPUS/releases/latest/download/campus-web-bundle.zip',
+      sha256: OTA_SHA,
+    },
+  })
+  const newerOta = parseAndroidUpdateManifest({
+    versionCode: 41,
+    versionName: '1.0.40',
+    apkUrl: 'https://github.com/sarthakmulik/CAMPUS/releases/latest/download/CAMPUS.apk',
+    sha256: VALID_SHA,
+    ota: {
+      bundleCode: 42,
+      bundleVersion: '1.0.40-ota.1',
+      minNativeVersionCode: 41,
+      url: 'https://github.com/sarthakmulik/CAMPUS/releases/latest/download/campus-web-bundle.zip',
+      sha256: OTA_SHA,
+    },
+  })
+
+  assert.equal(selectFreshestManifest([null, undefined]), null)
+  assert.equal(selectFreshestManifest([older, null, newerBase])?.versionCode, 41)
+  assert.equal(selectFreshestManifest([older, newerBase, newerOta])?.ota?.bundleCode, 42)
 })

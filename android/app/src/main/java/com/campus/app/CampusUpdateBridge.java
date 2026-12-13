@@ -24,9 +24,14 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.zip.ZipEntry;
@@ -42,6 +47,9 @@ public final class CampusUpdateBridge {
 
     private static final String REPO_RELEASE_PREFIX = "/sarthakmulik/CAMPUS/releases/";
     private static final String REPO_RAW_PREFIX = "/sarthakmulik/CAMPUS/";
+    private static final String REPO_JSDELIVR_PREFIX = "/gh/sarthakmulik/CAMPUS@";
+    private static final int MANIFEST_CONNECT_TIMEOUT_MS = 5000;
+    private static final int MANIFEST_READ_TIMEOUT_MS = 6500;
     private static final int CONNECT_TIMEOUT_MS = 15000;
     private static final int READ_TIMEOUT_MS = 30000;
     private static final int MAX_REDIRECTS = 6;
@@ -63,6 +71,11 @@ public final class CampusUpdateBridge {
     private final WebView webView;
     private final ExecutorService executor = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "campus-updater");
+        t.setDaemon(true);
+        return t;
+    });
+    private final ExecutorService manifestExecutor = Executors.newCachedThreadPool(r -> {
+        Thread t = new Thread(r, "campus-manifest-check");
         t.setDaemon(true);
         return t;
     });
@@ -259,33 +272,83 @@ public final class CampusUpdateBridge {
 
     /**
      * Fetches the remote android-version.json manifest natively (bypassing WebView CORS limits)
-     * across candidate endpoints in priority order, emitting `campus:app-update` on completion.
+     * concurrently across candidate endpoints, choosing the freshest valid versionCode.
      */
     @JavascriptInterface
     public void checkRemoteManifest(final String urlsJson, final String requestId) {
-        executor.execute(() -> {
+        manifestExecutor.execute(() -> {
             String lastError = "Unable to check for updates.";
+            final List<JSONObject> results = Collections.synchronizedList(new ArrayList<>());
+            final List<String> errors = Collections.synchronizedList(new ArrayList<>());
             try {
-                JSONArray urls = new JSONArray(urlsJson != null ? urlsJson : "[]");
-                for (int i = 0; i < urls.length(); i++) {
-                    String rawUrl = urls.optString(i, "").trim();
-                    if (!isTrustedManifestUrl(rawUrl)) continue;
-                    try {
-                        String body = httpGetString(rawUrl, true);
-                        if (body != null && !body.trim().isEmpty()) {
-                            JSONObject parsed = new JSONObject(body);
-                            JSONObject detail = new JSONObject();
-                            detail.put("type", "manifest");
-                            detail.put("requestId", requestId != null ? requestId : "");
-                            detail.put("ok", true);
-                            detail.put("manifest", parsed);
-                            emit(detail);
-                            return;
-                        }
-                    } catch (Throwable err) {
-                        String msg = err.getMessage();
-                        if (msg != null && !msg.isEmpty()) lastError = msg;
+                JSONArray rawList = new JSONArray(urlsJson != null ? urlsJson : "[]");
+                List<String> trusted = new ArrayList<>();
+                for (int i = 0; i < rawList.length(); i++) {
+                    String candidate = rawList.optString(i, "").trim();
+                    if (isTrustedManifestUrl(candidate)) trusted.add(candidate);
+                }
+                if (!trusted.isEmpty()) {
+                    CountDownLatch latch = new CountDownLatch(trusted.size());
+                    for (int idx = 0; idx < trusted.size(); idx++) {
+                        final String url = trusted.get(idx);
+                        final int order = idx;
+                        manifestExecutor.execute(() -> {
+                            try {
+                                String body = httpGetString(url, true);
+                                if (body != null && !body.trim().isEmpty()) {
+                                    JSONObject parsed = new JSONObject(body);
+                                    if (parsed.optLong("versionCode", 0L) > 0L) {
+                                        parsed.put("_priority", order);
+                                        results.add(parsed);
+                                    }
+                                }
+                            } catch (Throwable err) {
+                                String msg = err.getMessage();
+                                if (msg != null && !msg.isEmpty()) errors.add(msg);
+                            } finally {
+                                latch.countDown();
+                            }
+                        });
                     }
+                    // Wait up to 6.5s for all mirrors (returns sooner once every endpoint finishes)
+                    try {
+                        latch.await(MANIFEST_READ_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+                    } catch (InterruptedException ignored) {}
+                }
+
+                JSONObject best = null;
+                long bestCode = -1L;
+                long bestOtaCode = -1L;
+                int bestOrder = Integer.MAX_VALUE;
+                synchronized (results) {
+                    for (JSONObject item : results) {
+                        long vc = item.optLong("versionCode", 0L);
+                        JSONObject ota = item.optJSONObject("ota");
+                        long otaCode = ota != null ? ota.optLong("bundleCode", 0L) : 0L;
+                        int order = item.optInt("_priority", Integer.MAX_VALUE);
+                        boolean better = vc > bestCode
+                                || (vc == bestCode && otaCode > bestOtaCode)
+                                || (vc == bestCode && otaCode == bestOtaCode && order < bestOrder);
+                        if (better) {
+                            best = item;
+                            bestCode = vc;
+                            bestOtaCode = otaCode;
+                            bestOrder = order;
+                        }
+                    }
+                }
+                if (best != null) {
+                    best.remove("_priority");
+                    JSONObject detail = new JSONObject();
+                    detail.put("type", "manifest");
+                    detail.put("requestId", requestId != null ? requestId : "");
+                    detail.put("ok", true);
+                    detail.put("manifest", best);
+                    emit(detail);
+                    return;
+                }
+                if (!errors.isEmpty()) {
+                    lastError = errors.get(0);
                 }
             } catch (Throwable err) {
                 if (err.getMessage() != null) lastError = err.getMessage();
@@ -567,6 +630,7 @@ public final class CampusUpdateBridge {
         }
         cancelDownload();
         executor.shutdownNow();
+        manifestExecutor.shutdownNow();
     }
 
     private void streamVerifiedDownload(
@@ -740,8 +804,8 @@ public final class CampusUpdateBridge {
             URL url = new URL(current);
             HttpURLConnection conn = (HttpURLConnection) url.openConnection();
             conn.setInstanceFollowRedirects(false);
-            conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
-            conn.setReadTimeout(READ_TIMEOUT_MS);
+            conn.setConnectTimeout(manifestMode ? MANIFEST_CONNECT_TIMEOUT_MS : CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(manifestMode ? MANIFEST_READ_TIMEOUT_MS : READ_TIMEOUT_MS);
             conn.setUseCaches(false);
             conn.setRequestProperty("User-Agent", "CAMPUS-Android-Updater/1.1");
             conn.setRequestProperty("Accept-Encoding", "identity");
@@ -795,7 +859,10 @@ public final class CampusUpdateBridge {
             if (!"https".equalsIgnoreCase(u.getProtocol())) return false;
             String host = u.getHost() != null ? u.getHost().toLowerCase(Locale.US) : "";
             String path = u.getPath() != null ? u.getPath() : "";
-            return "raw.githubusercontent.com".equals(host) && path.startsWith(REPO_RAW_PREFIX);
+            if ("raw.githubusercontent.com".equals(host) && path.startsWith(REPO_RAW_PREFIX)) return true;
+            if (("cdn.jsdelivr.net".equals(host) || "fastly.jsdelivr.net".equals(host))
+                    && path.startsWith(REPO_JSDELIVR_PREFIX)) return true;
+            return false;
         } catch (Throwable ignored) {
             return false;
         }

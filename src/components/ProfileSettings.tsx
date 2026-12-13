@@ -92,6 +92,8 @@ export default function ProfileSettings({ profile, userId, caps, patchProfile, r
         } else {
           note(false, 'Could not reach update server — check your connection and try again.')
         }
+      } else if (outcome.reason === 'ota_failed') {
+        note(false, 'Update package download failed — check your connection and try again.')
       } else if (outcome.reason === 'unavailable') {
         note(false, 'Could not reach update server — check your connection and try again.')
       }

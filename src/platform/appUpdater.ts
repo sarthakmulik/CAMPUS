@@ -93,6 +93,8 @@ const CampusUpdaterPlugin = registerPlugin<CampusUpdaterPluginApi>('CampusUpdate
 
 const RELEASE_MANIFEST_URL = 'https://github.com/sarthakmulik/CAMPUS/releases/latest/download/android-version.json'
 const RAW_MANIFEST_URL = 'https://raw.githubusercontent.com/sarthakmulik/CAMPUS/main/public/android-version.json'
+const JSDELIVR_MANIFEST_URL = 'https://cdn.jsdelivr.net/gh/sarthakmulik/CAMPUS@main/public/android-version.json'
+const FASTLY_JSDELIVR_MANIFEST_URL = 'https://fastly.jsdelivr.net/gh/sarthakmulik/CAMPUS@main/public/android-version.json'
 
 const CHECK_COOLDOWN_MS = 15 * 60 * 1000
 const SNOOZE_COOLDOWN_MS = 24 * 60 * 60 * 1000
@@ -432,7 +434,7 @@ async function fetchManifestViaNative(urls: string[]): Promise<AndroidUpdateMani
         done(null)
       }
     }
-    const timer = window.setTimeout(() => done(null), 12000)
+    const timer = window.setTimeout(() => done(null), 15000)
     window.addEventListener('campus:app-update', onEvent)
     try {
       const urlsJson = JSON.stringify(urls)
@@ -447,11 +449,30 @@ async function fetchManifestViaNative(urls: string[]): Promise<AndroidUpdateMani
   })
 }
 
-async function fetchManifestViaWeb(): Promise<AndroidUpdateManifest | null> {
+export function selectFreshestManifest(
+  manifests: Array<AndroidUpdateManifest | null | undefined>,
+): AndroidUpdateManifest | null {
+  let best: AndroidUpdateManifest | null = null
+  for (const item of manifests) {
+    if (!item) continue
+    if (!best) {
+      best = item
+      continue
+    }
+    const itemOta = item.ota?.bundleCode ?? 0
+    const bestOta = best.ota?.bundleCode ?? 0
+    if (item.versionCode > best.versionCode || (item.versionCode === best.versionCode && itemOta > bestOta)) {
+      best = item
+    }
+  }
+  return best
+}
+
+async function fetchWebJson(url: string): Promise<AndroidUpdateManifest | null> {
   const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null
-  const timer = window.setTimeout(() => ctrl?.abort(), 6000)
+  const timer = window.setTimeout(() => ctrl?.abort(), 8000)
   try {
-    const res = await fetch(`${RAW_MANIFEST_URL}?t=${Math.floor(Date.now() / 60000)}`, {
+    const res = await fetch(url, {
       cache: 'no-store',
       signal: ctrl?.signal,
     })
@@ -465,9 +486,24 @@ async function fetchManifestViaWeb(): Promise<AndroidUpdateManifest | null> {
   }
 }
 
-/** Fetches the latest manifest directly (useful in web/PWA browser settings view). */
+async function fetchManifestViaWeb(): Promise<AndroidUpdateManifest | null> {
+  const cacheBust = Math.floor(Date.now() / 60000)
+  const results = await Promise.all([
+    fetchWebJson(`${RAW_MANIFEST_URL}?t=${cacheBust}`),
+    fetchWebJson(`${JSDELIVR_MANIFEST_URL}?t=${cacheBust}`),
+    fetchWebJson(`${FASTLY_JSDELIVR_MANIFEST_URL}?t=${cacheBust}`),
+  ])
+  return selectFreshestManifest(results)
+}
+
+/** Fetches the latest manifest directly across GitHub Releases, GitHub Raw, and jsDelivr mirrors. */
 export async function fetchLatestReleaseManifest(): Promise<AndroidUpdateManifest | null> {
-  const native = await fetchManifestViaNative([RELEASE_MANIFEST_URL, RAW_MANIFEST_URL])
+  const native = await fetchManifestViaNative([
+    RELEASE_MANIFEST_URL,
+    RAW_MANIFEST_URL,
+    JSDELIVR_MANIFEST_URL,
+    FASTLY_JSDELIVR_MANIFEST_URL,
+  ])
   if (native) return native
   return await fetchManifestViaWeb()
 }
@@ -530,7 +566,7 @@ async function triggerSilentOta(ota: AndroidOtaBundle, awaitCompletion: boolean)
 export type UpdateCheckOutcome =
   | {
       available: false
-      reason: 'unsupported' | 'throttled' | 'up_to_date' | 'snoozed' | 'unavailable' | 'ota_updating' | 'ota_ready'
+      reason: 'unsupported' | 'throttled' | 'up_to_date' | 'snoozed' | 'unavailable' | 'ota_updating' | 'ota_ready' | 'ota_failed'
       installed?: InstalledAndroidVersion
       otaVersion?: string
     }
@@ -574,7 +610,7 @@ export async function checkForAndroidUpdate(options?: { force?: boolean }): Prom
       }
     }
     if (manifest.versionCode <= installed.versionCode) {
-      return { available: false, reason: 'unavailable', installed }
+      return { available: false, reason: 'ota_failed', installed }
     }
   }
 

@@ -1,22 +1,22 @@
 {
-  "versionCode": 40,
-  "versionName": "1.0.39",
+  "versionCode": 41,
+  "versionName": "1.0.40",
   "minSupportedVersionCode": 33,
   "apkUrl": "https://github.com/sarthakmulik/CAMPUS/releases/latest/download/CAMPUS.apk",
-  "sha256": "e31b075b9a4b7dcc36b42e0b41374071938972ab16bbaf774f84a497b29a319",
-  "sizeBytes": 10310907,
+  "sha256": "88f850f9b733fcb3b566a7f6e55c9b275ab5d1e9b70046745f920ac9876e4f8f",
+  "sizeBytes": 10311035,
   "ota": {
-    "bundleCode": 40,
-    "bundleVersion": "1.0.39",
-    "minNativeVersionCode": 40,
+    "bundleCode": 41,
+    "bundleVersion": "1.0.40",
+    "minNativeVersionCode": 41,
     "url": "https://github.com/sarthakmulik/CAMPUS/releases/latest/download/campus-web-bundle.zip",
-    "sha256": "d0f01370776ca93134931bde4e867c18972d238ff33f6e5a441e8a688b4893f2",
-    "sizeBytes": 3151057
+    "sha256": "28281f322965c7466f55ed17a542e2222ef3b09ba3e8b1d62987b44aad610e0a",
+    "sizeBytes": 3151184
   },
-  "publishedAt": "2026-12-13T13:55:00.000Z",
+  "publishedAt": "2026-12-13T14:22:00.000Z",
   "notes": [
-    "Instagram-style notification prompt with non-irritating escalating backoff & 1-tap Android Settings recovery",
-    "Automatic push self-heal & FCM device model sync across updates and app resumes",
-    "Device model metadata displayed in Notification Settings (Samsung/Pixel/etc. · Android OS)"
+    "Concurrent multi-mirror update check across GitHub Releases, Raw & jsDelivr/Fastly CDNs",
+    "Dedicated native manifest thread pool so downloads never block manual update checks",
+    "Instagram-style notification prompt cadence & automatic post-update device sync"
   ]
 }
