@@ -489,6 +489,19 @@ public final class CampusUpdateBridge {
         });
     }
 
+    @JavascriptInterface
+    public void openAppPermissionSettings() {
+        activity.runOnUiThread(() -> {
+            try {
+                Intent intent = new Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:" + activity.getPackageName()));
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                activity.startActivity(intent);
+            } catch (Throwable ignored) {}
+        });
+    }
+
     public void onResume() {
         final File pending = pendingInstallFile;
         final String sha = pendingInstallSha;

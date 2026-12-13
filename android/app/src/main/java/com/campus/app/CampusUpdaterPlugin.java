@@ -24,7 +24,11 @@ public class CampusUpdaterPlugin extends Plugin {
         Activity activity = getActivity();
         WebView web = getBridge() != null ? getBridge().getWebView() : null;
         if (activity != null && web != null) {
-            CampusUpdateBridge.attach(activity, web);
+            if (activity instanceof MainActivity) {
+                ((MainActivity) activity).ensureNativeBridgesAttached(web);
+            } else {
+                CampusUpdateBridge.attach(activity, web);
+            }
         }
     }
 
@@ -117,6 +121,13 @@ public class CampusUpdaterPlugin extends Plugin {
     public void openInstallPermissionSettings(PluginCall call) {
         CampusUpdateBridge b = ensureBridge();
         if (b != null) b.openInstallPermissionSettings();
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void openAppPermissionSettings(PluginCall call) {
+        CampusUpdateBridge b = ensureBridge();
+        if (b != null) b.openAppPermissionSettings();
         call.resolve();
     }
 }

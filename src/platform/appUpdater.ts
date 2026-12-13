@@ -70,6 +70,7 @@ type CampusUpdateBridgeApi = {
   downloadAndApplyOta?: (otaUrl: string, expectedSha256: string, targetBundleCode: number, targetBundleVersion: string) => void
   cancelDownload?: () => void
   openInstallPermissionSettings?: () => void
+  openAppPermissionSettings?: () => void
 }
 
 type CampusUpdaterPluginApi = {
@@ -81,6 +82,7 @@ type CampusUpdaterPluginApi = {
   reloadIntoLatestBundle: () => Promise<void>
   cancelDownload: () => Promise<void>
   openInstallPermissionSettings: () => Promise<void>
+  openAppPermissionSettings: () => Promise<void>
 }
 
 const CampusUpdaterPlugin = registerPlugin<CampusUpdaterPluginApi>('CampusUpdater')
@@ -629,6 +631,15 @@ export function openInstallPermissionSettings(): void {
     bridge.openInstallPermissionSettings()
   } else if (hasCapacitorUpdaterPlugin()) {
     void CampusUpdaterPlugin.openInstallPermissionSettings()
+  }
+}
+
+export function openAppPermissionSettings(): void {
+  const bridge = getBridge()
+  if (bridge?.openAppPermissionSettings) {
+    bridge.openAppPermissionSettings()
+  } else if (hasCapacitorUpdaterPlugin()) {
+    void CampusUpdaterPlugin.openAppPermissionSettings()
   }
 }
 

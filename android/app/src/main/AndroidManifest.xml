@@ -78,9 +78,11 @@
 
     <!-- Supabase API, realtime WebSocket, signed media -->
     <uses-permission android:name="android.permission.INTERNET" />
-    <!-- Voice notes: getUserMedia({audio}) in the WebView (Chats/CommunityChat).
-         Requested at runtime only when the user taps record. -->
+    <!-- Voice notes: getUserMedia({audio}) in the WebView (Chats & Camera).
+         Capacitor's BridgeWebChromeClient requires BOTH RECORD_AUDIO and
+         MODIFY_AUDIO_SETTINGS declared before granting AUDIO_CAPTURE. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <!-- "Take photo" flows from the image file inputs. Gallery picking uses the
          system photo picker / ACTION_GET_CONTENT and needs NO storage permission. -->
     <uses-permission android:name="android.permission.CAMERA" />

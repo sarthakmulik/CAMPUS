@@ -34,9 +34,13 @@ export function attachSheetDismiss(
   let vel = 0
   let closeTimer: number | null = null
 
+  let springTimer: number | null = null
+
   const clearInline = () => {
-    el.classList.remove('sheet-dragging', 'sheet-closing')
-    el.closest('.overlay')?.classList.remove('overlay-fade')
+    const overlay = el.closest('.overlay') as HTMLElement | null
+    el.classList.remove('sheet-dragging', 'sheet-closing', 'sheet-spring-back')
+    overlay?.classList.remove('overlay-fade')
+    if (overlay) overlay.style.opacity = ''
     el.style.transform = ''
   }
 
@@ -44,6 +48,11 @@ export function attachSheetDismiss(
     if (closeTimer !== null) return                 // already animating out
     if (event.touches.length > 1) return
     if (!grabMatches(event.target)) return          // body touches stay free
+    if (springTimer !== null) {
+      window.clearTimeout(springTimer)
+      springTimer = null
+    }
+    el.classList.remove('sheet-spring-back')
     const touch = event.touches[0]
     startY = touch.clientY
     lastY = touch.clientY
@@ -62,6 +71,7 @@ export function attachSheetDismiss(
       clearInline()
       return
     }
+    if (raw < 4 && dy === 0) return                 // ignore micro tap slop on X button
     dy = raw
     // velocity only updates on real frame-spaced samples: coalesced moves
     // that land in the same tick would invent an enormous px/ms and trigger
@@ -75,9 +85,13 @@ export function attachSheetDismiss(
     } else {
       lastY = touch.clientY
     }
+    const overlay = el.closest('.overlay') as HTMLElement | null
     el.classList.add('sheet-dragging')
-    el.classList.remove('sheet-closing')
+    el.classList.remove('sheet-closing', 'sheet-spring-back')
     el.style.transform = `translateY(${dy}px)`
+    if (overlay) {
+      overlay.style.opacity = String(Math.max(0.28, 1 - dy / 340))
+    }
   }
 
   const finish = () => {
@@ -85,10 +99,11 @@ export function attachSheetDismiss(
     const traveled = dy
     const flick = vel
     startY = null
+    const overlay = el.closest('.overlay') as HTMLElement | null
     if (traveled > COMMIT_DISTANCE || (traveled > FLICK_DISTANCE && flick > FLICK_VELOCITY)) {
-      const overlay = el.closest('.overlay')
       el.style.transform = ''
-      el.classList.remove('sheet-dragging')
+      if (overlay) overlay.style.opacity = ''
+      el.classList.remove('sheet-dragging', 'sheet-spring-back')
       el.classList.add('sheet-closing')
       overlay?.classList.add('overlay-fade')
       closeTimer = window.setTimeout(() => {
@@ -96,8 +111,17 @@ export function attachSheetDismiss(
         clearInline()
         onDismiss()
       }, CLOSE_ANIMATION_MS)
+    } else if (traveled > 4) {
+      el.classList.remove('sheet-dragging')
+      el.classList.add('sheet-spring-back')
+      el.style.transform = ''
+      if (overlay) overlay.style.opacity = ''
+      springTimer = window.setTimeout(() => {
+        springTimer = null
+        el.classList.remove('sheet-spring-back')
+      }, 260)
     } else {
-      clearInline() // spring back
+      clearInline()
     }
   }
 
@@ -108,6 +132,7 @@ export function attachSheetDismiss(
 
   return () => {
     if (closeTimer !== null) { window.clearTimeout(closeTimer); closeTimer = null }
+    if (springTimer !== null) { window.clearTimeout(springTimer); springTimer = null }
     clearInline()
     el.removeEventListener('touchstart', onStart)
     el.removeEventListener('touchmove', onMove)

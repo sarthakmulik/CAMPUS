@@ -144,6 +144,14 @@ test('Native Android updater bridge (Layer A + Layer B OTA rollback) and UI wiri
   const fs = await import('node:fs')
   const path = await import('node:path')
 
+  const manifestXml = fs.readFileSync(
+    path.resolve(process.cwd(), 'android/app/src/main/AndroidManifest.xml'),
+    'utf8',
+  )
+  assert.match(manifestXml, /android\.permission\.RECORD_AUDIO/)
+  assert.match(manifestXml, /android\.permission\.MODIFY_AUDIO_SETTINGS/)
+  assert.match(manifestXml, /android\.permission\.REQUEST_INSTALL_PACKAGES/)
+
   const bridgeJava = fs.readFileSync(
     path.resolve(process.cwd(), 'android/app/src/main/java/com/campus/app/CampusUpdateBridge.java'),
     'utf8',
@@ -151,6 +159,7 @@ test('Native Android updater bridge (Layer A + Layer B OTA rollback) and UI wiri
   assert.match(bridgeJava, /prepareOtaBeforeBoot/)
   assert.match(bridgeJava, /downloadAndApplyOta/)
   assert.match(bridgeJava, /confirmOtaBootHealthy/)
+  assert.match(bridgeJava, /openAppPermissionSettings/)
   assert.match(bridgeJava, /CAP_SERVER_PATH/)
   assert.match(bridgeJava, /MessageDigest\.getInstance\("SHA-256"\)/)
   assert.match(bridgeJava, /constantTimeHexEquals/)
@@ -162,6 +171,7 @@ test('Native Android updater bridge (Layer A + Layer B OTA rollback) and UI wiri
   )
   assert.match(mainActivity, /CampusUpdateBridge\.prepareOtaBeforeBoot\(this\)/)
   assert.match(mainActivity, /registerPlugin\(CampusUpdaterPlugin\.class\)/)
+  assert.match(mainActivity, /ensureNativeBridgesAttached/)
   assert.match(mainActivity, /CampusUpdateBridge\.attach\(this,\s*web\)/)
 
   const appSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8')

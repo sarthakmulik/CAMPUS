@@ -15,14 +15,15 @@ import type {
 } from '../lib/db'
 import { initialsFor, relativeTime } from '../lib/db'
 import {
-  decodeVoiceMeta, pauseOtherVoices, unlinkVoiceAudio, voiceDurationLabel,
+  decodeVoiceMeta, pauseAllVoices, pauseOtherVoices, unlinkVoiceAudio, voiceDurationLabel,
 } from '../lib/voiceAudio'
 import { useEscapeKey, useMenuDismiss } from '../lib/menuDismiss'
 import { onAppPause, onAppResume } from '../platform/lifecycle'
 import { isNativeApp } from '../platform/platform'
+import { openAppPermissionSettings } from '../platform/appUpdater'
 import { hasNativeCamera, openNativeCamera } from '../platform/nativeCamera'
 import { setSecureScreen } from '../platform/secureScreen'
-import { tapHaptic } from '../platform/haptics'
+import { hapticCue, tapHaptic } from '../platform/haptics'
 import ReportDialog from './ReportDialog'
 import AvatarImage from './AvatarImage'
 import ChatSharedCard from './chat/ChatSharedCard'
@@ -183,6 +184,7 @@ export default function Chats({
   const [voiceDrag, setVoiceDrag] = useState<{ dx: number; dy: number }>({ dx: 0, dy: 0 })
   const [voiceSeconds, setVoiceSeconds] = useState(0)
   const [voiceError, setVoiceError] = useState<string | null>(null)
+  const [voicePermDenied, setVoicePermDenied] = useState(false)
   /** a finished recording waiting for the user's send / discard decision */
   const [voicePreview, setVoicePreview] = useState<VoicePreview | null>(null)
   const [voiceBusy, setVoiceBusy] = useState(false)
@@ -876,9 +878,15 @@ export default function Chats({
     const ctl = db.subscribeTyping(openId, myId, members => setTypingMembers(members))
     typingCtlRef.current = ctl
     const onHidden = () => {
-      if (document.hidden) stopTyping()
+      if (document.hidden) {
+        stopTyping()
+        pauseAllVoices()
+      }
     }
-    const offPause = onAppPause(stopTyping)
+    const offPause = onAppPause(() => {
+      stopTyping()
+      pauseAllVoices()
+    })
     document.addEventListener('visibilitychange', onHidden)
     return () => {
       document.removeEventListener('visibilitychange', onHidden)
@@ -1604,15 +1612,46 @@ export default function Chats({
 
   const startRecording = useCallback(async (fromHoldGesture = false) => {
     setVoiceError(null)
+    setVoicePermDenied(false)
     if (recording || voicePreview || voiceBusy || !identity) return
     if (!(navigator.mediaDevices && window.MediaRecorder)) {
       setVoiceError('This device browser cannot record audio.')
       return
     }
+    const reqStartedAt = Date.now()
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
-      if (!mountedRef.current || openIdRef.current === null || (fromHoldGesture && voiceHoldSessionRef.current.cancelled)) {
+      let stream: MediaStream
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        })
+      } catch (constraintErr) {
+        const name = (constraintErr as DOMException)?.name
+        if (name === 'OverconstrainedError' || name === 'NotReadableError') {
+          stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+        } else {
+          throw constraintErr
+        }
+      }
+      if (!mountedRef.current || openIdRef.current === null) {
         stream.getTracks().forEach(track => track.stop())
+        return
+      }
+      if (fromHoldGesture && voiceHoldSessionRef.current.cancelled) {
+        stream.getTracks().forEach(track => track.stop())
+        if (Date.now() - reqStartedAt > 650) {
+          setVoiceError(null)
+          setThreadNotice('Microphone enabled — hold the mic button to record.')
+          if (threadNoticeTimerRef.current) window.clearTimeout(threadNoticeTimerRef.current)
+          threadNoticeTimerRef.current = window.setTimeout(() => {
+            threadNoticeTimerRef.current = null
+            setThreadNotice(null)
+          }, 2200)
+        }
         return
       }
       micStreamRef.current = stream
@@ -1649,10 +1688,14 @@ export default function Chats({
       setVoiceLocked(false)
       setVoiceDrag({ dx: 0, dy: 0 })
       const code = (error as DOMException)?.name
+      const denied = code === 'NotAllowedError' || code === 'PermissionDeniedError' || code === 'SecurityError'
+      setVoicePermDenied(denied)
       setVoiceError(
         code === 'NotFoundError'
           ? 'No microphone was found — plug one in to record.'
-          : 'Microphone permission is needed for voice messages.',
+          : denied
+            ? 'Microphone access is turned off for CAMPUS.'
+            : 'Could not start microphone — close any other recorder and try again.',
       )
     }
   }, [identity, recording, voicePreview, voiceBusy, clearVoiceTimer, stopMicStream])
@@ -1747,13 +1790,13 @@ export default function Chats({
       s.locked = true
       setVoiceLocked(true)
       setVoiceDrag({ dx: 0, dy: 0 })
-      tapHaptic(18)
+      hapticCue('lock')
       return
     }
     if (nextDx <= -84) {
       if (!s.cancelHapticFired) {
         s.cancelHapticFired = true
-        tapHaptic(22)
+        hapticCue('cancel')
       }
       s.cancelled = true
       s.active = false
@@ -1788,7 +1831,7 @@ export default function Chats({
       setVoiceError('Hold the mic to record · release to send · slide up to lock.')
       return
     }
-    tapHaptic(10)
+    hapticCue('confirm')
     stopRecording(true)
   }, [discardRecording, stopRecording])
 
@@ -3521,8 +3564,25 @@ export default function Chats({
               </div>
               {(voiceError || uploadingName) && (
                 <div className="chats-hint error" role="status">
-                  {voiceError ?? `Uploading ${uploadingName}…`}
-                  {voiceError && <button className="link-button" onClick={() => setVoiceError(null)}>Dismiss</button>}
+                  <span>{voiceError ?? `Uploading ${uploadingName}…`}</span>
+                  {voiceError && voicePermDenied && isNativeApp && (
+                    <button
+                      type="button"
+                      className="link-button"
+                      onClick={() => openAppPermissionSettings()}
+                    >
+                      App settings
+                    </button>
+                  )}
+                  {voiceError && (
+                    <button
+                      type="button"
+                      className="link-button"
+                      onClick={() => { setVoiceError(null); setVoicePermDenied(false) }}
+                    >
+                      Dismiss
+                    </button>
+                  )}
                 </div>
               )}
             </div>

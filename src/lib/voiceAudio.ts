@@ -62,6 +62,12 @@ export function pauseOtherVoices(audio: HTMLAudioElement): void {
   playingVoices.add(audio)
 }
 
+export function pauseAllVoices(): void {
+  playingVoices.forEach(audio => {
+    if (!audio.paused) audio.pause()
+  })
+}
+
 export function unlinkVoiceAudio(audio: HTMLAudioElement): void {
   playingVoices.delete(audio)
 }

@@ -1,7 +1,32 @@
 import { isNativeApp } from './platform'
 
+export type HapticCueKind = 'tick' | 'lock' | 'cancel' | 'confirm' | 'error'
+
 type CampusHapticBridgeApi = {
   tick?: (ms: number) => void
+  cue?: (kind: HapticCueKind) => void
+}
+
+/** Semantic Android hardware haptic cues using OS Taptic waveforms when available. */
+export function hapticCue(kind: HapticCueKind): void {
+  if (!isNativeApp && (typeof navigator === 'undefined' || typeof navigator.vibrate !== 'function')) return
+  try {
+    const bridge = (window as unknown as { CampusHapticBridge?: CampusHapticBridgeApi }).CampusHapticBridge
+    if (bridge?.cue) {
+      bridge.cue(kind)
+      return
+    }
+    const ms = kind === 'confirm' ? 24 : kind === 'cancel' || kind === 'error' ? 22 : kind === 'lock' ? 18 : 8
+    if (bridge?.tick) {
+      bridge.tick(ms)
+      return
+    }
+    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+      navigator.vibrate(kind === 'cancel' ? [12, 24, 12] : ms)
+    }
+  } catch {
+    /* ignore blocked vibration */
+  }
 }
 
 /** Light tactile pulse on native Android hardware motor (zero permissions needed). */
@@ -26,20 +51,20 @@ export type GameHapticCue = 'tap' | 'tick' | 'ability' | 'capture' | 'alert'
 /** Rich tactile patterns tailored for CAMPUS Games events across Android + Web. */
 export function gameHaptic(cue: GameHapticCue): void {
   if (cue === 'tap' || cue === 'tick') {
-    tapHaptic(8)
+    hapticCue('tick')
     return
   }
   if (cue === 'ability') {
-    tapHaptic(16)
+    hapticCue('lock')
     return
   }
   if (cue === 'capture') {
-    tapHaptic(26)
-    window.setTimeout(() => tapHaptic(18), 90)
+    hapticCue('confirm')
+    window.setTimeout(() => hapticCue('lock'), 90)
     return
   }
   if (cue === 'alert') {
-    tapHaptic(24)
-    window.setTimeout(() => tapHaptic(24), 140)
+    hapticCue('error')
+    window.setTimeout(() => hapticCue('error'), 140)
   }
 }

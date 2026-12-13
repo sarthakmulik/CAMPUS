@@ -38,6 +38,7 @@ body{background:var(--soft);color:var(--ink)}
 .sheet-handle::before{content:"";position:absolute;inset:-16px -70px}
 .bottom-sheet .sheet-handle,.bottom-sheet .sheet-heading{touch-action:none}
 .bottom-sheet.sheet-dragging{transition:none}
+.bottom-sheet.sheet-spring-back{transition:transform .26s cubic-bezier(.22,1,.36,1)}
 .bottom-sheet.sheet-closing{transition:transform .22s cubic-bezier(.55,.06,.68,.19);transform:translateY(105%)}
 .overlay.overlay-fade{transition:opacity .22s ease;opacity:0}
 .bottom-sheet{animation:sheet-rise .26s cubic-bezier(0.22,0.61,0.36,1)}

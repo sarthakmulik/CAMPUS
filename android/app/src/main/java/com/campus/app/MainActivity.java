@@ -81,10 +81,42 @@ public class MainActivity extends BridgeActivity {
     private WebView ownWebView = null;
     private View decorView = null;
     private ViewTreeObserver.OnGlobalLayoutListener insetsLayoutListener = null;
+    private boolean nativeBridgesAttached = false;
     private CampusMotionBridge motionBridge = null;
     private CampusGpsBridge gpsBridge = null;
     private CampusVideoCacheManager videoCacheManager = null;
     private CampusUpdateBridge updateBridge = null;
+
+    /**
+     * Attaches every @JavascriptInterface bridge idempotently.
+     * Invoked from CampusUpdaterPlugin.load() BEFORE Bridge.loadWebView() starts
+     * loading index.html, guaranteeing all native bridges exist from t = 0.
+     */
+    synchronized void ensureNativeBridgesAttached(WebView web) {
+        if (web == null || nativeBridgesAttached) return;
+        nativeBridgesAttached = true;
+        ownWebView = web;
+        activeWebView = web;
+        web.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        web.setVerticalScrollBarEnabled(false);
+        web.setHorizontalScrollBarEnabled(false);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            web.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false);
+        }
+        WebSettings settings = web.getSettings();
+        settings.setMediaPlaybackRequiresUserGesture(false);
+        web.addJavascriptInterface(new InsetsBridge(), "CampusNativeInsets");
+        web.addJavascriptInterface(new SecureScreenBridge(), "CampusSecureScreen");
+        web.addJavascriptInterface(new CampusAuthBridge(), "CampusAuthBridge");
+        web.addJavascriptInterface(new CampusHapticBridge(web), "CampusHapticBridge");
+        motionBridge = new CampusMotionBridge(web);
+        web.addJavascriptInterface(motionBridge, "CampusMotionBridge");
+        gpsBridge = new CampusGpsBridge(web);
+        web.addJavascriptInterface(gpsBridge, "CampusGpsBridge");
+        videoCacheManager = new CampusVideoCacheManager(getApplicationContext());
+        web.addJavascriptInterface(new CampusVideoCacheBridge(videoCacheManager), "CampusVideoCache");
+        updateBridge = CampusUpdateBridge.attach(this, web);
+    }
 
     /** Called by background ReplyReceiver when a reply/reaction lands so any live WebView refreshes cleanly. */
     public static void notifyWebChatUpdated(final String chatId) {
@@ -114,27 +146,7 @@ public class MainActivity extends BridgeActivity {
         Bridge bridge = getBridge();
         if (bridge != null) {
             WebView web = bridge.getWebView();
-            ownWebView = web;
-            activeWebView = web;
-            web.setOverScrollMode(View.OVER_SCROLL_NEVER);
-            web.setVerticalScrollBarEnabled(false);
-            web.setHorizontalScrollBarEnabled(false);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                web.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false);
-            }
-            WebSettings settings = web.getSettings();
-            settings.setMediaPlaybackRequiresUserGesture(false);
-            web.addJavascriptInterface(new InsetsBridge(), "CampusNativeInsets");
-            web.addJavascriptInterface(new SecureScreenBridge(), "CampusSecureScreen");
-            web.addJavascriptInterface(new CampusAuthBridge(), "CampusAuthBridge");
-            web.addJavascriptInterface(new CampusHapticBridge(web), "CampusHapticBridge");
-            motionBridge = new CampusMotionBridge(web);
-            web.addJavascriptInterface(motionBridge, "CampusMotionBridge");
-            gpsBridge = new CampusGpsBridge(web);
-            web.addJavascriptInterface(gpsBridge, "CampusGpsBridge");
-            videoCacheManager = new CampusVideoCacheManager(getApplicationContext());
-            web.addJavascriptInterface(new CampusVideoCacheBridge(videoCacheManager), "CampusVideoCache");
-            updateBridge = CampusUpdateBridge.attach(this, web);
+            ensureNativeBridgesAttached(web);
             bridge.setWebViewClient(new BridgeWebViewClient(bridge) {
                 @Override
                 public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
@@ -234,17 +246,57 @@ public class MainActivity extends BridgeActivity {
             this.target = target;
         }
 
+        private void fireHaptic(int flag) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                target.performHapticFeedback(flag);
+            } else {
+                //noinspection deprecation
+                target.performHapticFeedback(flag, HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING);
+            }
+        }
+
+        @JavascriptInterface
+        public void cue(String kind) {
+            final String clean = kind != null ? kind : "tick";
+            runOnUiThread(() -> {
+                int flag;
+                if ("confirm".equals(clean)) {
+                    flag = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                            ? HapticFeedbackConstants.CONFIRM
+                            : HapticFeedbackConstants.LONG_PRESS;
+                } else if ("cancel".equals(clean) || "reject".equals(clean) || "error".equals(clean)) {
+                    flag = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                            ? HapticFeedbackConstants.REJECT
+                            : HapticFeedbackConstants.LONG_PRESS;
+                } else if ("lock".equals(clean)) {
+                    flag = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                            ? HapticFeedbackConstants.GESTURE_START
+                            : HapticFeedbackConstants.CONTEXT_CLICK;
+                } else {
+                    flag = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+                            ? HapticFeedbackConstants.SEGMENT_TICK
+                            : HapticFeedbackConstants.CLOCK_TICK;
+                }
+                fireHaptic(flag);
+            });
+        }
+
         @JavascriptInterface
         public void tick(int strengthMs) {
             runOnUiThread(() -> {
-                int flag = strengthMs >= 24
-                    ? (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
-                        ? HapticFeedbackConstants.CONFIRM
-                        : HapticFeedbackConstants.LONG_PRESS)
-                    : (strengthMs >= 14
-                        ? HapticFeedbackConstants.CONTEXT_CLICK
-                        : HapticFeedbackConstants.CLOCK_TICK);
-                target.performHapticFeedback(flag, HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING);
+                int flag;
+                if (strengthMs >= 24) {
+                    flag = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                            ? HapticFeedbackConstants.CONFIRM
+                            : HapticFeedbackConstants.LONG_PRESS;
+                } else if (strengthMs >= 14) {
+                    flag = HapticFeedbackConstants.CONTEXT_CLICK;
+                } else {
+                    flag = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+                            ? HapticFeedbackConstants.SEGMENT_TICK
+                            : HapticFeedbackConstants.CLOCK_TICK;
+                }
+                fireHaptic(flag);
             });
         }
     }
