@@ -1,28 +1,41 @@
 import { PushNotifications } from '@capacitor/push-notifications'
 import { saveDeviceToken, removeDeviceToken } from '../lib/db'
+import { getNativeDeviceSummary } from './appUpdater'
 import { isNativeApp, nativePlatform } from './platform'
+import {
+  readPushPromptState,
+  recordPushPromptDismissal,
+  resetPushPromptSchedule,
+  shouldAutoReconcilePush,
+  shouldShowNativePushPrompt,
+  writePushPromptState,
+  type NativePermissionState,
+} from './nativePushSchedule'
 
 /**
  * Native push — FCM for Android, plain APNs for iOS (the Capacitor 8 iOS
- * plugin emits the raw APNs device token; no Firebase on iOS). The native
- * twin of lib/webPush.ts, with the same rules:
- *  - Permission is NEVER requested on load; only from an explicit user
- *    gesture (the notification settings sheet).
- *  - A denied user is told honestly; we never re-prompt programmatically.
+ * plugin emits the raw APNs device token; no Firebase on iOS).
+ *
+ * Sync & prompt behavior:
+ *  - OS permission prompt is only fired from an explicit user tap in either
+ *    the onboarding sheet (`PushPromptModal`) or Notification Settings.
+ *  - If Android OS `POST_NOTIFICATIONS` permission is already granted (e.g.
+ *    carried over across an APK update or granted in System Settings) and
+ *    the user did not explicitly pause push inside CAMPUS, `reconcileNativePush()`
+ *    auto-enables push, registers the FCM token, and links the device model.
+ *  - Declines use an Instagram-style escalating cooldown in
+ *    `nativePushSchedule.ts` (never spamming on every launch).
  *  - Tokens are bound to the signed-in user server-side; logout removes
  *    this device's row, so account switching can never inherit it.
- *  - An Android build without Firebase configuration reports "not
- *    configured" (build-time guard in registerOnce), never crashes.
- *
- * Foreground pushes are intentionally NOT displayed: the in-app realtime
- * bell already covers every event while the app is open.
  */
 
 export type NativePushStatus = 'granted' | 'denied' | 'unsupported' | 'no-key' | 'error'
 
 const ACTIVE_FLAG = 'campus-native-push-active'
+const PAUSED_FLAG = 'campus-native-push-paused'
 const TOKEN_KEY = 'campus-native-push-token'
 const CHANNEL_ID = 'campus_default'
+const STATE_EVENT = 'campus:native-push-changed'
 
 let listenersReadyPromise: Promise<void> | null = null
 let inFlightRegistration: Promise<string> | null = null
@@ -39,8 +52,23 @@ function writeFlag(key: string, value: string | null): void {
   } catch { /* private mode */ }
 }
 
+function notifyStateChange(): void {
+  if (typeof window === 'undefined') return
+  window.dispatchEvent(new CustomEvent(STATE_EVENT))
+}
+
+export function subscribeNativePushState(cb: () => void): () => void {
+  if (typeof window === 'undefined') return () => {}
+  window.addEventListener(STATE_EVENT, cb)
+  return () => window.removeEventListener(STATE_EVENT, cb)
+}
+
 export function nativePushActive(): boolean {
   return readFlag(ACTIVE_FLAG) === '1'
+}
+
+export function nativePushPaused(): boolean {
+  return readFlag(PAUSED_FLAG) === '1'
 }
 
 /** This device's last registered token (own-row management in the settings sheet). */
@@ -72,8 +100,12 @@ export function initNativePush(): void {
   listenersReadyPromise = Promise.all([
     PushNotifications.addListener('registration', ({ value: token }) => {
       writeFlag(TOKEN_KEY, token)
-      if (nativePushActive()) {
-        void saveDeviceToken(token, nativePlatform === 'ios' ? 'ios' : 'android').catch(() => {})
+      if (nativePushActive() && !nativePushPaused()) {
+        void saveDeviceToken(
+          token,
+          nativePlatform === 'ios' ? 'ios' : 'android',
+          getNativeDeviceSummary(),
+        ).then(() => notifyStateChange()).catch(() => {})
       }
       pendingRegistration?.(token)
       pendingRegistration = null
@@ -147,14 +179,21 @@ function registerOnce(timeoutMs = 15000): Promise<string> {
 export async function enableNativePush(): Promise<NativePushStatus> {
   if (!isNativeApp) return 'unsupported'
   initNativePush()
+  writeFlag(PAUSED_FLAG, null)
   let registeredToken: string | null = null
   try {
     let permission = await nativePushPermission()
     if (permission === 'prompt') permission = await nativePushPermissionRequest()
     if (permission !== 'granted') return 'denied'
     registeredToken = await registerOnce()
-    await saveDeviceToken(registeredToken, nativePlatform === 'ios' ? 'ios' : 'android')
+    await saveDeviceToken(
+      registeredToken,
+      nativePlatform === 'ios' ? 'ios' : 'android',
+      getNativeDeviceSummary(),
+    )
     writeFlag(ACTIVE_FLAG, '1')
+    resetPushPromptSchedule()
+    notifyStateChange()
     return 'granted'
   } catch (error) {
     if (registeredToken) writeFlag(TOKEN_KEY, null)
@@ -178,19 +217,61 @@ export async function disableNativePush(): Promise<void> {
     if (registrationSafe()) await PushNotifications.unregister()
   } catch { /* not registered */ }
   writeFlag(ACTIVE_FLAG, null)
+  writeFlag(PAUSED_FLAG, '1')
   writeFlag(TOKEN_KEY, null)
+  notifyStateChange()
 }
 
-/** Startup self-heal: re-register only devices that explicitly opted in.
- *  Never prompts; a revoked permission simply leaves push off. */
-export async function reconcileNativePush(): Promise<void> {
-  if (!isNativeApp || !nativePushActive()) return
+/**
+ * Startup & resume self-heal:
+ * Whenever Android/iOS OS permission is already granted and the user didn't
+ * explicitly turn push off inside CAMPUS (`PAUSED_FLAG`), automatically activate
+ * push, fetch the FCM token, and link the device model to Supabase.
+ * Returns true if this device is active and linked after running.
+ */
+export async function reconcileNativePush(): Promise<boolean> {
+  if (!isNativeApp) return false
   initNativePush()
   try {
-    if ((await nativePushPermission()) !== 'granted') return
+    const osPermission = await nativePushPermission()
+    if (!shouldAutoReconcilePush({ isNative: isNativeApp, osPermission, userPaused: nativePushPaused() })) {
+      return false
+    }
     const token = await registerOnce()
-    await saveDeviceToken(token, nativePlatform === 'ios' ? 'ios' : 'android')
-  } catch { /* a dead registration stays off until the user re-enables */ }
+    await saveDeviceToken(
+      token,
+      nativePlatform === 'ios' ? 'ios' : 'android',
+      getNativeDeviceSummary(),
+    )
+    writeFlag(ACTIVE_FLAG, '1')
+    resetPushPromptSchedule()
+    notifyStateChange()
+    return true
+  } catch {
+    return false
+  }
+}
+
+export async function checkNativePushPromptEligibility(
+  blockingModalOpen: boolean,
+): Promise<{ eligible: boolean; osPermission: NativePermissionState }> {
+  if (!isNativeApp) return { eligible: false, osPermission: 'denied' }
+  const osPermission = await nativePushPermission().catch(() => 'prompt' as const)
+  const eligible = shouldShowNativePushPrompt({
+    isNative: isNativeApp,
+    isSignedIn: true,
+    userPaused: nativePushPaused(),
+    osPermission,
+    blockingModalOpen,
+    state: readPushPromptState(),
+    nowMs: Date.now(),
+  })
+  return { eligible, osPermission }
+}
+
+export function snoozeNativePushPrompt(muteForever = false): void {
+  const next = recordPushPromptDismissal(readPushPromptState(), Date.now(), muteForever)
+  writePushPromptState(next)
 }
 
 /** Logout cleanup — called BEFORE the session ends so the RPC is still
@@ -203,4 +284,5 @@ export async function cleanupNativePushOnLogout(): Promise<void> {
   }
   writeFlag(ACTIVE_FLAG, null)
   writeFlag(TOKEN_KEY, null)
+  notifyStateChange()
 }

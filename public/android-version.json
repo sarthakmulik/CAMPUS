@@ -1,22 +1,22 @@
 {
-  "versionCode": 39,
-  "versionName": "1.0.38",
+  "versionCode": 40,
+  "versionName": "1.0.39",
   "minSupportedVersionCode": 33,
   "apkUrl": "https://github.com/sarthakmulik/CAMPUS/releases/latest/download/CAMPUS.apk",
-  "sha256": "c633627a872912376004080207346651f8e494ed8d6bc78b3801a41e15acd801",
-  "sizeBytes": 10308991,
+  "sha256": "e31b075b9a4b7dcc36b42e0b41374071938972ab16bbaf774f84a497b29a319",
+  "sizeBytes": 10310907,
   "ota": {
-    "bundleCode": 39,
-    "bundleVersion": "1.0.38",
-    "minNativeVersionCode": 39,
+    "bundleCode": 40,
+    "bundleVersion": "1.0.39",
+    "minNativeVersionCode": 40,
     "url": "https://github.com/sarthakmulik/CAMPUS/releases/latest/download/campus-web-bundle.zip",
-    "sha256": "030cf91d51ce4aeabbb9bde5b232600abfc6c26756136bcf7493cc021a7cc0e0",
-    "sizeBytes": 1642129
+    "sha256": "d0f01370776ca93134931bde4e867c18972d238ff33f6e5a441e8a688b4893f2",
+    "sizeBytes": 3151057
   },
-  "publishedAt": "2026-12-13T13:29:59.283Z",
+  "publishedAt": "2026-12-13T13:55:00.000Z",
   "notes": [
-    "Fixed Android WebView microphone capture (MODIFY_AUDIO_SETTINGS)",
-    "Pre-load all native Android bridges (haptics, insets, GPS, video cache, updater)",
-    "Android API 30+/34+ Taptic cues & damped spring bottom-sheet drag physics"
+    "Instagram-style notification prompt with non-irritating escalating backoff & 1-tap Android Settings recovery",
+    "Automatic push self-heal & FCM device model sync across updates and app resumes",
+    "Device model metadata displayed in Notification Settings (Samsung/Pixel/etc. · Android OS)"
   ]
 }

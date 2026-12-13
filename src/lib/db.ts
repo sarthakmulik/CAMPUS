@@ -5093,15 +5093,26 @@ export type DeviceTokenRecord = {
   id: string
   token: string
   platform: string
+  deviceLabel?: string | null
   createdAt: string
 }
 
-export async function saveDeviceToken(token: string, platform: 'android' | 'ios'): Promise<string> {
+export function formatDeviceTokenLabel(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  // Ignore generic WebView UA strings; keep clean native device summaries like "Samsung SM-S918B · Android 14 · v1.0.39"
+  if (trimmed.startsWith('Mozilla/')) return null
+  return trimmed
+}
+
+export async function saveDeviceToken(token: string, platform: 'android' | 'ios', deviceLabel?: string | null): Promise<string> {
   if (!supabase) throw new Error('CAMPUS is not connected.')
+  const metadata = (deviceLabel?.trim() || window.navigator.userAgent).slice(0, 180)
   const { data, error } = await supabase.rpc('save_device_token', {
     p_token: token,
     p_platform: platform,
-    p_user_agent: window.navigator.userAgent.slice(0, 180),
+    p_user_agent: metadata,
   })
   if (error) throw new Error(friendlyMessage(error))
   return String(data ?? '')
@@ -5117,13 +5128,14 @@ export async function fetchDeviceTokens(): Promise<DeviceTokenRecord[]> {
   if (!supabase) return []
   const { data, error } = await supabase
     .from('device_tokens')
-    .select('id, token, platform, created_at')
+    .select('id, token, platform, user_agent, created_at')
     .order('created_at', { ascending: false })
   if (error) throw new Error(friendlyMessage(error))
   return ((data ?? []) as Record<string, unknown>[]).map(row => ({
     id: String(row.id ?? ''),
     token: String(row.token ?? ''),
     platform: String(row.platform ?? ''),
+    deviceLabel: formatDeviceTokenLabel(row.user_agent),
     createdAt: String(row.created_at ?? ''),
   }))
 }

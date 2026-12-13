@@ -214,6 +214,8 @@ public final class CampusUpdateBridge {
             out.put("packageName", activity.getPackageName());
             out.put("canRequestPackageInstalls", canInstallPackages());
             out.put("sdkInt", Build.VERSION.SDK_INT);
+            out.put("deviceModel", formatDeviceModel());
+            out.put("androidRelease", Build.VERSION.RELEASE != null ? Build.VERSION.RELEASE : "");
             out.put("runningOtaBundleCode", bootActiveBundleCode);
             out.put("runningOtaBundleVersion", bootActiveBundleVersion);
             out.put("stagedOtaBundleCode", otaPrefs.getLong(KEY_ACTIVE_CODE, 0L));
@@ -500,6 +502,39 @@ public final class CampusUpdateBridge {
                 activity.startActivity(intent);
             } catch (Throwable ignored) {}
         });
+    }
+
+    @JavascriptInterface
+    public void openNotificationSettings() {
+        activity.runOnUiThread(() -> {
+            try {
+                Intent intent;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    intent = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                            .putExtra(Settings.EXTRA_APP_PACKAGE, activity.getPackageName());
+                } else {
+                    intent = new Intent(
+                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.parse("package:" + activity.getPackageName()));
+                }
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                activity.startActivity(intent);
+            } catch (Throwable fallback) {
+                openAppPermissionSettings();
+            }
+        });
+    }
+
+    private static String formatDeviceModel() {
+        String manufacturer = Build.MANUFACTURER != null ? Build.MANUFACTURER.trim() : "";
+        String model = Build.MODEL != null ? Build.MODEL.trim() : "";
+        if (model.isEmpty()) return manufacturer;
+        if (manufacturer.isEmpty()) return model;
+        if (model.toLowerCase(Locale.US).startsWith(manufacturer.toLowerCase(Locale.US))) {
+            return model;
+        }
+        String brand = manufacturer.substring(0, 1).toUpperCase(Locale.US) + manufacturer.substring(1);
+        return brand + " " + model;
     }
 
     public void onResume() {

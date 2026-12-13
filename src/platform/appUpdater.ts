@@ -29,6 +29,8 @@ export type InstalledAndroidVersion = {
   packageName: string
   canRequestPackageInstalls: boolean
   sdkInt: number
+  deviceModel?: string
+  androidRelease?: string
   runningOtaBundleCode?: number
   runningOtaBundleVersion?: string
   stagedOtaBundleCode?: number
@@ -71,6 +73,7 @@ type CampusUpdateBridgeApi = {
   cancelDownload?: () => void
   openInstallPermissionSettings?: () => void
   openAppPermissionSettings?: () => void
+  openNotificationSettings?: () => void
 }
 
 type CampusUpdaterPluginApi = {
@@ -83,6 +86,7 @@ type CampusUpdaterPluginApi = {
   cancelDownload: () => Promise<void>
   openInstallPermissionSettings: () => Promise<void>
   openAppPermissionSettings: () => Promise<void>
+  openNotificationSettings: () => Promise<void>
 }
 
 const CampusUpdaterPlugin = registerPlugin<CampusUpdaterPluginApi>('CampusUpdater')
@@ -149,6 +153,8 @@ function normalizeVersionPayload(parsed: Partial<Record<string, unknown>>, hasNa
     packageName: typeof parsed.packageName === 'string' ? parsed.packageName : 'com.campus.app',
     canRequestPackageInstalls: Boolean(parsed.canRequestPackageInstalls),
     sdkInt: typeof parsed.sdkInt === 'number' ? parsed.sdkInt : 0,
+    deviceModel: typeof parsed.deviceModel === 'string' && parsed.deviceModel.trim() ? parsed.deviceModel.trim() : undefined,
+    androidRelease: typeof parsed.androidRelease === 'string' && parsed.androidRelease.trim() ? parsed.androidRelease.trim() : undefined,
     runningOtaBundleCode: Number(parsed.runningOtaBundleCode ?? 0) || 0,
     runningOtaBundleVersion: typeof parsed.runningOtaBundleVersion === 'string' ? parsed.runningOtaBundleVersion : '',
     stagedOtaBundleCode: Number(parsed.stagedOtaBundleCode ?? 0) || 0,
@@ -641,6 +647,30 @@ export function openAppPermissionSettings(): void {
   } else if (hasCapacitorUpdaterPlugin()) {
     void CampusUpdaterPlugin.openAppPermissionSettings()
   }
+}
+
+export function openNotificationSettings(): void {
+  const bridge = getBridge()
+  if (bridge?.openNotificationSettings) {
+    bridge.openNotificationSettings()
+  } else if (hasCapacitorUpdaterPlugin()) {
+    void CampusUpdaterPlugin.openNotificationSettings()
+  } else {
+    openAppPermissionSettings()
+  }
+}
+
+export function getNativeDeviceSummary(): string | null {
+  const info = getInstalledAndroidVersion()
+  if (!info) return null
+  const model = info.deviceModel?.trim()
+  const os = info.androidRelease?.trim()
+  const appVer = info.versionName?.trim()
+  const parts: string[] = []
+  if (model) parts.push(model)
+  if (os) parts.push(`Android ${os}`)
+  if (appVer) parts.push(`v${appVer}`)
+  return parts.length > 0 ? parts.join(' · ') : null
 }
 
 export function subscribeAndroidUpdateProgress(cb: (ev: UpdateProgressEvent) => void): () => void {

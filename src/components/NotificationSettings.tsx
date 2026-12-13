@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
-  AlertCircle, Bell, BellOff, CheckCircle2, Clock, Loader2, Mail, MessageSquare,
+  AlertCircle, Bell, BellOff, CheckCircle2, Clock, ExternalLink, Loader2, Mail, MessageSquare,
   Settings2, Smartphone, Users, X,
 } from 'lucide-react'
 import * as db from '../lib/db'
@@ -9,9 +9,10 @@ import type { NotificationPrefs } from '../lib/db'
 import {
   currentPermission, disablePush, enablePush, pushConfigured, pushSupported,
 } from '../lib/webPush'
+import { openNotificationSettings } from '../platform/appUpdater'
 import { isNativeApp } from '../platform/platform'
 import {
-  currentNativeToken, disableNativePush, enableNativePush, nativePushActive, nativePushPermission,
+  currentNativeToken, disableNativePush, enableNativePush, nativePushActive, nativePushPermission, subscribeNativePushState,
 } from '../platform/nativePush'
 import { attachSheetDismiss } from '../lib/sheetDismiss'
 
@@ -111,6 +112,21 @@ export default function NotificationSettings({ open, onClose, notify, userId }: 
   useEffect(() => {
     if (open && currentPermission() === 'granted') refreshDevices()
   }, [open, refreshDevices])
+
+  useEffect(() => {
+    if (!open || !isNativeApp) return
+    const syncNative = () => {
+      setNativeOn(nativePushActive())
+      void nativePushPermission().then(p => {
+        setNativePerm(p)
+        if (p === 'granted') {
+          void db.fetchDeviceTokens().then(setNativeDevices).catch(() => {})
+        }
+      }).catch(() => {})
+    }
+    syncNative()
+    return subscribeNativePushState(syncNative)
+  }, [open])
 
   if (!open) return null
 
@@ -270,19 +286,31 @@ export default function NotificationSettings({ open, onClose, notify, userId }: 
                 )}
               </div>
               {nativePerm === 'denied' && (
-                <p className="settings-hint">
-                  {'The system has blocked notifications for CAMPUS. Allow them in Settings → Apps → CAMPUS → Notifications — CAMPUS never re-prompts on its own.'}
-                </p>
+                <div className="nc-denied-settings">
+                  <p className="settings-hint">
+                    {'Notifications are blocked in Android Settings. Allow them once and CAMPUS will link this device automatically when you return.'}
+                  </p>
+                  <button
+                    type="button"
+                    className="secondary-button nc-open-settings-btn"
+                    onClick={() => openNotificationSettings()}
+                  >
+                    <ExternalLink size={15}/> Open Notification Settings
+                  </button>
+                </div>
               )}
               {nativeOn && nativePerm === 'granted' && (
                 <div className="nc-devices">
                   <b className="nc-devices-title"><Smartphone size={14}/> Devices on your account</b>
                   {nativeDevices.length === 0 && <p className="settings-hint">This device is being registered…</p>}
-                  {nativeDevices.map(device => (
+                  {nativeDevices.map(device => {
+                    const base = device.token === currentNativeToken()
+                      ? 'This device'
+                      : `${device.platform === 'ios' ? 'iOS' : 'Android'} device`
+                    const label = device.deviceLabel ? `${base} · ${device.deviceLabel}` : base
+                    return (
                     <div className="nc-device-row" key={device.id}>
-                      <span className="nc-device-name">
-                        {device.token === currentNativeToken() ? 'This device' : `${device.platform === 'ios' ? 'iOS' : 'Android'} device`}
-                      </span>
+                      <span className="nc-device-name">{label}</span>
                       <button
                         className="linklike"
                         onClick={() => {
@@ -297,7 +325,7 @@ export default function NotificationSettings({ open, onClose, notify, userId }: 
                         Remove
                       </button>
                     </div>
-                  ))}
+                  )})}
                 </div>
               )}
             </section>

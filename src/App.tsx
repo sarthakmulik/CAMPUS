@@ -19,7 +19,13 @@ import { isPollRetiredFromDiscovery } from './lib/polls'
 import { Keyboard } from '@capacitor/keyboard'
 import { hasNativeCamera, openNativeCamera } from './platform/nativeCamera'
 import { initNativeNavigation } from './platform/nativeNavigation'
-import { initNativePush, reconcileNativePush } from './platform/nativePush'
+import {
+  checkNativePushPromptEligibility,
+  initNativePush,
+  reconcileNativePush,
+  snoozeNativePushPrompt,
+} from './platform/nativePush'
+import type { NativePermissionState } from './platform/nativePushSchedule'
 import { onAppResume } from './platform/lifecycle'
 import * as navHistory from './lib/navHistory'
 import { subscribeActiveGameSession, type ActiveGameSession } from './lib/games/sessionStore'
@@ -50,6 +56,7 @@ import ReportDialog, { type ReportTarget } from './components/ReportDialog'
 import ShareContentSheet, { type ShareTarget } from './components/chat/ShareContentSheet'
 import ChatCameraModal from './components/chat/ChatCameraModal'
 import ConsentModal from './components/ConsentModal'
+import PushPromptModal from './components/PushPromptModal'
 import UpdateModal from './components/UpdateModal'
 import {
   checkForAndroidUpdate,
@@ -566,6 +573,9 @@ function CAMPUSApp() {
     manifest: AndroidUpdateManifest
     mandatory: boolean
   } | null>(null)
+  const [pushPrompt, setPushPrompt] = useState<{ osPermission: NativePermissionState } | null>(null)
+  const pushPromptOpenRef = useRef(false)
+  pushPromptOpenRef.current = Boolean(pushPrompt)
 
   useEffect(() => {
     const onShowOffer = (ev: Event) => {
@@ -718,6 +728,10 @@ function CAMPUSApp() {
   useOverlayBackGuard(searchOpen, () => { setSearchOpen(false); setSearchSeed('') })
   useOverlayBackGuard(!!authMode, () => setAuthMode(null))
   useOverlayBackGuard(mobileMenu, () => setMobileMenu(false))
+  useOverlayBackGuard(!!pushPrompt, () => {
+    snoozeNativePushPrompt(false)
+    setPushPrompt(null)
+  })
 
   const flash = (message: string) => {
     setNotice(message)
@@ -744,11 +758,21 @@ function CAMPUSApp() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  /* native push self-heal: re-register opted-in devices on signed-in start
-     (no prompt; mirrors the web reconcilePush rule) */
+  /* native push self-heal: auto-enable & link device whenever OS permission is
+     already granted (including post-update and after returning from Settings) */
   useEffect(() => {
     if (!isNativeApp || status !== 'member' || !user?.id) return
-    void reconcileNativePush()
+    const syncPush = () => {
+      void reconcileNativePush().then(linked => {
+        if (linked && pushPromptOpenRef.current) {
+          setPushPrompt(null)
+          flash('Notifications enabled & linked to this device.')
+        }
+      })
+    }
+    syncPush()
+    const offResume = onAppResume(syncPush)
+    return () => offResume()
   }, [status, user?.id])
 
   /* ---- publish reliability: connectivity, drafts, exactly-once keys ------- */
@@ -1377,6 +1401,31 @@ function CAMPUSApp() {
       unsub()
     }
   }, [configured, status, user?.id])
+
+  /* Instagram-style notification prompt: waits for first-paint settle and
+     avoids overlapping onboarding/update modals; declines cool down cleanly. */
+  useEffect(() => {
+    if (!isNativeApp || status !== 'member' || !user?.id) {
+      setPushPrompt(null)
+      return
+    }
+    const blockingModalOpen = Boolean(consentModalOpen || updateOffer || authMode || composer || searchOpen)
+    if (blockingModalOpen) return
+    let cancelled = false
+    const timer = window.setTimeout(() => {
+      void reconcileNativePush().then(async linked => {
+        if (cancelled || linked) return
+        const { eligible, osPermission } = await checkNativePushPromptEligibility(false)
+        if (!cancelled && eligible) {
+          setPushPrompt({ osPermission })
+        }
+      })
+    }, 3400)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [status, user?.id, consentModalOpen, updateOffer, authMode, composer, searchOpen])
 
   // Replay buffered offline likes & Campus Pulse submissions on reconnect / Android resume
   useEffect(() => {
@@ -3554,6 +3603,20 @@ function CAMPUSApp() {
           manifest={updateOffer.manifest}
           mandatory={updateOffer.mandatory}
           onDismiss={() => setUpdateOffer(null)}
+        />
+      )}
+      {isNativeApp && status === 'member' && !updateOffer && !consentModalOpen && (
+        <PushPromptModal
+          open={Boolean(pushPrompt)}
+          initialOsPermission={pushPrompt?.osPermission ?? 'prompt'}
+          onEnabled={() => {
+            setPushPrompt(null)
+            flash('Push notifications are on & linked to this device.')
+          }}
+          onDismiss={muteForever => {
+            snoozeNativePushPrompt(muteForever)
+            setPushPrompt(null)
+          }}
         />
       )}
     </>

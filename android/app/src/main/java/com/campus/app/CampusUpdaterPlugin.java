@@ -130,4 +130,11 @@ public class CampusUpdaterPlugin extends Plugin {
         if (b != null) b.openAppPermissionSettings();
         call.resolve();
     }
+
+    @PluginMethod
+    public void openNotificationSettings(PluginCall call) {
+        CampusUpdateBridge b = ensureBridge();
+        if (b != null) b.openNotificationSettings();
+        call.resolve();
+    }
 }

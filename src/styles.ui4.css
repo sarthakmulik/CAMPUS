@@ -8329,3 +8329,130 @@ html.native-app .chats-sticky-chrome > .chats-filters {
     animation: none;
   }
 }
+
+/* ==========================================================================
+   Instagram-Style Push Notification Prompt Sheet & Settings Recovery Action
+   ========================================================================== */
+
+.push-prompt-overlay {
+  z-index: 95;
+}
+
+.push-prompt-sheet {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding-bottom: calc(18px + var(--safe-inset-bottom));
+}
+
+.push-prompt-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.push-prompt-head h2 {
+  margin: 2px 0 0;
+  font-size: 18px;
+  line-height: 1.22;
+}
+
+.push-prompt-icon-badge {
+  width: 44px;
+  height: 44px;
+  border-radius: 14px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #fff;
+  background: linear-gradient(135deg, var(--brand), var(--pink));
+  box-shadow: 0 8px 20px rgba(108, 92, 231, 0.28);
+}
+
+.push-prompt-subtitle {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.48;
+  color: var(--ink-secondary);
+}
+
+.push-prompt-benefits {
+  list-style: none;
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: 16px;
+  background: var(--soft);
+  border: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+
+.push-prompt-benefits li {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  font-size: 13px;
+  line-height: 1.42;
+  color: var(--ink);
+}
+
+.push-prompt-benefits li b {
+  color: var(--ink-strong);
+}
+
+.push-benefit-ic {
+  width: 28px;
+  height: 28px;
+  border-radius: 9px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--brand-soft);
+  color: var(--brand-ink);
+  margin-top: 1px;
+}
+
+.push-prompt-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.push-prompt-primary,
+.push-prompt-later {
+  width: 100%;
+  min-height: 46px;
+  justify-content: center;
+  font-weight: 650;
+}
+
+.push-prompt-mute {
+  align-self: center;
+  background: transparent;
+  border: 0;
+  padding: 6px 12px;
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--ink-muted);
+  cursor: pointer;
+}
+
+.push-prompt-mute:active {
+  opacity: 0.7;
+}
+
+.nc-denied-settings {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.nc-open-settings-btn {
+  align-self: flex-start;
+  min-height: 38px;
+}
