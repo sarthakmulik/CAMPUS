@@ -1,22 +1,22 @@
 {
-  "versionCode": 42,
-  "versionName": "1.0.41",
+  "versionCode": 43,
+  "versionName": "1.0.42",
   "minSupportedVersionCode": 33,
   "apkUrl": "https://github.com/sarthakmulik/CAMPUS/releases/latest/download/CAMPUS.apk",
-  "sha256": "8d5a851d1913caed19836dd12630c4211418ec4815cfc54b166f4d5318236545",
-  "sizeBytes": 10316989,
+  "sha256": "3c75b3b9d6ac62dd859c965f451f7781fb23ff8573cbaa74c0715ab5e1b064ab",
+  "sizeBytes": 10318865,
   "ota": {
-    "bundleCode": 42,
-    "bundleVersion": "1.0.41",
+    "bundleCode": 43,
+    "bundleVersion": "1.0.42",
     "minNativeVersionCode": 41,
     "url": "https://github.com/sarthakmulik/CAMPUS/releases/latest/download/campus-web-bundle.zip",
-    "sha256": "c86d142a20b1460a6b93523af480bf70d618200372d5c80cfee3dd4f23906fa5",
-    "sizeBytes": 3157111
+    "sha256": "11117645732885a47eb8284ac244c2d6b7287e9f04b403fa39297bb92d497e99",
+    "sizeBytes": 3158986
   },
-  "publishedAt": "2026-12-13T14:55:00.000Z",
+  "publishedAt": "2026-12-13T16:08:00.000Z",
   "notes": [
-    "Redesigned Apple / Instagram grouped Settings UI with hero card & avatar studio",
-    "Added Haptic Feedback, Data Saver, Reduce Motion & Image Cache Cleaner controls",
-    "Direct Notifications & Push sheet, Saved Posts shortcut & Android Permissions links"
+    "College selection locked after setup across Profile Settings, My College & database",
+    "One-time read-only academic setup for course, department, year & semester",
+    "Automatic Indian Odd (Jul-Dec) & Even (Jan-Jun) semester progression + pass-out readiness"
   ]
 }

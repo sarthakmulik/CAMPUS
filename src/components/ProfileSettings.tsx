@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useState } from 'react'
 import {
-  ArrowLeft, BadgeCheck, Bell, Bookmark, Building2, Camera, Check, ChevronRight,
-  Database, Download, ExternalLink, Eye, EyeOff, FileText, HardDrive, KeyRound,
-  Loader2, Lock, LogOut, Search, Share2, ShieldAlert, ShieldCheck, SlidersHorizontal,
+  ArrowLeft, BadgeCheck, Bell, Bookmark, Building2, CalendarDays, Camera, Check, ChevronRight,
+  Database, Download, ExternalLink, Eye, EyeOff, FileText, GraduationCap, HardDrive, KeyRound,
+  Loader2, Lock, LogOut, Share2, ShieldAlert, ShieldCheck, SlidersHorizontal,
   Smartphone, Sparkles, Trash2, UserCog, Vibrate, VolumeX, WifiOff, X,
 } from 'lucide-react'
 import * as db from '../lib/db'
+import { getAcademicLockState, resolveAcademicProgress } from '../lib/academicCalendar'
 import { clearMediaCache, mediaCacheStats } from '../lib/mediaCache'
 import {
   readAppPreferences,
@@ -299,21 +300,24 @@ export default function ProfileSettings({
     if (patch.hapticsEnabled) tapHaptic(12)
   }
 
-  // 0057: institute & class editing (existing users can change institution)
-  const [instQuery, setInstQuery] = useState('')
-  const [instHits, setInstHits] = useState<db.InstitutionHit[]>([])
-  const [pendingCollegeId, setPendingCollegeId] = useState<string | null>(null)
-  const [pendingCampusId, setPendingCampusId] = useState<string | null>(null)
+  // 0057 / 0106: one-time academic identity within the student's locked college
   const [deptOptions, setDeptOptions] = useState<db.InstitutionDept[]>([])
   const [pendingDepartmentId, setPendingDepartmentId] = useState<string | null>(null)
+  const [pendingDepartmentText, setPendingDepartmentText] = useState(profile.department ?? '')
   const [pendingProgramId, setPendingProgramId] = useState<string | null>(null)
   const [pendingPrograms, setPendingPrograms] = useState<db.InstitutionProgram[]>([])
   const [campusOptions, setCampusOptions] = useState<db.InstitutionCampus[]>([])
+  const [pendingCampusId, setPendingCampusId] = useState<string | null>(profile.campus_id ?? null)
   const [pendingCourse, setPendingCourse] = useState(profile.course ?? '')
   const [pendingYear, setPendingYear] = useState(profile.year_of_study ? String(profile.year_of_study) : '')
   const [pendingSemester, setPendingSemester] = useState(profile.semester ? String(profile.semester) : '')
 
-  const effectiveCollegeId = pendingCollegeId ?? profile.college_id ?? ''
+  const lockedCollegeId = profile.college_id ?? ''
+  const academicLock = useMemo(
+    () => getAcademicLockState(profile, deptOptions.length > 0),
+    [profile, deptOptions.length],
+  )
+  const academicProgress = useMemo(() => resolveAcademicProgress(profile), [profile])
 
   function note(ok: boolean, text: string) {
     setMessage({ ok, text })
@@ -357,19 +361,7 @@ export default function ProfileSettings({
   }, [view])
 
   useEffect(() => {
-    if (view !== 'account') return
-    let cancelled = false
-    const handle = window.setTimeout(() => {
-      void db.searchInstitutions(instQuery, caps, 12)
-        .then(hits => { if (!cancelled) setInstHits(hits) })
-        .catch(() => { if (!cancelled) setInstHits([]) })
-    }, instQuery.trim() ? 250 : 0)
-    return () => { cancelled = true; window.clearTimeout(handle) }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [instQuery, view])
-
-  useEffect(() => {
-    if (!effectiveCollegeId) {
+    if (!lockedCollegeId) {
       setDeptOptions([])
       setPendingPrograms([])
       setCampusOptions([])
@@ -377,20 +369,22 @@ export default function ProfileSettings({
     }
     let cancelled = false
     void Promise.all([
-      db.listDepartments(effectiveCollegeId),
-      db.listPrograms(effectiveCollegeId),
-      db.listInstitutionCampuses(effectiveCollegeId),
+      db.listDepartments(lockedCollegeId),
+      db.listPrograms(lockedCollegeId),
+      db.listInstitutionCampuses(lockedCollegeId),
     ])
       .then(([depts, programs, campuses]) => {
         if (cancelled) return
         setDeptOptions(depts)
         setPendingPrograms(programs)
         setCampusOptions(campuses)
-        setPendingCampusId(current => {
-          if (current && campuses.some(c => c.id === current)) return current
-          if (campuses.length === 1) return campuses[0].id
-          return campuses.some(c => c.id === profile.campus_id) ? profile.campus_id ?? null : null
-        })
+        if (!profile.campus_id) {
+          setPendingCampusId(current => {
+            if (current && campuses.some(c => c.id === current)) return current
+            if (campuses.length === 1) return campuses[0].id
+            return null
+          })
+        }
       })
       .catch(() => {
         if (cancelled) return
@@ -400,37 +394,60 @@ export default function ProfileSettings({
       })
     return () => { cancelled = true }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [effectiveCollegeId])
+  }, [lockedCollegeId])
 
   async function saveInstitute() {
+    if (academicLock.allLocked) {
+      note(false, 'Academic details are already locked. Semester updates automatically on the Indian academic calendar.')
+      return
+    }
     const chosenDept = deptOptions.find(option => option.id === pendingDepartmentId) ?? null
     const chosenProgram = pendingPrograms.find(option => option.id === pendingProgramId) ?? null
-    const switched = Boolean(pendingCollegeId) && pendingCollegeId !== profile.college_id
-    const nextDeptId = chosenDept?.id ?? (switched ? null : profile.department_id ?? null)
-    const nextProgramId = chosenProgram?.id ?? (switched ? null : profile.academic_program_id ?? null)
-    const nextCampusId = pendingCampusId ?? (switched ? null : profile.campus_id ?? null)
+    const nextCourse = academicLock.courseLocked
+      ? undefined
+      : (chosenProgram ? chosenProgram.name : pendingCourse.trim() || undefined)
+    const nextDeptName = academicLock.departmentLocked
+      ? undefined
+      : (chosenDept ? chosenDept.name : pendingDepartmentText.trim() || undefined)
+    const nextYear = academicLock.yearLocked
+      ? undefined
+      : (pendingYear ? Number(pendingYear) : undefined)
+    const nextSem = academicLock.semesterLocked
+      ? undefined
+      : (pendingSemester ? Number(pendingSemester) : undefined)
+    const nextCampusId = !profile.campus_id && pendingCampusId ? pendingCampusId : undefined
+
+    const patch: db.ProfilePatch = {
+      ...(nextCampusId ? { campus_id: nextCampusId } : {}),
+      ...(!academicLock.departmentLocked && chosenDept ? { department_id: chosenDept.id } : {}),
+      ...(nextDeptName ? { department: nextDeptName } : {}),
+      ...(!academicLock.courseLocked && chosenProgram ? { academic_program_id: chosenProgram.id } : {}),
+      ...(nextCourse ? { course: nextCourse } : {}),
+      ...(nextYear ? { year_of_study: nextYear } : {}),
+      ...(nextSem ? { semester: nextSem } : {}),
+      ...(nextSem && !profile.academic_declared_at ? {
+        academic_declared_at: new Date().toISOString(),
+        academic_anchor_year: nextYear ?? profile.year_of_study ?? null,
+        academic_anchor_semester: nextSem,
+      } : {}),
+    }
+
+    if (Object.keys(patch).length === 0) {
+      note(false, 'Select at least one missing academic detail before saving.')
+      return
+    }
+
     setBusy(true)
     setMessage(null)
     try {
-      const failure = await patchProfile({
-        college_id: pendingCollegeId ?? profile.college_id ?? null,
-        campus_id: nextCampusId,
-        department_id: nextDeptId,
-        department: chosenDept ? chosenDept.name : (switched ? null : profile.department ?? null),
-        academic_program_id: nextProgramId,
-        course: chosenProgram ? chosenProgram.name : (pendingCourse.trim() || (switched ? null : profile.course ?? null)),
-        year_of_study: pendingYear ? Number(pendingYear) : null,
-        semester: pendingSemester ? Number(pendingSemester) : null,
-      })
+      const failure = await patchProfile(patch)
       reloadProfile()
       if (failure) note(false, failure)
       else {
-        setPendingCollegeId(null)
-        setPendingCampusId(null)
         setPendingDepartmentId(null)
         setPendingProgramId(null)
         tapHaptic(14)
-        note(true, switched ? 'Institute changed. Add your department for the new college.' : 'Institute details saved.')
+        note(true, 'Academic details saved and locked. Semester will now follow the Indian academic timetable.')
       }
     } finally {
       setBusy(false)
@@ -816,66 +833,50 @@ export default function ProfileSettings({
 
       <div className="settings-section-title">Institute &amp; class</div>
       <div className="settings-group settings-form-card">
-        {currentCollegeName && (
-          <div className="settings-current-college">
-            <Building2 size={14} />
-            <span>Current: <b>{currentCollegeName}</b></span>
+        <div className="settings-locked-college">
+          <span className="settings-icon-badge tone-violet"><Building2 size={16} /></span>
+          <span className="settings-locked-copy">
+            <b>{currentCollegeName || 'No college assigned yet'}</b>
+            <small>
+              {profile.academic?.campusName ? `${profile.academic.campusName} · ` : ''}
+              {academicLock.collegeLocked
+                ? 'Locked after signup to protect campus data isolation'
+                : 'Select your college from the My College tab'}
+            </small>
+          </span>
+          {academicLock.collegeLocked && (
+            <span className="settings-lock-pill"><Lock size={11} /> Locked</span>
+          )}
+        </div>
+
+        {academicProgress.hasSchedule && (
+          <div className={`settings-schedule-banner ${academicProgress.isCompleted ? 'completed' : ''}`}>
+            <span className="settings-icon-badge tone-teal">
+              {academicProgress.isCompleted ? <GraduationCap size={16} /> : <CalendarDays size={16} />}
+            </span>
+            <span className="settings-schedule-copy">
+              <b>
+                {academicProgress.isCompleted
+                  ? `Pass-out · ${academicProgress.totalSemesters} semesters completed`
+                  : `${academicProgress.effectiveYear === 6 ? 'Postgraduate' : `Year ${academicProgress.effectiveYear}`} · Semester ${academicProgress.effectiveSemester} of ${academicProgress.totalSemesters}`}
+              </b>
+              <small>
+                {academicProgress.isCompleted
+                  ? 'Final term finished — pass-out & alumni status options coming soon.'
+                  : `${academicProgress.termLabel} · Auto-advances ${academicProgress.nextTransitionLabel}`}
+              </small>
+            </span>
           </div>
         )}
-        <label className="settings-field">
-          <span>Change institute</span>
-          <span className="settings-search-box">
-            <Search size={15} />
-            <input
-              value={instQuery}
-              maxLength={80}
-              autoComplete="off"
-              placeholder={profile.college_id ? 'Search to switch, or leave as is' : 'Search your college'}
-              onChange={event => { setInstQuery(event.target.value); setPendingCollegeId(null); setPendingCampusId(null) }}
-            />
-            {instQuery && (
-              <button
-                type="button"
-                className="settings-search-clear"
-                aria-label="Clear search"
-                onClick={() => { setInstQuery(''); setPendingCollegeId(null); setPendingCampusId(null) }}
-              >
-                <X size={14} />
-              </button>
-            )}
-          </span>
-        </label>
-        {instHits.length > 0 && instQuery.trim() && (
-          <ul className="college-list" role="listbox" aria-label="Institution results">
-            {instHits.map(hit => (
-              <li key={hit.id}>
-                <button
-                  type="button"
-                  className={`college-option ${effectiveCollegeId === hit.id ? 'selected' : ''}`}
-                  onClick={() => {
-                    setPendingCollegeId(hit.id)
-                    setPendingCampusId(hit.campus_id)
-                    setInstQuery(hit.name)
-                    if (hit.id !== profile.college_id) {
-                      setPendingDepartmentId(null)
-                      setPendingProgramId(null)
-                    }
-                  }}
-                >
-                  <span className="college-option-copy">
-                    <b>{hit.name}</b>
-                    <small>
-                      {hit.short_name} · {hit.campus_locality || hit.locality || 'Pune'}
-                      {hit.institution_type ? ` · ${hit.institution_type.replace('_', ' ')}` : ''}
-                    </small>
-                  </span>
-                  {effectiveCollegeId === hit.id && <BadgeCheck size={16} />}
-                </button>
-              </li>
-            ))}
-          </ul>
+
+        {academicLock.hasAnyEditableAcademic && (
+          <div className="settings-onetime-notice">
+            <ShieldCheck size={14} />
+            <span>One-time setup: once filled, course, department, year &amp; semester lock as read-only and update automatically on India&apos;s Jan/Jul academic calendar.</span>
+          </div>
         )}
-        {campusOptions.length > 1 && (
+
+        {!profile.campus_id && campusOptions.length > 1 && (
           <label className="settings-field">
             <span>Campus</span>
             <select value={pendingCampusId ?? ''} onChange={event => setPendingCampusId(event.target.value || null)}>
@@ -888,7 +889,14 @@ export default function ProfileSettings({
             </select>
           </label>
         )}
-        {pendingPrograms.length > 0 && (
+
+        {academicLock.courseLocked ? (
+          <div className="settings-readonly-field">
+            <span>Course / program</span>
+            <b>{profile.academic?.programName || profile.course}</b>
+            <Lock size={13} aria-label="Locked" />
+          </div>
+        ) : pendingPrograms.length > 0 ? (
           <label className="settings-field">
             <span>Course / program</span>
             <select
@@ -904,8 +912,20 @@ export default function ProfileSettings({
               {pendingPrograms.map(option => <option key={option.id} value={option.id}>{option.name}</option>)}
             </select>
           </label>
+        ) : (
+          <label className="settings-field">
+            <span>Course</span>
+            <input value={pendingCourse} maxLength={60} placeholder="e.g. B.Tech, BCA, MBA" onChange={event => setPendingCourse(event.target.value)} />
+          </label>
         )}
-        {deptOptions.length > 0 && (
+
+        {academicLock.departmentLocked ? (
+          <div className="settings-readonly-field">
+            <span>Department</span>
+            <b>{profile.academic?.departmentName || profile.department}</b>
+            <Lock size={13} aria-label="Locked" />
+          </div>
+        ) : deptOptions.length > 0 ? (
           <label className="settings-field">
             <span>Department</span>
             <select value={pendingDepartmentId ?? ''} onChange={event => setPendingDepartmentId(event.target.value || null)}>
@@ -913,31 +933,66 @@ export default function ProfileSettings({
               {deptOptions.map(option => <option key={option.id} value={option.id}>{option.name}</option>)}
             </select>
           </label>
+        ) : (
+          <label className="settings-field">
+            <span>Department / branch</span>
+            <input
+              value={pendingDepartmentText}
+              maxLength={80}
+              placeholder="e.g. Computer Engineering"
+              onChange={event => setPendingDepartmentText(event.target.value)}
+            />
+          </label>
         )}
-        <label className="settings-field">
-          <span>Course</span>
-          <input value={pendingCourse} maxLength={60} placeholder="B.Tech" onChange={event => setPendingCourse(event.target.value)} />
-        </label>
+
         <div className="settings-field-split">
-          <label className="settings-field">
-            <span>Year</span>
-            <select value={pendingYear} onChange={event => setPendingYear(event.target.value)}>
-              <option value="">Not set</option>
-              {[1, 2, 3, 4, 5].map(value => <option key={value} value={value}>Year {value}</option>)}
-              <option value="6">Postgraduate</option>
-            </select>
-          </label>
-          <label className="settings-field">
-            <span>Semester</span>
-            <select value={pendingSemester} onChange={event => setPendingSemester(event.target.value)}>
-              <option value="">Not set</option>
-              {[1, 2, 3, 4, 5, 6, 7, 8].map(value => <option key={value} value={value}>Semester {value}</option>)}
-            </select>
-          </label>
+          {academicLock.yearLocked ? (
+            <div className="settings-readonly-field">
+              <span>Year</span>
+              <b>
+                {academicProgress.effectiveYear === 6
+                  ? 'Postgraduate'
+                  : `Year ${academicProgress.effectiveYear ?? profile.year_of_study}`}
+              </b>
+              <Lock size={13} aria-label="Locked" />
+            </div>
+          ) : (
+            <label className="settings-field">
+              <span>Year</span>
+              <select value={pendingYear} onChange={event => setPendingYear(event.target.value)}>
+                <option value="">Not set</option>
+                {[1, 2, 3, 4, 5].map(value => <option key={value} value={value}>Year {value}</option>)}
+                <option value="6">Postgraduate</option>
+              </select>
+            </label>
+          )}
+
+          {academicLock.semesterLocked ? (
+            <div className="settings-readonly-field">
+              <span>Semester</span>
+              <b>
+                {academicProgress.isCompleted
+                  ? `Sem ${academicProgress.effectiveSemester} (Done)`
+                  : `Semester ${academicProgress.effectiveSemester ?? profile.semester}`}
+              </b>
+              <Lock size={13} aria-label="Locked" />
+            </div>
+          ) : (
+            <label className="settings-field">
+              <span>Semester</span>
+              <select value={pendingSemester} onChange={event => setPendingSemester(event.target.value)}>
+                <option value="">Not set</option>
+                {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(value => <option key={value} value={value}>Semester {value}</option>)}
+              </select>
+            </label>
+          )}
         </div>
-        <button type="button" className="settings-primary" disabled={busy} onClick={() => void saveInstitute()}>
-          {busy ? <Loader2 size={15} className="spinner-ic" /> : <BadgeCheck size={15} />} Save institute details
-        </button>
+
+        {academicLock.hasAnyEditableAcademic && (
+          <button type="button" className="settings-primary" disabled={busy} onClick={() => void saveInstitute()}>
+            {busy ? <Loader2 size={15} className="spinner-ic" /> : <Lock size={15} />} Save &amp; lock academic details
+          </button>
+        )}
       </div>
 
       <div className="settings-section-title">Signed-in account</div>

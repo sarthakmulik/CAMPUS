@@ -343,6 +343,11 @@ export default function OnboardingWizard() {
         academic_program_id: chosenProgram?.id ?? null,
         semester: semester ? Number(semester) : null,
         year_of_study: year ? Number(year) : null,
+        ...(semester ? {
+          academic_declared_at: new Date().toISOString(),
+          academic_anchor_year: year ? Number(year) : null,
+          academic_anchor_semester: Number(semester),
+        } : {}),
       })
       if (message) return fail(message)
     }

@@ -844,25 +844,17 @@ export default function MyCollege({
 
   const pickCollege = useCallback(async (hit: db.InstitutionHit) => {
     if (!identity?.id || savingCollege) return
+    if (profile?.college_id) {
+      setChoosing(false)
+      notify('Your college is locked after setup to protect campus data isolation.')
+      return
+    }
     setSavingCollege(true)
     try {
-      // the canonical save path the onboarding wizard already uses — same
-      // service, same columns; nothing new is invented.
-      //
-      // A department / program / campus id from a DIFFERENT institution must
-      // not survive the switch: those FKs belong to that college's own rows,
-      // so they are cleared rather than silently kept (the student re-picks
-      // them from Profile -> Institute details).
-      const switching = Boolean(profile?.college_id) && profile?.college_id !== hit.id
       const patch: db.ProfilePatch = {
         college_id: hit.id,
         campus_id: hit.campus_id ?? undefined,
         college_declared_at: caps.profileExtras ? new Date().toISOString() : undefined,
-      }
-      if (switching) {
-        patch.department_id = null
-        patch.academic_program_id = null
-        patch.semester = null
       }
       await db.saveProfile(identity.id, patch, caps)
       onProfilePatched()
@@ -1586,9 +1578,6 @@ export default function MyCollege({
         </button>
         <button className="icon-button" aria-label="Open notifications" onClick={() => onNavigate('Notifications')}>
           <Bell size={18}/>
-        </button>
-        <button className="secondary-button mcl-switch" onClick={() => setChoosing(true)}>
-          Change
         </button>
       </header>
 

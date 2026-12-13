@@ -16,6 +16,7 @@ import { useSignedMedia, useSignedMediaUrl } from '../lib/signedMedia'
 import ProfileSettings from './ProfileSettings'
 import AvatarImage from './AvatarImage'
 import RichText from './RichText'
+import { resolveAcademicProgress } from '../lib/academicCalendar'
 
 type Props = {
   /** null → the signed-in member's own profile */
@@ -366,12 +367,29 @@ export default function Profile({ profileId, myUserId, colleges, isMember, caps,
 
   const display = profile.display_name?.trim() || (profile.username ? `@${profile.username}` : 'CAMPUS member')
 
-  // Academic line from the structured fields first, legacy free text second.
+  // Academic line from the structured fields first, legacy free text second,
+  // with Indian semester/year automatically progressed on Jan 1 / Jul 1 IST.
+  const academicProgress = resolveAcademicProgress(profile)
+  const displayYear = academicProgress.hasSchedule
+    ? (academicProgress.effectiveYear === 6 ? 'Postgraduate' : `Year ${academicProgress.effectiveYear}`)
+    : profile.year_of_study === 6
+      ? 'Postgraduate'
+      : profile.year_of_study
+        ? `Year ${profile.year_of_study}`
+        : null
+  const displaySem = academicProgress.hasSchedule
+    ? (academicProgress.isCompleted
+        ? `Sem ${academicProgress.effectiveSemester} · Pass-out`
+        : `Sem ${academicProgress.effectiveSemester}`)
+    : profile.semester
+      ? `Sem ${profile.semester}`
+      : null
+
   const academicDetails = [
     academicInfo?.programName ?? profile.course ?? null,
     academicInfo?.departmentName ?? profile.department ?? null,
-    profile.year_of_study ? `Year ${profile.year_of_study}` : null,
-    profile.semester ? `Sem ${profile.semester}` : null,
+    displayYear,
+    displaySem,
   ].filter(Boolean).join(' · ') as string
   const academic = academicDetails || null
   const hasUsername = Boolean(profile.username)

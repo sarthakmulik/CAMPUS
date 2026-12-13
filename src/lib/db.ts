@@ -119,6 +119,11 @@ export type Profile = {
   campus_id?: string | null
   academic_program_id?: string | null
   semester?: number | null
+  college_declared_at?: string | null
+  /** 0106: one-time academic schedule lock & progression anchor */
+  academic_declared_at?: string | null
+  academic_anchor_year?: number | null
+  academic_anchor_semester?: number | null
   /**
    * 0057: the same academic identity RESOLVED to names, read through the
    * profile's own foreign keys. Present on a 0057 database; null when the
@@ -173,6 +178,8 @@ export type Caps = {
   campusStep: boolean
   /** 0059: public.list_group_posts / list_group_peers exist (group discovery) */
   groupDiscovery: boolean
+  /** 0106: profiles.academic_declared_at + lock trigger exist */
+  academicLock: boolean
 }
 
 export const EMPTY_CAPS: Caps = {
@@ -191,6 +198,7 @@ export const EMPTY_CAPS: Caps = {
   institutionTables: false,
   campusStep: false,
   groupDiscovery: false,
+  academicLock: false,
 }
 
 export const PROFILE_BASE_COLUMNS =
@@ -340,7 +348,7 @@ async function probeCapsRemote(): Promise<Caps> {
     return !isMissingRelation(error) && !/PGRST2/.test(error.code ?? '')
   }
 
-  const [profileExtras, suggestions, interests, blocks, reports, institutionFields, departmentsTable, programsTable, campusesTable] = await Promise.all([
+  const [profileExtras, suggestions, interests, blocks, reports, institutionFields, departmentsTable, programsTable, campusesTable, academicLock] = await Promise.all([
     hasColumn('profiles', 'onboarding_step'),
     hasRelation('college_suggestions'),
     hasRelation('profile_interests'),
@@ -350,6 +358,7 @@ async function probeCapsRemote(): Promise<Caps> {
     hasRelation('departments'),
     hasRelation('academic_programs'),
     hasRelation('campuses'),
+    hasColumn('profiles', 'academic_declared_at'),
   ])
   const institutionTables = departmentsTable && programsTable && campusesTable
 
@@ -392,7 +401,7 @@ async function probeCapsRemote(): Promise<Caps> {
     avatars = false
   }
 
-  return { loaded: true, profileExtras, suggestions, interests, blocks, usernameRpc, reports, avatars, savedItems, leaderboard, institutionFields, institutionSearch, institutionTables, campusStep, groupDiscovery }
+  return { loaded: true, profileExtras, suggestions, interests, blocks, usernameRpc, reports, avatars, savedItems, leaderboard, institutionFields, institutionSearch, institutionTables, campusStep, groupDiscovery, academicLock }
 }
 
 /* -------------------------------------------------------------------------- */
@@ -605,14 +614,24 @@ export async function loadClubs(): Promise<Club[]> {
 /* Profiles                                                                    */
 /* -------------------------------------------------------------------------- */
 
+const selectProfileWithLock = () =>
+  `${PROFILE_BASE_COLUMNS}, ${PROFILE_EXTRA_COLUMNS}, college_declared_at, department_id, campus_id, academic_program_id, semester, academic_declared_at, academic_anchor_year, academic_anchor_semester`
+
 const selectProfile = () =>
   `${PROFILE_BASE_COLUMNS}, ${PROFILE_EXTRA_COLUMNS}, department_id, campus_id, academic_program_id, semester`
 
 export async function fetchProfile(userId: string): Promise<Profile | null> {
   if (!supabase) return null
-  const first = await supabase.from('profiles').select(selectProfile()).eq('id', userId).maybeSingle()
+  const first = await supabase.from('profiles').select(selectProfileWithLock()).eq('id', userId).maybeSingle()
   let data: unknown = first.data
   let error = first.error
+
+  // Pre-0106 database: fall back cleanly to 0057 columns without dropping department_id/semester.
+  if (error && isMissingColumn(error)) {
+    const retry057 = await supabase.from('profiles').select(selectProfile()).eq('id', userId).maybeSingle()
+    data = retry057.data
+    error = retry057.error
+  }
 
   // Migration 0001 not applied yet: retry with the columns that exist today.
   if (error && isMissingColumn(error)) {
@@ -901,6 +920,9 @@ export type ProfilePatch = Partial<{
   /** 0057: semester 1-10 where the program needs it */
   semester: number | null
   year_of_study: number | null
+  academic_declared_at: string | null
+  academic_anchor_year: number | null
+  academic_anchor_semester: number | null
   is_private: boolean
   onboarding_step: number
   onboarding_completed_at: string | null
@@ -921,6 +943,7 @@ export async function saveProfile(
   if (!supabase) throw new Error('CAMPUS is not connected. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY to .env.')
   const extraKeys = ['first_name', 'last_name', 'department', 'onboarding_step', 'onboarding_completed_at', 'college_declared_at']
   const instKeys = ['department_id', 'campus_id', 'academic_program_id', 'semester']
+  const lockKeys = ['academic_declared_at', 'academic_anchor_year', 'academic_anchor_semester']
   const payload: Record<string, unknown> = {}
   let degraded = false
 
@@ -931,6 +954,10 @@ export async function saveProfile(
       continue
     }
     if (instKeys.includes(key) && !caps.institutionFields) {
+      degraded = true
+      continue
+    }
+    if (lockKeys.includes(key) && !caps.academicLock) {
       degraded = true
       continue
     }
