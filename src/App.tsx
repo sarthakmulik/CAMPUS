@@ -3737,7 +3737,7 @@ function CAMPUSApp() {
         <div className="sidebar-campus-card">
           <div className="sidebar-campus-art"><Building2 size={28}/><span>{myInstitutionShort || (isStaff ? 'HQ' : '—')}</span></div>
           <div className="sidebar-campus-info"><b>{myInstitutionShort || (isStaff ? 'CAMPUS HQ' : 'No college yet')}</b><small>{myInstitutionName || (isStaff ? 'Platform team — all colleges' : 'Pick your institute to unlock your campus')}</small></div>
-          <button onClick={() => navigate('My College')}>Change college <ArrowLeft size={13}/></button>
+          <button onClick={() => navigate('My College')}>Open My College <ArrowLeft size={13}/></button>
         </div>
         <nav className="primary-nav" ref={glideNavRef}>
           {navItems.map(({label, icon: Icon}) => (

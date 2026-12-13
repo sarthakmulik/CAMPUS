@@ -1216,6 +1216,13 @@ export default function ProfileSettings({
     data: 'Data & algorithm',
   }
 
+  useEffect(() => {
+    if (typeof document === 'undefined') return
+    document.querySelector('.app-shell')?.classList.remove('chrome-away')
+    const scroller = document.querySelector('.settings-page .settings-list')
+    if (scroller) scroller.scrollTop = 0
+  }, [view])
+
   const body = view === 'menu'
     ? menuView
     : view === 'privacy'

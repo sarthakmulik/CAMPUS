@@ -8485,10 +8485,51 @@ html.campus-reduce-motion *::after {
   align-items: center;
   gap: 8px;
   padding: 10px 14px;
-  background: color-mix(in srgb, var(--surface) 84%, transparent);
-  -webkit-backdrop-filter: saturate(180%) blur(18px);
-  backdrop-filter: saturate(180%) blur(18px);
+  background: var(--surface);
   border-bottom: 1px solid var(--line);
+  flex: none;
+}
+
+@media (max-width: 650px) {
+  .main-column:has(> .settings-page) {
+    overflow-y: hidden;
+    padding-bottom: 0;
+  }
+  .main-column:has(> .settings-page)::after {
+    display: none;
+  }
+  .settings-page {
+    height: calc(100vh - 52px - var(--safe-inset-top));
+    height: calc(100dvh - 52px - var(--safe-inset-top));
+    min-height: 0;
+    overflow: hidden;
+  }
+  .settings-page .settings-head {
+    position: relative;
+    top: auto;
+  }
+  .settings-page .settings-list {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior-y: contain;
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+  }
+  .settings-page .settings-list::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+@media (min-width: 651px) {
+  .settings-page .settings-head {
+    top: var(--desk-header, 60px);
+  }
+  .settings-page .settings-list {
+    overflow-y: visible;
+    padding-bottom: 48px;
+  }
 }
 
 .settings-page .settings-back-btn {
@@ -8519,6 +8560,10 @@ html.campus-reduce-motion *::after {
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+.settings-page .settings-list > * {
+  flex-shrink: 0;
 }
 
 .settings-page .settings-message {

@@ -1,22 +1,22 @@
 {
-  "versionCode": 43,
-  "versionName": "1.0.42",
+  "versionCode": 44,
+  "versionName": "1.0.43",
   "minSupportedVersionCode": 33,
   "apkUrl": "https://github.com/sarthakmulik/CAMPUS/releases/latest/download/CAMPUS.apk",
-  "sha256": "3c75b3b9d6ac62dd859c965f451f7781fb23ff8573cbaa74c0715ab5e1b064ab",
-  "sizeBytes": 10318865,
+  "sha256": "ef42ddd71190fb228bc9342db36f09c7b7c10c5f602e17522d640a0376a1d477",
+  "sizeBytes": 10318957,
   "ota": {
-    "bundleCode": 43,
-    "bundleVersion": "1.0.42",
+    "bundleCode": 44,
+    "bundleVersion": "1.0.43",
     "minNativeVersionCode": 41,
     "url": "https://github.com/sarthakmulik/CAMPUS/releases/latest/download/campus-web-bundle.zip",
-    "sha256": "11117645732885a47eb8284ac244c2d6b7287e9f04b403fa39297bb92d497e99",
-    "sizeBytes": 3158986
+    "sha256": "eef1c6a86eab2ac963a82dcb064067c84ee995f213891723102077fb833093c5",
+    "sizeBytes": 3159078
   },
-  "publishedAt": "2026-12-13T16:08:00.000Z",
+  "publishedAt": "2026-12-13T17:35:00.000Z",
   "notes": [
-    "College selection locked after setup across Profile Settings, My College & database",
-    "One-time read-only academic setup for course, department, year & semester",
-    "Automatic Indian Odd (Jul-Dec) & Even (Jan-Jun) semester progression + pass-out readiness"
+    "Fixed Settings & activity sticky header overlap and card clipping while scrolling on mobile",
+    "Anchored desktop Settings header cleanly beneath the top header bar",
+    "Includes college lock isolation, one-time academic setup & automatic Indian semester progression"
   ]
 }
