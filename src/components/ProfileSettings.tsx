@@ -1,47 +1,84 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import {
-  ArrowLeft, BadgeCheck, Camera, Database, Download, Eye, FileText, KeyRound, Loader2, Lock, LogOut,
-  Search, ShieldAlert, ShieldCheck, Sparkles, Trash2, UserCog, VolumeX, X,
+  ArrowLeft, BadgeCheck, Bell, Bookmark, Building2, Camera, Check, ChevronRight,
+  Database, Download, ExternalLink, Eye, EyeOff, FileText, HardDrive, KeyRound,
+  Loader2, Lock, LogOut, Search, Share2, ShieldAlert, ShieldCheck, SlidersHorizontal,
+  Smartphone, Sparkles, Trash2, UserCog, Vibrate, VolumeX, WifiOff, X,
 } from 'lucide-react'
 import * as db from '../lib/db'
+import { clearMediaCache, mediaCacheStats } from '../lib/mediaCache'
+import {
+  readAppPreferences,
+  updateAppPreferences,
+  type AppPreferences,
+} from '../lib/appPreferences'
 import {
   checkForAndroidUpdate,
   fetchLatestReleaseManifest,
   getInstalledAndroidVersion,
+  getNativeDeviceSummary,
+  openAppPermissionSettings,
+  openNotificationSettings,
   reloadAndroidIntoLatestBundle,
   resolveInstalledAndroidVersion,
   subscribeAndroidOtaEvents,
   type AndroidUpdateManifest,
   type InstalledAndroidVersion,
 } from '../platform/appUpdater'
+import { tapHaptic } from '../platform/haptics'
 import { isNativeApp } from '../platform/platform'
+import { shareLink } from '../platform/share'
 import { isHybridMediaEnabled } from '../services/mediaUploadService'
-import type { Caps, Profile as DbProfile, RelationRow, ReportRow, UsernameCheck } from '../lib/db'
-import type { BlockedRow } from '../lib/db'
+import type { BlockedRow, Caps, College, Profile as DbProfile, RelationRow, ReportRow, UsernameCheck } from '../lib/db'
 import * as telemetry from '../lib/telemetry'
+import AvatarImage from './AvatarImage'
+import NotificationSettings from './NotificationSettings'
 
-type View = 'menu' | 'privacy' | 'account' | 'password' | 'data'
+type View = 'menu' | 'account' | 'privacy' | 'password' | 'preferences' | 'data'
 
 type Props = {
   profile: DbProfile
+  colleges?: College[]
   userId: string
   caps: Caps
   patchProfile: (patch: db.ProfilePatch) => Promise<string | null>
   reloadProfile: () => void
   onOpenConsent?: () => void
+  onOpenBookmarks?: () => void
   onSignOut: () => void
   onClose: () => void
 }
 
-/** Instagram-style full-page settings: privacy, account, password, data —
- *  every item is wired to the real schema; whoever chooses it sees truth. */
-export default function ProfileSettings({ profile, userId, caps, patchProfile, reloadProfile, onOpenConsent, onSignOut, onClose }: Props) {
+function formatCacheSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 KB'
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+/**
+ * Full-page Apple / Instagram-style settings suite: profile & campus identity,
+ * privacy controls, notifications & push sheet, saved posts, device preferences & cache,
+ * password security, algorithm/data controls, and native Android release updates.
+ */
+export default function ProfileSettings({
+  profile,
+  colleges = [],
+  userId,
+  caps,
+  patchProfile,
+  reloadProfile,
+  onOpenConsent,
+  onOpenBookmarks,
+  onSignOut,
+  onClose,
+}: Props) {
   const [view, setView] = useState<View>('menu')
   const [busy, setBusy] = useState(false)
   const [checkingUpdate, setCheckingUpdate] = useState(false)
   const [otaReadyVersion, setOtaReadyVersion] = useState<string | null>(null)
   const [latestWebManifest, setLatestWebManifest] = useState<AndroidUpdateManifest | null>(null)
   const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null)
+  const [notifSheetOpen, setNotifSheetOpen] = useState(false)
   const [androidVersion, setAndroidVersion] = useState<InstalledAndroidVersion | null>(() => getInstalledAndroidVersion())
 
   useEffect(() => {
@@ -67,6 +104,7 @@ export default function ProfileSettings({ profile, userId, caps, patchProfile, r
 
   async function runManualUpdateCheck() {
     if (checkingUpdate) return
+    tapHaptic(8)
     setCheckingUpdate(true)
     setMessage(null)
     setLatestWebManifest(null)
@@ -113,22 +151,42 @@ export default function ProfileSettings({ profile, userId, caps, patchProfile, r
   const [bio, setBio] = useState(profile.bio ?? '')
   const [usernameState, setUsernameState] = useState<UsernameCheck>(profile.username ? 'available' : 'idle')
   const [avatarFile, setAvatarFile] = useState<File | null>(null)
+  const avatarPreviewUrl = useMemo(() => (avatarFile ? URL.createObjectURL(avatarFile) : null), [avatarFile])
+  useEffect(() => () => { if (avatarPreviewUrl) URL.revokeObjectURL(avatarPreviewUrl) }, [avatarPreviewUrl])
   const [email, setEmail] = useState<string | null>(null)
 
   // password
   const [password, setPassword] = useState('')
   const [passwordAgain, setPasswordAgain] = useState('')
+  const [showPass, setShowPass] = useState(false)
+
+  // device preferences & storage cache
+  const [appPrefs, setAppPrefs] = useState<AppPreferences>(() => readAppPreferences())
+  const [cacheStats, setCacheStats] = useState<{ entries: number; bytes: number } | null>(null)
+  const [clearingCache, setClearingCache] = useState(false)
 
   // data
   const [reports, setReports] = useState<ReportRow[] | null>(null)
   const [consent, setConsent] = useState<telemetry.DataConsentState | null>(null)
+
   useEffect(() => {
     if (view !== 'data') return
     if (reports === null) void db.loadMyReports().then(setReports).catch(() => setReports([]))
     void telemetry.loadConsentState(userId).then(setConsent).catch(() => undefined)
   }, [view, userId, reports])
 
+  useEffect(() => {
+    if (view !== 'preferences') return
+    void mediaCacheStats().then(setCacheStats).catch(() => setCacheStats({ entries: 0, bytes: 0 }))
+  }, [view])
+
+  const currentCollegeName = useMemo(() => {
+    const match = colleges.find(c => c.id === profile.college_id)
+    return match?.name || match?.short_name || null
+  }, [colleges, profile.college_id])
+
   async function togglePersonalization(next: boolean) {
+    tapHaptic(8)
     setBusy(true)
     setMessage(null)
     try {
@@ -144,6 +202,7 @@ export default function ProfileSettings({ profile, userId, caps, patchProfile, r
   }
 
   async function toggleTrainingConsent(next: boolean) {
+    tapHaptic(8)
     setBusy(true)
     setMessage(null)
     try {
@@ -208,6 +267,38 @@ export default function ProfileSettings({ profile, userId, caps, patchProfile, r
     }
   }
 
+  async function shareOwnProfile() {
+    tapHaptic(8)
+    const handle = profile.username ? `@${profile.username}` : ''
+    const url = typeof window !== 'undefined'
+      ? `${window.location.origin}${window.location.pathname}#u/${encodeURIComponent(profile.username || userId)}`
+      : ''
+    const outcome = await shareLink({
+      title: `${profile.display_name ?? 'Member'} on CAMPUS`,
+      text: handle ? `Connect with ${handle} on CAMPUS` : 'Check out this profile on CAMPUS',
+      url,
+    })
+    if (outcome === 'copied') note(true, 'Profile link copied to clipboard.')
+    else if (outcome === 'shared') note(true, 'Profile shared.')
+  }
+
+  async function handleClearMediaCache() {
+    if (clearingCache) return
+    tapHaptic(8)
+    setClearingCache(true)
+    await clearMediaCache()
+    const stats = await mediaCacheStats().catch(() => ({ entries: 0, bytes: 0 }))
+    setCacheStats(stats)
+    setClearingCache(false)
+    note(true, 'Cached images cleared to free storage.')
+  }
+
+  function updateDevicePref(patch: Partial<AppPreferences>) {
+    const next = updateAppPreferences(patch)
+    setAppPrefs(next)
+    if (patch.hapticsEnabled) tapHaptic(12)
+  }
+
   // 0057: institute & class editing (existing users can change institution)
   const [instQuery, setInstQuery] = useState('')
   const [instHits, setInstHits] = useState<db.InstitutionHit[]>([])
@@ -217,8 +308,6 @@ export default function ProfileSettings({ profile, userId, caps, patchProfile, r
   const [pendingDepartmentId, setPendingDepartmentId] = useState<string | null>(null)
   const [pendingProgramId, setPendingProgramId] = useState<string | null>(null)
   const [pendingPrograms, setPendingPrograms] = useState<db.InstitutionProgram[]>([])
-  /** 0060: campuses of the effective college — only a real choice when the
-   *  institution operates more than one */
   const [campusOptions, setCampusOptions] = useState<db.InstitutionCampus[]>([])
   const [pendingCourse, setPendingCourse] = useState(profile.course ?? '')
   const [pendingYear, setPendingYear] = useState(profile.year_of_study ? String(profile.year_of_study) : '')
@@ -261,11 +350,12 @@ export default function ProfileSettings({ profile, userId, caps, patchProfile, r
   }, [view])
 
   useEffect(() => {
-    if (view === 'account' && email === null) void db.currentEmail().then(address => setEmail(address ?? 'unavailable')).catch(() => setEmail('unavailable'))
+    if (view === 'account' && email === null) {
+      void db.currentEmail().then(address => setEmail(address ?? 'unavailable')).catch(() => setEmail('unavailable'))
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [view])
 
-  // 0057: debounced directory search while the account view is open
   useEffect(() => {
     if (view !== 'account') return
     let cancelled = false
@@ -278,7 +368,6 @@ export default function ProfileSettings({ profile, userId, caps, patchProfile, r
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [instQuery, view])
 
-  // 0057/0060: departments, programs and campuses of the effective college
   useEffect(() => {
     if (!effectiveCollegeId) {
       setDeptOptions([])
@@ -297,7 +386,6 @@ export default function ProfileSettings({ profile, userId, caps, patchProfile, r
         setDeptOptions(depts)
         setPendingPrograms(programs)
         setCampusOptions(campuses)
-        // a single campus is not a question worth asking; several are
         setPendingCampusId(current => {
           if (current && campuses.some(c => c.id === current)) return current
           if (campuses.length === 1) return campuses[0].id
@@ -317,9 +405,6 @@ export default function ProfileSettings({ profile, userId, caps, patchProfile, r
   async function saveInstitute() {
     const chosenDept = deptOptions.find(option => option.id === pendingDepartmentId) ?? null
     const chosenProgram = pendingPrograms.find(option => option.id === pendingProgramId) ?? null
-    // Changing the college invalidates every child FK: another institution's
-    // department / program / campus must never survive the switch. Editing
-    // details WITHOUT switching keeps whatever is already stored.
     const switched = Boolean(pendingCollegeId) && pendingCollegeId !== profile.college_id
     const nextDeptId = chosenDept?.id ?? (switched ? null : profile.department_id ?? null)
     const nextProgramId = chosenProgram?.id ?? (switched ? null : profile.academic_program_id ?? null)
@@ -344,6 +429,7 @@ export default function ProfileSettings({ profile, userId, caps, patchProfile, r
         setPendingCampusId(null)
         setPendingDepartmentId(null)
         setPendingProgramId(null)
+        tapHaptic(14)
         note(true, switched ? 'Institute changed. Add your department for the new college.' : 'Institute details saved.')
       }
     } finally {
@@ -351,7 +437,6 @@ export default function ProfileSettings({ profile, userId, caps, patchProfile, r
     }
   }
 
-  // username live check
   useEffect(() => {
     const value = username.trim().toLowerCase()
     if (!value || value === (profile.username ?? '')) { setUsernameState(value ? 'available' : 'idle'); return }
@@ -364,6 +449,7 @@ export default function ProfileSettings({ profile, userId, caps, patchProfile, r
   }, [username])
 
   async function togglePrivate(value: boolean) {
+    tapHaptic(8)
     setBusy(true)
     setMessage(null)
     try {
@@ -402,7 +488,6 @@ export default function ProfileSettings({ profile, userId, caps, patchProfile, r
     }
   }
 
-  // username cooldown (0009): one change per 30 days, enforced server-side too
   const lastUsernameChange = profile.username_changed_at
   const cooldownMs = lastUsernameChange ? new Date(lastUsernameChange).getTime() + 30 * 24 * 60 * 60 * 1000 : 0
   const usernameLocked = Boolean(profile.username) && cooldownMs > Date.now()
@@ -414,9 +499,6 @@ export default function ProfileSettings({ profile, userId, caps, patchProfile, r
     setBusy(true)
     setMessage(null)
     try {
-      // The upload returns the file's public URL and that URL IS the avatar:
-      // without persisting it the file lands in the bucket and nothing ever
-      // points at it, so the new photo silently never appears anywhere.
       const nextAvatar = avatarFile ? await db.uploadAvatar(userId, avatarFile) : null
       const failure = await patchProfile({
         display_name: name.trim(),
@@ -429,7 +511,11 @@ export default function ProfileSettings({ profile, userId, caps, patchProfile, r
       })
       reloadProfile()
       if (failure) note(false, failure)
-      else { note(true, 'Profile saved.'); setAvatarFile(null) }
+      else {
+        tapHaptic(14)
+        note(true, 'Profile saved.')
+        setAvatarFile(null)
+      }
     } catch (error) {
       note(false, db.friendlyMessage(error))
     } finally {
@@ -446,6 +532,7 @@ export default function ProfileSettings({ profile, userId, caps, patchProfile, r
       await db.changePassword(password)
       setPassword('')
       setPasswordAgain('')
+      tapHaptic(14)
       note(true, 'Password changed — use it the next time you sign in.')
     } catch (error) {
       note(false, db.friendlyMessage(error))
@@ -454,354 +541,656 @@ export default function ProfileSettings({ profile, userId, caps, patchProfile, r
     }
   }
 
+  const goView = (next: View) => {
+    tapHaptic(6)
+    setView(next)
+    setMessage(null)
+  }
+
+  const initials = db.initialsFor(profile.display_name || profile.username || 'C')
+  const nativeDeviceSummary = isNativeApp ? getNativeDeviceSummary() : null
+
   const menuView = (
     <div className="settings-list">
-      <button className="settings-item" onClick={() => { setView('privacy'); setMessage(null) }}>
-        <Lock size={17}/><span><b>Privacy</b><small>Private account, blocked and muted classmates</small></span>
-      </button>
-      <button className="settings-item" onClick={() => { setView('account'); setMessage(null) }}>
-        <UserCog size={17}/><span><b>Account</b><small>Name, @username, bio, profile photo</small></span>
-      </button>
-      <button className="settings-item" onClick={() => { setView('password'); setMessage(null) }}>
-        <KeyRound size={17}/><span><b>Password</b><small>Change the password you sign in with</small></span>
-      </button>
-      <button className="settings-item" onClick={() => { setView('data'); setMessage(null) }}>
-        <FileText size={17}/><span><b>Data &amp; Algorithm</b><small>Personalization, training data consent &amp; reports</small></span>
-      </button>
-      <button className="settings-item" disabled={checkingUpdate} onClick={() => void runManualUpdateCheck()}>
-        {checkingUpdate ? <Loader2 size={17} className="spinner-ic"/> : <Download size={17}/>}
-        <span>
-          <b>Check for updates</b>
-          <small>
-            {checkingUpdate
-              ? 'Checking for latest release…'
-              : androidVersion
-                ? `Installed v${androidVersion.versionName || androidVersion.versionCode}${androidVersion.runningOtaBundleVersion ? ` · Live ${androidVersion.runningOtaBundleVersion}` : ` (Build ${androidVersion.versionCode})`} · Tap to check`
-                : 'Check for the latest CAMPUS release & APK'}
-          </small>
+      <button type="button" className="settings-profile-hero" onClick={() => goView('account')}>
+        <span className="settings-hero-avatar">
+          <AvatarImage
+            src={profile.avatar_url}
+            alt={profile.display_name ?? 'Profile avatar'}
+            fallback={<span className="settings-hero-initials">{initials}</span>}
+          />
         </span>
+        <span className="settings-hero-copy">
+          <b>
+            {profile.display_name || 'Your profile'}
+            {profile.is_verified && <BadgeCheck size={15} className="verified-tick" aria-label="Verified" />}
+          </b>
+          <small>{profile.username ? `@${profile.username}` : 'Tap to complete profile'}</small>
+          {currentCollegeName && (
+            <span className="settings-hero-college"><Building2 size={11} /> {currentCollegeName}</span>
+          )}
+        </span>
+        <span className="settings-hero-edit">Edit</span>
       </button>
-      {otaReadyVersion && (
-        <button className="settings-item" onClick={() => reloadAndroidIntoLatestBundle()}>
-          <Sparkles size={17}/>
-          <span>
-            <b>Restart to apply {otaReadyVersion}</b>
-            <small>Downloaded silently — tap to switch right now</small>
-          </span>
+
+      <div className="settings-section-title">Account</div>
+      <div className="settings-group">
+        <button type="button" className="settings-item" onClick={() => goView('account')}>
+          <span className="settings-icon-badge tone-violet"><UserCog size={16} /></span>
+          <span><b>Account &amp; campus</b><small>Name, @username, bio, photo &amp; college</small></span>
+          <ChevronRight size={17} className="settings-chevron" />
         </button>
-      )}
-      {latestWebManifest && (
-        <button
-          type="button"
-          className="settings-item"
-          onClick={() => window.open(latestWebManifest.apkUrl, '_blank', 'noopener,noreferrer')}
-        >
-          <Download size={17}/>
-          <span>
-            <b>Download CAMPUS v{latestWebManifest.versionName}</b>
-            <small>Tap to download the signed Android APK from GitHub Releases</small>
-          </span>
+        <button type="button" className="settings-item" onClick={() => goView('password')}>
+          <span className="settings-icon-badge tone-indigo"><KeyRound size={16} /></span>
+          <span><b>Password &amp; security</b><small>Change the password you sign in with</small></span>
+          <ChevronRight size={17} className="settings-chevron" />
         </button>
+        <button type="button" className="settings-item" onClick={() => void shareOwnProfile()}>
+          <span className="settings-icon-badge tone-pink"><Share2 size={16} /></span>
+          <span><b>Share profile</b><small>Copy your CAMPUS link or share with friends</small></span>
+          <ChevronRight size={17} className="settings-chevron" />
+        </button>
+      </div>
+
+      <div className="settings-section-title">Privacy &amp; activity</div>
+      <div className="settings-group">
+        <button type="button" className="settings-item" onClick={() => goView('privacy')}>
+          <span className="settings-icon-badge tone-emerald"><Lock size={16} /></span>
+          <span><b>Privacy</b><small>Blocked, muted &amp; post visibility</small></span>
+          <span className={`settings-status-pill ${privateMode ? 'is-private' : ''}`}>
+            {privateMode ? 'Private' : 'Public'}
+          </span>
+          <ChevronRight size={17} className="settings-chevron" />
+        </button>
+        <button type="button" className="settings-item" onClick={() => { tapHaptic(6); setNotifSheetOpen(true) }}>
+          <span className="settings-icon-badge tone-rose"><Bell size={16} /></span>
+          <span><b>Notifications &amp; push</b><small>Push alerts, categories, quiet hours &amp; devices</small></span>
+          <ChevronRight size={17} className="settings-chevron" />
+        </button>
+        {onOpenBookmarks && (
+          <button type="button" className="settings-item" onClick={() => { tapHaptic(6); onOpenBookmarks() }}>
+            <span className="settings-icon-badge tone-amber"><Bookmark size={16} /></span>
+            <span><b>Saved posts</b><small>Posts &amp; opportunities you bookmarked</small></span>
+            <ChevronRight size={17} className="settings-chevron" />
+          </button>
+        )}
+      </div>
+
+      <div className="settings-section-title">Preferences &amp; data</div>
+      <div className="settings-group">
+        <button type="button" className="settings-item" onClick={() => goView('preferences')}>
+          <span className="settings-icon-badge tone-sky"><SlidersHorizontal size={16} /></span>
+          <span><b>App preferences &amp; storage</b><small>Haptics, Data Saver, reduce motion &amp; image cache</small></span>
+          <ChevronRight size={17} className="settings-chevron" />
+        </button>
+        <button type="button" className="settings-item" onClick={() => goView('data')}>
+          <span className="settings-icon-badge tone-purple"><FileText size={16} /></span>
+          <span><b>Data &amp; Algorithm</b><small>Personalization, training consent &amp; archive</small></span>
+          <ChevronRight size={17} className="settings-chevron" />
+        </button>
+      </div>
+
+      <div className="settings-section-title">App &amp; updates</div>
+      <div className="settings-group">
+        <button type="button" className="settings-item" disabled={checkingUpdate} onClick={() => void runManualUpdateCheck()}>
+          <span className="settings-icon-badge tone-teal">
+            {checkingUpdate ? <Loader2 size={16} className="spinner-ic" /> : <Download size={16} />}
+          </span>
+          <span>
+            <b>Check for updates</b>
+            <small>
+              {checkingUpdate
+                ? 'Checking mirrors for latest release…'
+                : androidVersion
+                  ? `Installed v${androidVersion.versionName || androidVersion.versionCode}${androidVersion.runningOtaBundleVersion ? ` · Live ${androidVersion.runningOtaBundleVersion}` : ` (Build ${androidVersion.versionCode})`} · Tap to check`
+                  : 'Check for the latest CAMPUS release & APK'}
+            </small>
+          </span>
+          {androidVersion && <span className="settings-version-pill">v{androidVersion.versionName || androidVersion.versionCode}</span>}
+          <ChevronRight size={17} className="settings-chevron" />
+        </button>
+        {otaReadyVersion && (
+          <button type="button" className="settings-item" onClick={() => reloadAndroidIntoLatestBundle()}>
+            <span className="settings-icon-badge tone-purple"><Sparkles size={16} /></span>
+            <span>
+              <b>Restart to apply {otaReadyVersion}</b>
+              <small>Downloaded silently — tap to switch right now</small>
+            </span>
+            <ChevronRight size={17} className="settings-chevron" />
+          </button>
+        )}
+        {latestWebManifest && (
+          <button
+            type="button"
+            className="settings-item"
+            onClick={() => window.open(latestWebManifest.apkUrl, '_blank', 'noopener,noreferrer')}
+          >
+            <span className="settings-icon-badge tone-teal"><Download size={16} /></span>
+            <span>
+              <b>Download CAMPUS v{latestWebManifest.versionName}</b>
+              <small>Tap to download the signed Android APK from GitHub Releases</small>
+            </span>
+            <ExternalLink size={16} className="settings-chevron" />
+          </button>
+        )}
+      </div>
+
+      <div className="settings-group danger-group">
+        <button type="button" className="settings-item danger" onClick={() => { tapHaptic(10); onSignOut() }}>
+          <span className="settings-icon-badge tone-danger"><LogOut size={16} /></span>
+          <span><b>Sign out</b><small>End this session on CAMPUS</small></span>
+        </button>
+      </div>
+
+      {nativeDeviceSummary && (
+        <div className="settings-footer-meta">{nativeDeviceSummary}</div>
       )}
-      <button className="settings-item danger" onClick={onSignOut}>
-        <LogOut size={17}/><span><b>Sign out</b><small>End this session on CAMPUS</small></span>
-      </button>
     </div>
   )
 
   const privacyView = (
     <div className="settings-list">
-      <button className="settings-row" disabled={busy} onClick={() => void togglePrivate(!privateMode)}>
-        <Lock size={16}/>
-        <span><b>Private account</b><small>{privateMode ? 'Only people you approve see your posts' : 'Anyone on CAMPUS sees your posts'}</small></span>
-        <i className={`settings-switch ${privateMode ? 'on' : ''}`} aria-hidden="true"><u/></i>
-      </button>
+      <div className="settings-group">
+        <button type="button" className="settings-row" disabled={busy} onClick={() => void togglePrivate(!privateMode)}>
+          <span className="settings-icon-badge tone-emerald"><Lock size={16} /></span>
+          <span><b>Private account</b><small>{privateMode ? 'Only people you approve see your posts' : 'Anyone on CAMPUS sees your posts'}</small></span>
+          <i className={`settings-switch ${privateMode ? 'on' : ''}`} aria-hidden="true"><u /></i>
+        </button>
+      </div>
 
       <div className="settings-section-title">Blocked accounts</div>
-      {blocked === null && <div className="settings-note"><Loader2 size={14} className="spinner-ic"/>Loading…</div>}
-      {blocked !== null && blocked.length === 0 && <div className="settings-note">You have not blocked anyone.</div>}
-      {blocked?.map(row => (
-        <div key={row.blocked_id} className="settings-person">
-          <span>{row.display_name ?? 'Classmate'}{row.username ? <small> @{row.username}</small> : null}</span>
-          <button className="settings-small-action" disabled={busy} onClick={() => void unblock(row.blocked_id)}>Unblock</button>
-        </div>
-      ))}
+      <div className="settings-group">
+        {blocked === null && <div className="settings-note"><Loader2 size={14} className="spinner-ic" />Loading…</div>}
+        {blocked !== null && blocked.length === 0 && <div className="settings-note">You have not blocked anyone.</div>}
+        {blocked?.map(row => (
+          <div key={row.blocked_id} className="settings-person">
+            <span>{row.display_name ?? 'Classmate'}{row.username ? <small> @{row.username}</small> : null}</span>
+            <button type="button" className="settings-small-action" disabled={busy} onClick={() => void unblock(row.blocked_id)}>Unblock</button>
+          </div>
+        ))}
+      </div>
 
       <div className="settings-section-title">Muted accounts</div>
-      {muted === null && <div className="settings-note"><Loader2 size={14} className="spinner-ic"/>Loading…</div>}
-      {muted !== null && muted.length === 0 && <div className="settings-note">You have not muted anyone. Mute keeps their posts out of your feed without them knowing.</div>}
-      {muted?.map(row => (
-        <div key={row.id} className="settings-person">
-          <VolumeX size={13}/>
-          <span>{row.display_name ?? 'Classmate'}{row.username ? <small> @{row.username}</small> : null}</span>
-          <button className="settings-small-action" disabled={busy} onClick={() => void unmute(row.id)}>Unmute</button>
-        </div>
-      ))}
+      <div className="settings-group">
+        {muted === null && <div className="settings-note"><Loader2 size={14} className="spinner-ic" />Loading…</div>}
+        {muted !== null && muted.length === 0 && <div className="settings-note">You have not muted anyone. Mute keeps their posts out of your feed without them knowing.</div>}
+        {muted?.map(row => (
+          <div key={row.id} className="settings-person">
+            <VolumeX size={14} />
+            <span>{row.display_name ?? 'Classmate'}{row.username ? <small> @{row.username}</small> : null}</span>
+            <button type="button" className="settings-small-action" disabled={busy} onClick={() => void unmute(row.id)}>Unmute</button>
+          </div>
+        ))}
+      </div>
     </div>
   )
 
   const accountView = (
     <div className="settings-list">
-      <div className="settings-person plain">
-        <small>Signed in as</small>
-        <b>{email ?? '…'}</b>
+      <div className="settings-group">
+        <div className="settings-avatar-studio">
+          <span className="settings-studio-ring">
+            {avatarPreviewUrl ? (
+              <img src={avatarPreviewUrl} alt="New profile preview" />
+            ) : (
+              <AvatarImage
+                src={profile.avatar_url}
+                alt={profile.display_name ?? 'Current avatar'}
+                fallback={<span className="settings-studio-initials">{initials}</span>}
+              />
+            )}
+          </span>
+          <div className="settings-studio-meta">
+            <b>{profile.display_name || 'Your photo'}</b>
+            <small>{avatarFile ? `Ready: ${avatarFile.name}` : 'Square photo recommended · under 5 MB'}</small>
+            <div className="settings-studio-actions">
+              <label className="settings-photo-btn">
+                <Camera size={14} />
+                <span>{avatarFile ? 'Choose another' : 'Change photo'}</span>
+                <input
+                  type="file"
+                  accept="image/*"
+                  hidden
+                  onChange={event => {
+                    const file = event.target.files?.[0] ?? null
+                    const problem = file ? db.validateAvatarFile(file) : null
+                    if (problem) { note(false, problem); setAvatarFile(null); return }
+                    setAvatarFile(file)
+                  }}
+                />
+              </label>
+              {avatarFile && (
+                <button type="button" className="settings-photo-clear" onClick={() => setAvatarFile(null)}>
+                  Cancel
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
       </div>
-      <div className="settings-section-title">Institute &amp; class</div>
-      <label className="settings-field">
-        <span>Change institute</span>
-        <span className="input-with-action">
-          <Search size={15} />
-          <input
-            value={instQuery}
-            maxLength={80}
-            autoComplete="off"
-            placeholder={profile.college_id ? 'Search to switch, or leave as is' : 'Search your college'}
-            onChange={event => { setInstQuery(event.target.value); setPendingCollegeId(null); setPendingCampusId(null) }}
-          />
-        </span>
-      </label>
-      {instHits.length > 0 && instQuery.trim() && (
-        <ul className="college-list" role="listbox" aria-label="Institution results">
-          {instHits.map(hit => (
-            <li key={hit.id}>
-              <button
-                type="button"
-                className={`college-option ${effectiveCollegeId === hit.id ? 'selected' : ''}`}
-                onClick={() => {
-                  setPendingCollegeId(hit.id)
-                  setPendingCampusId(hit.campus_id)
-                  setInstQuery(hit.name)
-                  // a different institution has different departments and
-                  // programs: the old picks are dropped, not silently kept
-                  if (hit.id !== profile.college_id) {
-                    setPendingDepartmentId(null)
-                    setPendingProgramId(null)
-                  }
-                }}
-              >
-                <span className="college-option-copy">
-                  <b>{hit.name}</b>
-                  <small>
-                    {hit.short_name} · {hit.campus_locality || hit.locality || 'Pune'}
-                    {hit.institution_type ? ` · ${hit.institution_type.replace('_', ' ')}` : ''}
-                  </small>
-                </span>
-                {effectiveCollegeId === hit.id && <BadgeCheck size={16} />}
-              </button>
-            </li>
-          ))}
-        </ul>
-      )}
-      {campusOptions.length > 1 && (
-        <label className="settings-field">
-          <span>Campus</span>
-          <select value={pendingCampusId ?? ''} onChange={event => setPendingCampusId(event.target.value || null)}>
-            <option value="">Not set</option>
-            {campusOptions.map(option => (
-              <option key={option.id} value={option.id}>
-                {[option.name, option.locality].filter(Boolean).join(', ')}{option.is_primary ? ' (main)' : ''}
-              </option>
-            ))}
-          </select>
-        </label>
-      )}
-      {pendingPrograms.length > 0 && (
-        <label className="settings-field">
-          <span>Course / program</span>
-          <select
-            value={pendingProgramId ?? ''}
-            onChange={event => {
-              const value = event.target.value || null
-              setPendingProgramId(value)
-              const chosen = pendingPrograms.find(option => option.id === value)
-              if (chosen) setPendingCourse(chosen.name)
-            }}
-          >
-            <option value="">Not set</option>
-            {pendingPrograms.map(option => <option key={option.id} value={option.id}>{option.name}</option>)}
-          </select>
-        </label>
-      )}
-      {deptOptions.length > 0 && (
-        <label className="settings-field">
-          <span>Department</span>
-          <select value={pendingDepartmentId ?? ''} onChange={event => setPendingDepartmentId(event.target.value || null)}>
-            <option value="">Not set</option>
-            {deptOptions.map(option => <option key={option.id} value={option.id}>{option.name}</option>)}
-          </select>
-        </label>
-      )}
-      <label className="settings-field">
-        <span>Course</span>
-        <input value={pendingCourse} maxLength={60} placeholder="B.Tech" onChange={event => setPendingCourse(event.target.value)}/>
-      </label>
-      <label className="settings-field">
-        <span>Year</span>
-        <select value={pendingYear} onChange={event => setPendingYear(event.target.value)}>
-          <option value="">Not set</option>
-          {[1, 2, 3, 4, 5].map(value => <option key={value} value={value}>Year {value}</option>)}
-          <option value="6">Postgraduate</option>
-        </select>
-      </label>
-      <label className="settings-field">
-        <span>Semester</span>
-        <select value={pendingSemester} onChange={event => setPendingSemester(event.target.value)}>
-          <option value="">Not set</option>
-          {[1, 2, 3, 4, 5, 6, 7, 8].map(value => <option key={value} value={value}>Semester {value}</option>)}
-        </select>
-      </label>
-      <button className="settings-primary" disabled={busy} onClick={() => void saveInstitute()}>
-        {busy ? <Loader2 size={15} className="spinner-ic"/> : <BadgeCheck size={15}/>} Save institute details
-      </button>
 
       <div className="settings-section-title">Your profile</div>
-      <label className="settings-field">
-        <span>Name</span>
-        <input value={name} maxLength={60} onChange={event => setName(event.target.value)}/>
-      </label>
-      <label className="settings-field">
-        <span>Username</span>
-        <input
-          value={username}
-          maxLength={24}
-          disabled={usernameLocked}
-          onChange={event => setUsername(event.target.value)}
-        />
-        {usernameLocked ? (
-          <em>Usernames can be changed once every 30 days — yours unlocks on {cooldownDate}.</em>
-        ) : (
-          <>
-            {username.trim() && username.trim() !== (profile.username ?? '') && (
-              <em className={usernameState === 'taken' ? 'bad' : usernameState === 'available' ? 'ok' : ''}>
-                {usernameState === 'taken'
-                  ? 'That username belongs to someone else — pick another.'
-                  : usernameState === 'available'
-                    ? `@${username.trim().toLowerCase()} is free.`
-                    : usernameState === 'invalid'
-                      ? '3–20 characters — lowercase letters, numbers and underscores only.'
-                      : 'Checking…'}
-              </em>
-            )}
-            <em className="dim">Changing it starts a 30-day cooldown — one change per month.</em>
-          </>
+      <div className="settings-group settings-form-card">
+        <label className="settings-field">
+          <span>Name</span>
+          <input value={name} maxLength={60} onChange={event => setName(event.target.value)} />
+        </label>
+        <label className="settings-field">
+          <span>Username</span>
+          <input
+            value={username}
+            maxLength={24}
+            disabled={usernameLocked}
+            onChange={event => setUsername(event.target.value)}
+          />
+          {usernameLocked ? (
+            <em>Usernames can be changed once every 30 days — yours unlocks on {cooldownDate}.</em>
+          ) : (
+            <>
+              {username.trim() && username.trim() !== (profile.username ?? '') && (
+                <em className={usernameState === 'taken' ? 'bad' : usernameState === 'available' ? 'ok' : ''}>
+                  {usernameState === 'taken'
+                    ? 'That username belongs to someone else — pick another.'
+                    : usernameState === 'available'
+                      ? `@${username.trim().toLowerCase()} is free.`
+                      : usernameState === 'invalid'
+                        ? '3–20 characters — lowercase letters, numbers and underscores only.'
+                        : 'Checking…'}
+                </em>
+              )}
+              <em className="dim">Changing it starts a 30-day cooldown — one change per month.</em>
+            </>
+          )}
+        </label>
+        <label className="settings-field">
+          <div className="settings-field-row">
+            <span>Bio</span>
+            <small className="settings-char-count">{bio.length}/220</small>
+          </div>
+          <textarea value={bio} maxLength={220} rows={3} placeholder="Tell classmates what you are into…" onChange={event => setBio(event.target.value)} />
+        </label>
+        <button type="button" className="settings-primary" disabled={busy} onClick={() => void saveAccount()}>
+          {busy ? <Loader2 size={15} className="spinner-ic" /> : <BadgeCheck size={15} />} Save profile
+        </button>
+      </div>
+
+      <div className="settings-section-title">Institute &amp; class</div>
+      <div className="settings-group settings-form-card">
+        {currentCollegeName && (
+          <div className="settings-current-college">
+            <Building2 size={14} />
+            <span>Current: <b>{currentCollegeName}</b></span>
+          </div>
         )}
-      </label>
-      <label className="settings-field">
-        <span>Bio</span>
-        <textarea value={bio} maxLength={220} rows={3} onChange={event => setBio(event.target.value)}/>
-      </label>
-      <label className="settings-field">
-        <span>Profile photo</span>
-        <input type="file" accept="image/*" onChange={event => {
-          const file = event.target.files?.[0] ?? null
-          const problem = file ? db.validateAvatarFile(file) : null
-          if (problem) { note(false, problem); setAvatarFile(null); return }
-          setAvatarFile(file)
-        }}/>
-        {avatarFile && <em className="ok">{avatarFile.name} — saves when you tap Save.</em>}
-      </label>
-      <button className="settings-primary" disabled={busy} onClick={() => void saveAccount()}>
-        {busy ? <Loader2 size={15} className="spinner-ic"/> : <BadgeCheck size={15}/>} Save
-      </button>
+        <label className="settings-field">
+          <span>Change institute</span>
+          <span className="settings-search-box">
+            <Search size={15} />
+            <input
+              value={instQuery}
+              maxLength={80}
+              autoComplete="off"
+              placeholder={profile.college_id ? 'Search to switch, or leave as is' : 'Search your college'}
+              onChange={event => { setInstQuery(event.target.value); setPendingCollegeId(null); setPendingCampusId(null) }}
+            />
+            {instQuery && (
+              <button
+                type="button"
+                className="settings-search-clear"
+                aria-label="Clear search"
+                onClick={() => { setInstQuery(''); setPendingCollegeId(null); setPendingCampusId(null) }}
+              >
+                <X size={14} />
+              </button>
+            )}
+          </span>
+        </label>
+        {instHits.length > 0 && instQuery.trim() && (
+          <ul className="college-list" role="listbox" aria-label="Institution results">
+            {instHits.map(hit => (
+              <li key={hit.id}>
+                <button
+                  type="button"
+                  className={`college-option ${effectiveCollegeId === hit.id ? 'selected' : ''}`}
+                  onClick={() => {
+                    setPendingCollegeId(hit.id)
+                    setPendingCampusId(hit.campus_id)
+                    setInstQuery(hit.name)
+                    if (hit.id !== profile.college_id) {
+                      setPendingDepartmentId(null)
+                      setPendingProgramId(null)
+                    }
+                  }}
+                >
+                  <span className="college-option-copy">
+                    <b>{hit.name}</b>
+                    <small>
+                      {hit.short_name} · {hit.campus_locality || hit.locality || 'Pune'}
+                      {hit.institution_type ? ` · ${hit.institution_type.replace('_', ' ')}` : ''}
+                    </small>
+                  </span>
+                  {effectiveCollegeId === hit.id && <BadgeCheck size={16} />}
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+        {campusOptions.length > 1 && (
+          <label className="settings-field">
+            <span>Campus</span>
+            <select value={pendingCampusId ?? ''} onChange={event => setPendingCampusId(event.target.value || null)}>
+              <option value="">Not set</option>
+              {campusOptions.map(option => (
+                <option key={option.id} value={option.id}>
+                  {[option.name, option.locality].filter(Boolean).join(', ')}{option.is_primary ? ' (main)' : ''}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        {pendingPrograms.length > 0 && (
+          <label className="settings-field">
+            <span>Course / program</span>
+            <select
+              value={pendingProgramId ?? ''}
+              onChange={event => {
+                const value = event.target.value || null
+                setPendingProgramId(value)
+                const chosen = pendingPrograms.find(option => option.id === value)
+                if (chosen) setPendingCourse(chosen.name)
+              }}
+            >
+              <option value="">Not set</option>
+              {pendingPrograms.map(option => <option key={option.id} value={option.id}>{option.name}</option>)}
+            </select>
+          </label>
+        )}
+        {deptOptions.length > 0 && (
+          <label className="settings-field">
+            <span>Department</span>
+            <select value={pendingDepartmentId ?? ''} onChange={event => setPendingDepartmentId(event.target.value || null)}>
+              <option value="">Not set</option>
+              {deptOptions.map(option => <option key={option.id} value={option.id}>{option.name}</option>)}
+            </select>
+          </label>
+        )}
+        <label className="settings-field">
+          <span>Course</span>
+          <input value={pendingCourse} maxLength={60} placeholder="B.Tech" onChange={event => setPendingCourse(event.target.value)} />
+        </label>
+        <div className="settings-field-split">
+          <label className="settings-field">
+            <span>Year</span>
+            <select value={pendingYear} onChange={event => setPendingYear(event.target.value)}>
+              <option value="">Not set</option>
+              {[1, 2, 3, 4, 5].map(value => <option key={value} value={value}>Year {value}</option>)}
+              <option value="6">Postgraduate</option>
+            </select>
+          </label>
+          <label className="settings-field">
+            <span>Semester</span>
+            <select value={pendingSemester} onChange={event => setPendingSemester(event.target.value)}>
+              <option value="">Not set</option>
+              {[1, 2, 3, 4, 5, 6, 7, 8].map(value => <option key={value} value={value}>Semester {value}</option>)}
+            </select>
+          </label>
+        </div>
+        <button type="button" className="settings-primary" disabled={busy} onClick={() => void saveInstitute()}>
+          {busy ? <Loader2 size={15} className="spinner-ic" /> : <BadgeCheck size={15} />} Save institute details
+        </button>
+      </div>
+
+      <div className="settings-section-title">Signed-in account</div>
+      <div className="settings-group">
+        <div className="settings-person plain">
+          <small>Verified email</small>
+          <b>{email ?? '…'}</b>
+        </div>
+      </div>
     </div>
   )
 
+  const passwordLenOk = password.length >= 8
+  const passwordMatch = Boolean(password && passwordAgain && password === passwordAgain)
+
   const passwordView = (
     <div className="settings-list">
-      <label className="settings-field">
-        <span>New password</span>
-        <input type="password" value={password} maxLength={72} autoComplete="new-password" onChange={event => setPassword(event.target.value)}/>
-      </label>
-      <label className="settings-field">
-        <span>Repeat new password</span>
-        <input type="password" value={passwordAgain} maxLength={72} autoComplete="new-password" onChange={event => setPasswordAgain(event.target.value)}/>
-        {passwordAgain && password !== passwordAgain && <em className="bad">The two passwords do not match.</em>}
-      </label>
-      <button className="settings-primary" disabled={busy || !password || !passwordAgain} onClick={() => void savePassword()}>
-        {busy ? <Loader2 size={15} className="spinner-ic"/> : <KeyRound size={15}/>} Change password
-      </button>
+      <div className="settings-group settings-form-card">
+        <label className="settings-field">
+          <span>New password</span>
+          <span className="settings-search-box">
+            <input
+              type={showPass ? 'text' : 'password'}
+              value={password}
+              maxLength={72}
+              autoComplete="new-password"
+              placeholder="At least 8 characters"
+              onChange={event => setPassword(event.target.value)}
+            />
+            <button
+              type="button"
+              className="settings-search-clear"
+              aria-label={showPass ? 'Hide password' : 'Show password'}
+              onClick={() => setShowPass(s => !s)}
+            >
+              {showPass ? <EyeOff size={15} /> : <Eye size={15} />}
+            </button>
+          </span>
+        </label>
+        <label className="settings-field">
+          <span>Repeat new password</span>
+          <input
+            type={showPass ? 'text' : 'password'}
+            value={passwordAgain}
+            maxLength={72}
+            autoComplete="new-password"
+            placeholder="Re-enter your new password"
+            onChange={event => setPasswordAgain(event.target.value)}
+          />
+          {passwordAgain && !passwordMatch && <em className="bad">The two passwords do not match.</em>}
+        </label>
+        <div className="settings-pass-checks">
+          <span className={passwordLenOk ? 'ok' : ''}><Check size={12} /> 8+ characters</span>
+          <span className={passwordMatch ? 'ok' : ''}><Check size={12} /> Passwords match</span>
+        </div>
+        <button type="button" className="settings-primary" disabled={busy || !passwordLenOk || !passwordMatch} onClick={() => void savePassword()}>
+          {busy ? <Loader2 size={15} className="spinner-ic" /> : <KeyRound size={15} />} Change password
+        </button>
+      </div>
+    </div>
+  )
+
+  const preferencesView = (
+    <div className="settings-list">
+      <div className="settings-section-title">Experience &amp; playback</div>
+      <div className="settings-group">
+        <button type="button" className="settings-row" onClick={() => updateDevicePref({ hapticsEnabled: !appPrefs.hapticsEnabled })}>
+          <span className="settings-icon-badge tone-violet"><Vibrate size={16} /></span>
+          <span>
+            <b>Haptic feedback</b>
+            <small>Subtle tactile pulses on likes, voice holds &amp; menus</small>
+          </span>
+          <i className={`settings-switch ${appPrefs.hapticsEnabled ? 'on' : ''}`} aria-hidden="true"><u /></i>
+        </button>
+
+        <button type="button" className="settings-row" onClick={() => updateDevicePref({ dataSaver: !appPrefs.dataSaver })}>
+          <span className="settings-icon-badge tone-amber"><WifiOff size={16} /></span>
+          <span>
+            <b>Data Saver</b>
+            <small>Stop feed video auto-play &amp; cut background video preloading</small>
+          </span>
+          <i className={`settings-switch ${appPrefs.dataSaver ? 'on' : ''}`} aria-hidden="true"><u /></i>
+        </button>
+
+        <button type="button" className="settings-row" onClick={() => updateDevicePref({ reduceMotion: !appPrefs.reduceMotion })}>
+          <span className="settings-icon-badge tone-sky"><SlidersHorizontal size={16} /></span>
+          <span>
+            <b>Reduce motion</b>
+            <small>Use calm minimal transitions instead of spring motion</small>
+          </span>
+          <i className={`settings-switch ${appPrefs.reduceMotion ? 'on' : ''}`} aria-hidden="true"><u /></i>
+        </button>
+      </div>
+
+      <div className="settings-section-title">Storage &amp; cache</div>
+      <div className="settings-group">
+        <div className="settings-person">
+          <span className="settings-icon-badge tone-teal"><HardDrive size={16} /></span>
+          <span>
+            Cached photos &amp; media
+            <small>
+              {cacheStats === null
+                ? ' Calculating…'
+                : ` · ${cacheStats.entries} file${cacheStats.entries === 1 ? '' : 's'} (${formatCacheSize(cacheStats.bytes)})`}
+            </small>
+          </span>
+          <button
+            type="button"
+            className="settings-small-action"
+            disabled={clearingCache || !cacheStats || cacheStats.entries === 0}
+            onClick={() => void handleClearMediaCache()}
+          >
+            {clearingCache ? 'Clearing…' : 'Clear'}
+          </button>
+        </div>
+      </div>
+
+      {isNativeApp && (
+        <>
+          <div className="settings-section-title">Android system permissions</div>
+          <div className="settings-group">
+            <button type="button" className="settings-item" onClick={() => openNotificationSettings()}>
+              <span className="settings-icon-badge tone-rose"><Bell size={16} /></span>
+              <span><b>Android notification settings</b><small>Manage system channels, sound &amp; lock-screen display</small></span>
+              <ExternalLink size={16} className="settings-chevron" />
+            </button>
+            <button type="button" className="settings-item" onClick={() => openAppPermissionSettings()}>
+              <span className="settings-icon-badge tone-indigo"><Smartphone size={16} /></span>
+              <span><b>Camera, microphone &amp; app permissions</b><small>Open Android App Info to inspect hardware access</small></span>
+              <ExternalLink size={16} className="settings-chevron" />
+            </button>
+          </div>
+        </>
+      )}
     </div>
   )
 
   const dataView = (
     <div className="settings-list">
-      <div className="settings-section-title"><Sparkles size={13}/> Algorithm &amp; training data</div>
-      <button className="settings-row" disabled={busy || !consent} onClick={() => void togglePersonalization(!(consent?.personalizationEnabled ?? true))}>
-        <Sparkles size={16}/>
-        <span>
-          <b>Personalized For You &amp; Reels</b>
-          <small>{consent?.personalizationEnabled === false ? 'Off — using general campus freshness and discussion ranking' : 'Adapts rankings from your likes, saves, topics, and watch time'}</small>
-        </span>
-        <i className={`settings-switch ${consent?.personalizationEnabled !== false ? 'on' : ''}`} aria-hidden="true"><u/></i>
-      </button>
-
-      <button className="settings-row" disabled={busy || !consent} onClick={() => void toggleTrainingConsent(!(consent?.trainingConsent ?? false))}>
-        <Database size={16}/>
-        <span>
-          <b>Contribute anonymized model training data</b>
-          <small>
-            {consent?.trainingConsent
-              ? `On · ${consent.collectedSignalCount} anonymized signal${consent.collectedSignalCount === 1 ? '' : 's'} stored (never private DMs or confession authors)`
-              : 'Off · helps train better campus recommendations when enabled'}
-          </small>
-        </span>
-        <i className={`settings-switch ${consent?.trainingConsent ? 'on' : ''}`} aria-hidden="true"><u/></i>
-      </button>
-
-      <div className="settings-note low">
-        <ShieldCheck size={13}/> Private DM chats, anonymous confession author identities, emails, and phone numbers are never collected or included in training data.
-      </div>
-
-      {onOpenConsent && (
-        <button className="settings-item" disabled={busy} onClick={() => { onClose(); onOpenConsent() }}>
-          <ShieldCheck size={17}/><span><b>Review data consent details</b><small>See the full breakdown of what is and is not collected</small></span>
+      <div className="settings-section-title"><Sparkles size={13} /> Algorithm &amp; training data</div>
+      <div className="settings-group">
+        <button type="button" className="settings-row" disabled={busy || !consent} onClick={() => void togglePersonalization(!(consent?.personalizationEnabled ?? true))}>
+          <span className="settings-icon-badge tone-purple"><Sparkles size={16} /></span>
+          <span>
+            <b>Personalized For You &amp; Reels</b>
+            <small>{consent?.personalizationEnabled === false ? 'Off — using general campus freshness and discussion ranking' : 'Adapts rankings from your likes, saves, topics, and watch time'}</small>
+          </span>
+          <i className={`settings-switch ${consent?.personalizationEnabled !== false ? 'on' : ''}`} aria-hidden="true"><u /></i>
         </button>
-      )}
 
-      <button className="settings-item" disabled={busy} onClick={() => void resetLocalTasteProfile()}>
-        <Sparkles size={17}/><span><b>Reset on-device taste profile</b><small>Clear local topic and creator preferences on this phone</small></span>
-      </button>
+        <button type="button" className="settings-row" disabled={busy || !consent} onClick={() => void toggleTrainingConsent(!(consent?.trainingConsent ?? false))}>
+          <span className="settings-icon-badge tone-indigo"><Database size={16} /></span>
+          <span>
+            <b>Contribute anonymized model training data</b>
+            <small>
+              {consent?.trainingConsent
+                ? `On · ${consent.collectedSignalCount} anonymized signal${consent.collectedSignalCount === 1 ? '' : 's'} stored (never private DMs or confession authors)`
+                : 'Off · helps train better campus recommendations when enabled'}
+            </small>
+          </span>
+          <i className={`settings-switch ${consent?.trainingConsent ? 'on' : ''}`} aria-hidden="true"><u /></i>
+        </button>
 
-      <button className="settings-item danger" disabled={busy} onClick={() => void clearServerTrainingData()}>
-        <Trash2 size={17}/><span><b>Delete collected training data</b><small>Permanently erase your uploaded training signals and turn off collection</small></span>
-      </button>
+        {onOpenConsent && (
+          <button type="button" className="settings-item" disabled={busy} onClick={() => { onClose(); onOpenConsent() }}>
+            <span className="settings-icon-badge tone-teal"><ShieldCheck size={16} /></span>
+            <span><b>Review data consent details</b><small>See the full breakdown of what is and is not collected</small></span>
+            <ChevronRight size={17} className="settings-chevron" />
+          </button>
+        )}
 
-      <div className="settings-section-title"><ShieldAlert size={13}/> Reports you filed</div>
-      {reports === null && <div className="settings-note"><Loader2 size={14} className="spinner-ic"/>Loading…</div>}
-      {reports !== null && reports.length === 0 && (
-        <div className="settings-note">None yet — ⋯ → Report on any post records the report here.</div>
-      )}
-      {reports?.map(report => (
-        <div key={report.id} className="settings-person">
-          <span>{report.reason}<small> · {new Date(report.created_at).toLocaleDateString()} · {report.status}</small></span>
-        </div>
-      ))}
-      <div className="settings-note low">
-        <Camera size={13}/> Your posts, chats and reports live on CAMPUS's own database.
+        <button type="button" className="settings-item" disabled={busy} onClick={() => void resetLocalTasteProfile()}>
+          <span className="settings-icon-badge tone-sky"><Sparkles size={16} /></span>
+          <span><b>Reset on-device taste profile</b><small>Clear local topic and creator preferences on this phone</small></span>
+          <ChevronRight size={17} className="settings-chevron" />
+        </button>
+
+        <button type="button" className="settings-item" disabled={busy} onClick={() => void downloadAccountArchive()}>
+          <span className="settings-icon-badge tone-emerald"><Database size={16} /></span>
+          <span><b>Download my CAMPUS archive (.json)</b><small>Export your profile, posts, comments, bookmarks, reports &amp; consent record</small></span>
+          <ChevronRight size={17} className="settings-chevron" />
+        </button>
+
+        <button type="button" className="settings-item danger" disabled={busy} onClick={() => void clearServerTrainingData()}>
+          <span className="settings-icon-badge tone-danger"><Trash2 size={16} /></span>
+          <span><b>Delete collected training data</b><small>Permanently erase your uploaded training signals and turn off collection</small></span>
+        </button>
       </div>
-      <button className="settings-item" disabled={busy} onClick={() => void downloadAccountArchive()}>
-        <Database size={17}/><span><b>Download my CAMPUS archive (.json)</b><small>Export your profile, posts, comments, bookmarks, reports &amp; consent record</small></span>
-      </button>
+
       <div className="settings-note low">
-        <Eye size={13}/> Private accounts keep posts from everyone except approved followers — enforced by row-level security on the server, not a UI promise.
+        <ShieldCheck size={13} /> Private DM chats, anonymous confession author identities, emails, and phone numbers are never collected or included in training data.
+      </div>
+
+      <div className="settings-section-title"><ShieldAlert size={13} /> Reports you filed</div>
+      <div className="settings-group">
+        {reports === null && <div className="settings-note"><Loader2 size={14} className="spinner-ic" />Loading…</div>}
+        {reports !== null && reports.length === 0 && (
+          <div className="settings-note">None yet — ⋯ → Report on any post records the report here.</div>
+        )}
+        {reports?.map(report => (
+          <div key={report.id} className="settings-person">
+            <span>{report.reason}<small> · {new Date(report.created_at).toLocaleDateString()} · {report.status}</small></span>
+          </div>
+        ))}
+      </div>
+      <div className="settings-note low">
+        <Camera size={13} /> Your posts, chats and reports live on CAMPUS's own database.
+      </div>
+      <div className="settings-note low">
+        <Eye size={13} /> Private accounts keep posts from everyone except approved followers — enforced by row-level security on the server, not a UI promise.
       </div>
     </div>
   )
 
-  const title = view === 'menu' ? 'Settings' : view[0].toUpperCase() + view.slice(1)
-  const body = view === 'menu' ? menuView : view === 'privacy' ? privacyView : view === 'account' ? accountView : view === 'password' ? passwordView : dataView
+  const titleMap: Record<View, string> = {
+    menu: 'Settings & activity',
+    account: 'Edit profile & campus',
+    privacy: 'Privacy',
+    password: 'Password & security',
+    preferences: 'Preferences & storage',
+    data: 'Data & algorithm',
+  }
+
+  const body = view === 'menu'
+    ? menuView
+    : view === 'privacy'
+      ? privacyView
+      : view === 'account'
+        ? accountView
+        : view === 'password'
+          ? passwordView
+          : view === 'preferences'
+            ? preferencesView
+            : dataView
 
   return (
     <section className="settings-page">
       <div className="settings-head">
         {view !== 'menu'
-          ? <button className="icon-button" aria-label="Back" onClick={() => { setView('menu'); setMessage(null) }}><ArrowLeft size={19}/></button>
-          : <button className="icon-button" aria-label="Back to profile" onClick={onClose}><X size={19}/></button>}
-        <b>{title}</b>
-        <span className="settings-head-spacer"/>
+          ? <button type="button" className="icon-button settings-back-btn" aria-label="Back" onClick={() => goView('menu')}><ArrowLeft size={19} /></button>
+          : <button type="button" className="icon-button settings-back-btn" aria-label="Back to profile" onClick={() => { tapHaptic(6); onClose() }}><X size={19} /></button>}
+        <b>{titleMap[view]}</b>
+        <span className="settings-head-spacer" />
       </div>
-      {message && <div className={`settings-message ${message.ok ? 'good' : ''}`}>{message.text}</div>}
+      {message && <div className={`settings-message ${message.ok ? 'good' : ''}`} role="status">{message.text}</div>}
       {body}
+
+      <NotificationSettings
+        open={notifSheetOpen}
+        onClose={() => setNotifSheetOpen(false)}
+        notify={text => note(true, text)}
+        userId={userId}
+      />
     </section>
   )
 }

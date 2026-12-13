@@ -3,6 +3,7 @@ import ReactDOM from 'react-dom/client'
 import App from './App'
 import { isNativeApp } from './platform/platform'
 import { requestPersistentStorage } from './lib/mediaCache'
+import { applyMotionPreference } from './lib/appPreferences'
 import { installChunkRecovery } from './lib/lazyWithRetry'
 import './styles.tokens.css'
 import './styles.css'
@@ -27,6 +28,7 @@ import './styles.safe-insets.css'
 // user-select/callout kill (styles.css); inputs keep selection for typing.
 // Copying a message stays available through the bubble's ⋮ Copy action.
 if (isNativeApp) document.documentElement.classList.add('native-app')
+applyMotionPreference()
 installChunkRecovery()
 
 // Keep the durable caches (IndexedDB data + CacheStorage images) across the

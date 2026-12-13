@@ -13,6 +13,7 @@
  */
 
 import { onAppPause, onAppResume } from '../platform/lifecycle'
+import { isDataSaverEnabled } from './appPreferences'
 
 export type PlaybackSurface = 'feed' | 'reels'
 export type PreloadTier = 'none' | 'metadata' | 'auto'
@@ -125,7 +126,8 @@ export function getAdaptivePreloadBudget(env?: {
   const conn = nav?.connection
   const eff = (conn?.effectiveType ?? '').toLowerCase()
   const lowBandwidth = Boolean(
-    conn?.saveData
+    isDataSaverEnabled()
+    || conn?.saveData
     || eff === 'slow-2g'
     || eff === '2g'
     || (typeof conn?.downlink === 'number' && conn.downlink > 0 && conn.downlink < 1.2),
@@ -456,7 +458,9 @@ export function evaluateFeedPlayback(): void {
     })
   }
 
-  const winnerId = selectWinningFeedVideo(candidates, activeId, manualPausedKeys)
+  const winnerId = isDataSaverEnabled()
+    ? null
+    : selectWinningFeedVideo(candidates, activeId, manualPausedKeys)
   const tiers = assignFeedPreloadTiers(
     preloadCandidates,
     winnerId,

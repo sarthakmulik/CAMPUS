@@ -1,4 +1,5 @@
 import { isNativeApp } from './platform'
+import { isHapticsEnabled } from '../lib/appPreferences'
 
 export type HapticCueKind = 'tick' | 'lock' | 'cancel' | 'confirm' | 'error'
 
@@ -9,6 +10,7 @@ type CampusHapticBridgeApi = {
 
 /** Semantic Android hardware haptic cues using OS Taptic waveforms when available. */
 export function hapticCue(kind: HapticCueKind): void {
+  if (!isHapticsEnabled()) return
   if (!isNativeApp && (typeof navigator === 'undefined' || typeof navigator.vibrate !== 'function')) return
   try {
     const bridge = (window as unknown as { CampusHapticBridge?: CampusHapticBridgeApi }).CampusHapticBridge
@@ -31,6 +33,7 @@ export function hapticCue(kind: HapticCueKind): void {
 
 /** Light tactile pulse on native Android hardware motor (zero permissions needed). */
 export function tapHaptic(ms = 8): void {
+  if (!isHapticsEnabled()) return
   if (!isNativeApp && (typeof navigator === 'undefined' || typeof navigator.vibrate !== 'function')) return
   try {
     const bridge = (window as unknown as { CampusHapticBridge?: CampusHapticBridgeApi }).CampusHapticBridge

@@ -4001,6 +4001,7 @@ function CAMPUSApp() {
                   onOpenPost={openPostDetail}
                   onCreatePost={kind => { openComposer(kind) }}
                   onOpenConsent={() => setConsentModalOpen(true)}
+                  onOpenBookmarks={() => navigate('Bookmarks')}
                 />
               : activeNav === 'Communities'
                 ? <Communities

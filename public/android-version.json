@@ -1,22 +1,22 @@
 {
-  "versionCode": 41,
-  "versionName": "1.0.40",
+  "versionCode": 42,
+  "versionName": "1.0.41",
   "minSupportedVersionCode": 33,
   "apkUrl": "https://github.com/sarthakmulik/CAMPUS/releases/latest/download/CAMPUS.apk",
-  "sha256": "88f850f9b733fcb3b566a7f6e55c9b275ab5d1e9b70046745f920ac9876e4f8f",
-  "sizeBytes": 10311035,
+  "sha256": "8d5a851d1913caed19836dd12630c4211418ec4815cfc54b166f4d5318236545",
+  "sizeBytes": 10316989,
   "ota": {
-    "bundleCode": 41,
-    "bundleVersion": "1.0.40",
+    "bundleCode": 42,
+    "bundleVersion": "1.0.41",
     "minNativeVersionCode": 41,
     "url": "https://github.com/sarthakmulik/CAMPUS/releases/latest/download/campus-web-bundle.zip",
-    "sha256": "28281f322965c7466f55ed17a542e2222ef3b09ba3e8b1d62987b44aad610e0a",
-    "sizeBytes": 3151184
+    "sha256": "c86d142a20b1460a6b93523af480bf70d618200372d5c80cfee3dd4f23906fa5",
+    "sizeBytes": 3157111
   },
-  "publishedAt": "2026-12-13T14:22:00.000Z",
+  "publishedAt": "2026-12-13T14:55:00.000Z",
   "notes": [
-    "Concurrent multi-mirror update check across GitHub Releases, Raw & jsDelivr/Fastly CDNs",
-    "Dedicated native manifest thread pool so downloads never block manual update checks",
-    "Instagram-style notification prompt cadence & automatic post-update device sync"
+    "Redesigned Apple / Instagram grouped Settings UI with hero card & avatar studio",
+    "Added Haptic Feedback, Data Saver, Reduce Motion & Image Cache Cleaner controls",
+    "Direct Notifications & Push sheet, Saved Posts shortcut & Android Permissions links"
   ]
 }
