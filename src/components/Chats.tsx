@@ -2,8 +2,9 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { createPortal } from 'react-dom'
 import { useOverlayBackGuard } from '../lib/navHistory'
 import {
-  ArrowLeft, BadgeCheck, Bell, BellOff, Camera, Check, ChevronsDown, CornerUpLeft, Download, Eye, EyeOff, FileText, Heart,
-  MessageCircle, Mic, MoreHorizontal, Paperclip, Pause, Pencil, Pin, Play, Plus, Search, Send,
+  ArrowLeft, BadgeCheck, Ban, Bell, BellOff, Camera, Check, ChevronDown, ChevronLeft, ChevronUp, ChevronsDown,
+  CornerUpLeft, Download, Eye, EyeOff, FileText, Flag, Heart, Lock, LogOut,
+  MessageCircle, Mic, MoreHorizontal, Palette, Paperclip, Pause, Pencil, Pin, Play, Plus, Search, Send,
   Square, Trash2, UserRound, Users, X,
 } from 'lucide-react'
 import { Keyboard } from '@capacitor/keyboard'
@@ -178,6 +179,8 @@ export default function Chats({
   const [pendingAttachments, setPendingAttachments] = useState<ChatAttachment[]>([])
   const [uploadingName, setUploadingName] = useState<string | null>(null)
   const [recording, setRecording] = useState(false)
+  const [voiceLocked, setVoiceLocked] = useState(false)
+  const [voiceDrag, setVoiceDrag] = useState<{ dx: number; dy: number }>({ dx: 0, dy: 0 })
   const [voiceSeconds, setVoiceSeconds] = useState(0)
   const [voiceError, setVoiceError] = useState<string | null>(null)
   /** a finished recording waiting for the user's send / discard decision */
@@ -266,11 +269,18 @@ export default function Chats({
   const [searchOpen, setSearchOpen] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
   const [searchResults, setSearchResults] = useState<ChatMessage[] | null>(null)
+  const [searchActiveIdx, setSearchActiveIdx] = useState(0)
   const [searchBusy, setSearchBusy] = useState(false)
   const [searchError, setSearchError] = useState<string | null>(null)
 
-  /* conversation details (groups + prefs) */
+  /* conversation details (avatar/name tap) + quick 3-dot menu */
   const [detailsOpen, setDetailsOpen] = useState(false)
+  const [threadMenuAnchor, setThreadMenuAnchor] = useState<RectBox | null>(null)
+  const [threadMenuPos, setThreadMenuPos] = useState<{
+    left: number
+    top: number
+    originY: 'top' | 'bottom'
+  } | null>(null)
 
   /* history: each modal/sheet becomes one device-Back step so an open
      overlay is always closed first (policies §D) */
@@ -279,6 +289,7 @@ export default function Chats({
   useOverlayBackGuard(!!reportTarget, () => setReportTarget(null))
   useOverlayBackGuard(!!forwardFor, () => setForwardFor(null))
   useOverlayBackGuard(detailsOpen, () => setDetailsOpen(false))
+  useOverlayBackGuard(!!threadMenuAnchor, () => setThreadMenuAnchor(null))
   useOverlayBackGuard(!!listMenuState, () => setListMenuState(null))
   useOverlayBackGuard(!!msgMenuState, () => setMsgMenuState(null))
   const [members, setMembers] = useState<ConversationMember[]>([])
@@ -335,11 +346,33 @@ export default function Chats({
   const msgMenuRef = useRef<HTMLDivElement | null>(null)
   const msgMenuOpenedAtRef = useRef(0)
   const threadHeadRef = useRef<HTMLDivElement | null>(null)
+  const threadMenuRef = useRef<HTMLDivElement | null>(null)
+  const threadMenuOpenedAtRef = useRef(0)
+  const threadSearchInputRef = useRef<HTMLInputElement | null>(null)
   const composeBarRef = useRef<HTMLDivElement | null>(null)
   const lastVvHeightRef = useRef(typeof window !== 'undefined' ? (window.visualViewport?.height ?? window.innerHeight) : 844)
   const voiceSecondsRef = useRef(0)
   const voicePreviewRef = useRef<VoicePreview | null>(null)
   const voiceBusyRef = useRef(false)
+  const voiceHoldSessionRef = useRef<{
+    active: boolean
+    pointerId: number | null
+    startX: number
+    startY: number
+    startAt: number
+    locked: boolean
+    cancelled: boolean
+    cancelHapticFired: boolean
+  }>({
+    active: false,
+    pointerId: null,
+    startX: 0,
+    startY: 0,
+    startAt: 0,
+    locked: false,
+    cancelled: false,
+    cancelHapticFired: false,
+  })
   const lastPingRef = useRef(0)
   const typingIdleTimerRef = useRef<number | null>(null)
   const typingCtlRef = useRef<{
@@ -479,7 +512,12 @@ export default function Chats({
     setLoadingThread(false)
     setThreadError(null)
     setListMenuState(null)
+    setThreadMenuAnchor(null)
     setMsgMenuState(null)
+    setSearchOpen(false)
+    setSearchResults(null)
+    setSearchActiveIdx(0)
+    setSearchQuery('')
     setThreadNotice(null)
   }, [identity?.id])
 
@@ -528,12 +566,14 @@ export default function Chats({
     setThreadError(null)
     setSearchOpen(false)
     setSearchResults(null)
+    setSearchActiveIdx(0)
     setSearchQuery('')
     setGlobalHits(null)
     setGlobalPeopleHits(null)
     setGlobalQuery('')
     setGlobalHasMore(false)
     setListMenuState(null)
+    setThreadMenuAnchor(null)
     setPendingAttachments([])
     setReplyTo(null)
     setEditing(null)
@@ -683,7 +723,12 @@ export default function Chats({
     setOpenId(null)
     setMobileThread(false)
     setListMenuState(null)
+    setThreadMenuAnchor(null)
     setMsgMenuState(null)
+    setSearchOpen(false)
+    setSearchResults(null)
+    setSearchActiveIdx(0)
+    setSearchQuery('')
     setAttachMenuOpen(false)
     setGlobalHits(null)
     setGlobalPeopleHits(null)
@@ -1152,10 +1197,15 @@ export default function Chats({
   }, [openConversation, loadConversations])
 
   /* in-conversation search */
-  const runThreadSearch = useCallback(async () => {
+  const runThreadSearch = useCallback(async (overrideQuery?: string) => {
     if (!openId) return
-    const q = searchQuery.trim()
-    if (!q) { setSearchResults(null); setSearchError(null); return }
+    const q = (overrideQuery ?? searchQuery).trim()
+    if (!q) {
+      setSearchResults(null)
+      setSearchActiveIdx(0)
+      setSearchError(null)
+      return
+    }
     setSearchBusy(true)
     setSearchError(null)
     try {
@@ -1163,6 +1213,7 @@ export default function Chats({
       const text = hashtag ? '' : q
       const rows = await db.searchChatMessages(openId, text, hashtag, null)
       setSearchResults(rows)
+      setSearchActiveIdx(0)
     } catch (error) {
       setSearchError(db.friendlyMessage(error))
       setSearchResults(null)
@@ -1170,6 +1221,31 @@ export default function Chats({
       setSearchBusy(false)
     }
   }, [openId, searchQuery])
+
+  useEffect(() => {
+    if (!searchOpen || !openId) return
+    const q = searchQuery.trim()
+    if (!q) {
+      setSearchResults(null)
+      setSearchActiveIdx(0)
+      setSearchError(null)
+      return
+    }
+    if (q.length < 2) return
+    const timer = window.setTimeout(() => {
+      void runThreadSearch(q)
+    }, 220)
+    return () => window.clearTimeout(timer)
+  }, [searchOpen, searchQuery, openId, runThreadSearch])
+
+  const stepSearchMatch = useCallback((delta: -1 | 1) => {
+    if (!searchResults || searchResults.length === 0) return
+    tapHaptic(8)
+    const nextIdx = (searchActiveIdx + delta + searchResults.length) % searchResults.length
+    setSearchActiveIdx(nextIdx)
+    const target = searchResults[nextIdx]
+    if (target) void jumpToMessage(target.id)
+  }, [searchResults, searchActiveIdx, jumpToMessage])
 
   const applyPrefs = useCallback(async (conversationId: string, action: db.ConversationPrefAction | 'mark_read') => {
     setListError(null)
@@ -1450,7 +1526,12 @@ export default function Chats({
     clearVoiceTimer()
     stopMicStream()
     if (recorder && recorder.state !== 'inactive') { recorder.onstop = null; recorder.stop() }
+    voiceHoldSessionRef.current.active = false
+    voiceHoldSessionRef.current.locked = false
+    voiceHoldSessionRef.current.cancelled = true
     setRecording(false)
+    setVoiceLocked(false)
+    setVoiceDrag({ dx: 0, dy: 0 })
     setVoiceSeconds(0)
     voiceSecondsRef.current = 0
   }, [clearVoiceTimer, stopMicStream])
@@ -1464,16 +1545,73 @@ export default function Chats({
     voicePreviewRef.current = null
   }, [])
 
-  const startRecording = useCallback(async () => {
+  const uploadAndSendVoiceClip = useCallback(async (
+    blob: Blob,
+    seconds: number,
+    mime: string,
+    preserveOnError: boolean,
+  ) => {
+    const open = openId
+    const identity0 = identity
+    if (!open || voiceBusyRef.current || sendingRef.current || !identity0) return false
+    if (openStatus === 'unknown' || openStatus === 'declined' || (openStatus === 'pending' && !openMine)) return false
+    if (seconds < 1 || blob.size < 1024) {
+      setVoiceError('Hold the mic button for at least 1 second to record.')
+      return false
+    }
+    voiceBusyRef.current = true
+    setVoiceBusy(true)
+    setVoiceError(null)
+    try {
+      const base = mime.includes('mp4') ? 'm4a' : mime.includes('ogg') ? 'ogg' : 'webm'
+      const file = new File(
+        [blob],
+        `voice-note-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.${base}`,
+        { type: mime },
+      )
+      const attachment = await db.uploadChatAttachment(open, file)
+      if (!mountedRef.current || openIdRef.current !== open) return false
+      const sent = await db.sendChatMessage(open, '', identity0.id, {
+        parentId: replyTo?.id ?? null,
+        attachments: [attachment],
+      })
+      if (!mountedRef.current) return false
+      const withName = { ...sent, senderName: identity0?.name ?? 'You' }
+      realtimeTouchedRef.current.set(sent.id, withName)
+      if (openIdRef.current === open && !seenIds.current.has(sent.id)) {
+        seenIds.current.add(sent.id)
+        setMessages(list => [...list, withName])
+      }
+      setReplyTo(null)
+      setConversations(list => list.map(c => c.id === open
+        ? { ...c, lastPreview: `Sent a ${mime.startsWith('audio/mp4') ? 'voice message' : 'voice note'}`, lastSenderId: identity0.id, lastAt: sent.createdAt, lastSeen: false }
+        : c))
+      discardPreview()
+      return true
+    } catch (error) {
+      if (preserveOnError && !voicePreviewRef.current) {
+        const preview = { url: URL.createObjectURL(blob), blob, seconds, mime }
+        voicePreviewRef.current = preview
+        setVoicePreview(preview)
+      }
+      setVoiceError(db.friendlyMessage(error))
+      return false
+    } finally {
+      voiceBusyRef.current = false
+      setVoiceBusy(false)
+    }
+  }, [openId, identity, openStatus, openMine, replyTo?.id, discardPreview])
+
+  const startRecording = useCallback(async (fromHoldGesture = false) => {
     setVoiceError(null)
     if (recording || voicePreview || voiceBusy || !identity) return
     if (!(navigator.mediaDevices && window.MediaRecorder)) {
-      setVoiceError('This browser cannot record audio — try Chrome, Edge or Firefox.')
+      setVoiceError('This device browser cannot record audio.')
       return
     }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
-      if (!mountedRef.current || openIdRef.current === null) {
+      if (!mountedRef.current || openIdRef.current === null || (fromHoldGesture && voiceHoldSessionRef.current.cancelled)) {
         stream.getTracks().forEach(track => track.stop())
         return
       }
@@ -1495,6 +1633,7 @@ export default function Chats({
         throw new Error('The recorder refused to start — try again.')
       }
       setRecording(true)
+      setVoiceLocked(!fromHoldGesture || voiceHoldSessionRef.current.locked)
       voiceSecondsRef.current = 0
       setVoiceSeconds(0)
       clearVoiceTimer()
@@ -1504,6 +1643,11 @@ export default function Chats({
       }, 1000)
     } catch (error) {
       stopMicStream()
+      voiceHoldSessionRef.current.active = false
+      voiceHoldSessionRef.current.locked = false
+      setRecording(false)
+      setVoiceLocked(false)
+      setVoiceDrag({ dx: 0, dy: 0 })
       const code = (error as DOMException)?.name
       setVoiceError(
         code === 'NotFoundError'
@@ -1513,10 +1657,17 @@ export default function Chats({
     }
   }, [identity, recording, voicePreview, voiceBusy, clearVoiceTimer, stopMicStream])
 
-  /** stop recording → preview state (blob kept locally until send/discard) */
-  const stopRecording = useCallback(() => {
+  /** stop recording -> either send directly (release-to-send) or open scrubbable preview */
+  const stopRecording = useCallback((autoSend = false) => {
     const recorder = recorderRef.current
-    if (!recorder || recorder.state === 'inactive') { discardRecording(); return }
+    if (!recorder || recorder.state === 'inactive') {
+      // Wait for getUserMedia in flight -> mark cancelled if accidental short release
+      if (voiceHoldSessionRef.current.active) {
+        voiceHoldSessionRef.current.cancelled = true
+      }
+      discardRecording()
+      return
+    }
     const seconds = voiceSecondsRef.current
     recorder.onstop = () => {
       recorder.onstop = null
@@ -1526,71 +1677,120 @@ export default function Chats({
       recorderRef.current = null
       clearVoiceTimer()
       stopMicStream()
+      voiceHoldSessionRef.current.active = false
+      voiceHoldSessionRef.current.locked = false
       setRecording(false)
+      setVoiceLocked(false)
+      setVoiceDrag({ dx: 0, dy: 0 })
       setVoiceSeconds(0)
       voiceSecondsRef.current = 0
       if (blob.size < 1024) {
-        setVoiceError('That recording came out empty — hold the mic and speak for a moment.')
+        setVoiceError('Hold the mic button and speak for a moment to record.')
         return
       }
-      const preview = { url: URL.createObjectURL(blob), blob, seconds, mime: type.split(';')[0] }
+      const cleanMime = type.split(';')[0]
+      if (autoSend) {
+        void uploadAndSendVoiceClip(blob, Math.max(1, seconds), cleanMime, true)
+        return
+      }
+      const preview = { url: URL.createObjectURL(blob), blob, seconds: Math.max(1, seconds), mime: cleanMime }
       voicePreviewRef.current = preview
       setVoicePreview(preview)
     }
     recorder.stop()
-  }, [clearVoiceTimer, discardRecording, stopMicStream])
+  }, [clearVoiceTimer, discardRecording, stopMicStream, uploadAndSendVoiceClip])
 
   /** recording hits the honest cap — stop into preview, never truncate silently */
   useEffect(() => {
-    if (recording && voiceSeconds >= MAX_VOICE_SECONDS) stopRecording()
+    if (recording && voiceSeconds >= MAX_VOICE_SECONDS) stopRecording(false)
   }, [recording, voiceSeconds, stopRecording])
 
   const sendVoicePreview = useCallback(async () => {
-    const open = openId
     const preview = voicePreviewRef.current
-    const identity0 = identity
-    if (!open || !preview || voiceBusyRef.current || sendingRef.current || !identity0) return
-    if (openStatus === 'unknown' || openStatus === 'declined' || (openStatus === 'pending' && !openMine)) return
-    if (preview.seconds < 1 || preview.blob.size < 1024) {
-      setVoiceError('That clip is less than a second — record a longer one.')
+    if (!preview) return
+    await uploadAndSendVoiceClip(preview.blob, preview.seconds, preview.mime, false)
+  }, [uploadAndSendVoiceClip])
+
+  const handleMicPointerDown = useCallback((event: React.PointerEvent<HTMLButtonElement>) => {
+    if (event.button > 0 || sendBlocked || uploadingName !== null || recording || voicePreview || voiceBusy) return
+    event.preventDefault()
+    try { event.currentTarget.setPointerCapture(event.pointerId) } catch { /* ignore */ }
+    tapHaptic(12)
+    voiceHoldSessionRef.current = {
+      active: true,
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      startAt: Date.now(),
+      locked: false,
+      cancelled: false,
+      cancelHapticFired: false,
+    }
+    setVoiceDrag({ dx: 0, dy: 0 })
+    setVoiceLocked(false)
+    void startRecording(true)
+  }, [sendBlocked, uploadingName, recording, voicePreview, voiceBusy, startRecording])
+
+  const handleMicPointerMove = useCallback((event: React.PointerEvent<HTMLButtonElement>) => {
+    const s = voiceHoldSessionRef.current
+    if (!s.active || s.locked || s.cancelled || s.pointerId !== event.pointerId) return
+    const rawDx = event.clientX - s.startX
+    const rawDy = event.clientY - s.startY
+    const dx = Math.min(0, Math.max(-132, rawDx))
+    const dy = Math.min(0, Math.max(-92, rawDy))
+
+    const horizontal = Math.abs(dx) > Math.abs(dy) * 1.15
+    const nextDx = horizontal ? dx : 0
+    const nextDy = !horizontal && dy < -10 ? dy : 0
+
+    if (nextDy <= -60) {
+      s.locked = true
+      setVoiceLocked(true)
+      setVoiceDrag({ dx: 0, dy: 0 })
+      tapHaptic(18)
       return
     }
-    voiceBusyRef.current = true
-    setVoiceBusy(true)
-    setVoiceError(null)
-    try {
-      const base = preview.mime.includes('mp4') ? 'm4a' : preview.mime.includes('ogg') ? 'ogg' : 'webm'
-      const file = new File(
-        [preview.blob],
-        `voice-note-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.${base}`,
-        { type: preview.mime },
-      )
-      const attachment = await db.uploadChatAttachment(open, file)
-      if (!mountedRef.current || openIdRef.current !== open) return
-      const sent = await db.sendChatMessage(open, '', identity0.id, {
-        parentId: replyTo?.id ?? null,
-        attachments: [attachment],
-      })
-      if (!mountedRef.current) return
-      const withName = { ...sent, senderName: identity0?.name ?? 'You' }
-      realtimeTouchedRef.current.set(sent.id, withName)
-      if (openIdRef.current === open && !seenIds.current.has(sent.id)) {
-        seenIds.current.add(sent.id)
-        setMessages(list => [...list, withName])
+    if (nextDx <= -84) {
+      if (!s.cancelHapticFired) {
+        s.cancelHapticFired = true
+        tapHaptic(22)
       }
-      setReplyTo(null)
-      setConversations(list => list.map(c => c.id === open
-        ? { ...c, lastPreview: `Sent a ${preview.mime.startsWith('audio/mp4') ? 'voice message' : 'voice note'}`, lastSenderId: identity0.id, lastAt: sent.createdAt, lastSeen: false }
-        : c))
-      discardPreview()
-    } catch (error) {
-      // the clip stays in preview so the send button is an honest retry
-      setVoiceError(db.friendlyMessage(error))
-    } finally {
-      voiceBusyRef.current = false
-      setVoiceBusy(false)
+      s.cancelled = true
+      s.active = false
+      discardRecording()
+      return
     }
-  }, [openId, identity, openStatus, openMine, discardPreview])
+    setVoiceDrag({ dx: nextDx, dy: nextDy })
+  }, [discardRecording])
+
+  const finishMicPointer = useCallback((event: React.PointerEvent<HTMLButtonElement>, cancelledByOs: boolean) => {
+    const s = voiceHoldSessionRef.current
+    if (!s.active || s.pointerId !== event.pointerId) return
+    s.active = false
+    try {
+      if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+        event.currentTarget.releasePointerCapture(event.pointerId)
+      }
+    } catch { /* ignore */ }
+
+    if (s.cancelled || cancelledByOs) {
+      discardRecording()
+      return
+    }
+    if (s.locked) {
+      setVoiceDrag({ dx: 0, dy: 0 })
+      return
+    }
+    const elapsed = Date.now() - s.startAt
+    if (elapsed < 420) {
+      s.cancelled = true
+      discardRecording()
+      setVoiceError('Hold the mic to record · release to send · slide up to lock.')
+      return
+    }
+    tapHaptic(10)
+    stopRecording(true)
+  }, [discardRecording, stopRecording])
 
   /* switch conversations / unmount: release the microphone and drop previews */
   const voiceTeardownRef = useRef<() => void>(() => {})
@@ -1625,12 +1825,44 @@ export default function Chats({
     () => [attachMenuRootRef.current],
   )
   useEscapeKey(
-    Boolean(listMenuState || msgMenuState),
+    Boolean(listMenuState || msgMenuState || threadMenuAnchor),
     () => {
       setListMenuState(null)
       setMsgMenuState(null)
+      setThreadMenuAnchor(null)
     },
   )
+
+  useLayoutEffect(() => {
+    if (!threadMenuAnchor) {
+      setThreadMenuPos(null)
+      return
+    }
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 390
+    const vh = typeof window !== 'undefined'
+      ? (window.visualViewport?.height ?? window.innerHeight)
+      : 844
+    const headBottom = threadHeadRef.current?.getBoundingClientRect().bottom ?? 58
+    const measured = threadMenuRef.current?.getBoundingClientRect()
+    const menuWidth = measured?.width && measured.width > 0 ? measured.width : 224
+    const menuHeight = measured?.height && measured.height > 0 ? measured.height : 300
+    const next = computeContextMenuPosition({
+      anchor: threadMenuAnchor,
+      menuWidth,
+      menuHeight,
+      viewportWidth: vw,
+      viewportHeight: vh,
+      topSafeBoundary: Math.max(headBottom + 4, 58),
+      bottomSafeBoundary: kbOpen ? 10 : 18,
+      preferRight: true,
+      preferAbove: false,
+    })
+    setThreadMenuPos(cur =>
+      cur && cur.left === next.left && cur.top === next.top && cur.originY === next.originY
+        ? cur
+        : next,
+    )
+  }, [threadMenuAnchor, kbOpen])
 
   /* Dynamic viewport positioning for the conversation contextual menu — guarantees
      the popup never slips under headers, search bar, filters, keyboard, or bottom nav */
@@ -2726,50 +2958,158 @@ export default function Chats({
               <button
                 className="icon-button"
                 aria-label={searchOpen ? 'Close search' : 'Search this chat'}
-                onClick={() => { setSearchOpen(v => !v); setSearchResults(null); setSearchQuery(''); setSearchError(null) }}
+                aria-pressed={searchOpen}
+                onClick={() => {
+                  tapHaptic(8)
+                  setThreadMenuAnchor(null)
+                  setSearchOpen(v => !v)
+                  setSearchResults(null)
+                  setSearchActiveIdx(0)
+                  setSearchQuery('')
+                  setSearchError(null)
+                }}
               ><Search size={16}/></button>
-              <button className="icon-button" aria-label="Conversation details" onClick={() => setDetailsOpen(true)}><MoreHorizontal size={16}/></button>
+              <button
+                className="icon-button"
+                aria-label="Conversation options"
+                aria-haspopup="menu"
+                aria-expanded={Boolean(threadMenuAnchor)}
+                onClick={event => {
+                  tapHaptic(8)
+                  const rect = event.currentTarget.getBoundingClientRect()
+                  threadMenuOpenedAtRef.current = Date.now()
+                  setThreadMenuAnchor(cur => cur ? null : {
+                    top: rect.top,
+                    bottom: rect.bottom,
+                    left: rect.left,
+                    right: rect.right,
+                  })
+                }}
+              ><MoreHorizontal size={17}/></button>
             </div>
 
             {searchOpen && (
-              <div className="chat-search-bar">
-                <input
-                  placeholder="Search this chat — a word, a name or a #tag…"
-                  value={searchQuery}
-                  maxLength={60}
-                  onChange={event => setSearchQuery(event.target.value)}
-                  onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); void runThreadSearch() } }}
-                  autoFocus
-                />
-                <button className="text-button" onClick={() => void runThreadSearch()} disabled={searchBusy}>
-                  {searchBusy ? <span className="mini-spinner"/> : 'Find'}
-                </button>
-                {searchResults && (
-                  <button className="link-button" onClick={() => { setSearchResults(null); setSearchQuery('') }}>Clear</button>
+              <div className="chat-search-bar" role="search" aria-label="Search messages in conversation">
+                <div className="chat-search-field">
+                  <Search size={15} className="chat-search-leading" aria-hidden="true"/>
+                  <input
+                    ref={threadSearchInputRef}
+                    placeholder="Search in conversation…"
+                    value={searchQuery}
+                    maxLength={60}
+                    onChange={event => setSearchQuery(event.target.value)}
+                    onKeyDown={event => {
+                      if (event.key === 'Enter') {
+                        event.preventDefault()
+                        if (searchResults && searchResults.length > 0 && !searchBusy) {
+                          stepSearchMatch(event.shiftKey ? -1 : 1)
+                        } else {
+                          void runThreadSearch()
+                        }
+                      } else if (event.key === 'Escape') {
+                        event.preventDefault()
+                        setSearchOpen(false)
+                        setSearchResults(null)
+                        setSearchQuery('')
+                        setSearchError(null)
+                      }
+                    }}
+                    autoFocus
+                  />
+                  {searchBusy ? (
+                    <span className="mini-spinner chat-search-spin" aria-label="Searching"/>
+                  ) : searchQuery.length > 0 && (
+                    <button
+                      type="button"
+                      className="chat-search-clear-inline"
+                      aria-label="Clear search text"
+                      onClick={() => {
+                        setSearchQuery('')
+                        setSearchResults(null)
+                        setSearchActiveIdx(0)
+                        setSearchError(null)
+                        threadSearchInputRef.current?.focus()
+                      }}
+                    >
+                      <X size={13}/>
+                    </button>
+                  )}
+                </div>
+                {searchResults && searchResults.length > 0 && (
+                  <div className="chat-search-stepper">
+                    <span className="chat-search-count" aria-live="polite">
+                      {searchActiveIdx + 1}/{searchResults.length}
+                    </span>
+                    <button
+                      type="button"
+                      className="chat-search-nav"
+                      aria-label="Previous matching message"
+                      onClick={() => stepSearchMatch(-1)}
+                    ><ChevronUp size={15}/></button>
+                    <button
+                      type="button"
+                      className="chat-search-nav"
+                      aria-label="Next matching message"
+                      onClick={() => stepSearchMatch(1)}
+                    ><ChevronDown size={15}/></button>
+                  </div>
                 )}
+                <button
+                  type="button"
+                  className="chat-search-close"
+                  aria-label="Close in-chat search"
+                  onClick={() => {
+                    tapHaptic(6)
+                    setSearchOpen(false)
+                    setSearchResults(null)
+                    setSearchActiveIdx(0)
+                    setSearchQuery('')
+                    setSearchError(null)
+                  }}
+                >
+                  <X size={15}/>
+                </button>
               </div>
             )}
 
-            {searchOpen && searchResults !== null && (
+            {searchOpen && (searchResults !== null || searchError) && (
               <div className="chat-search-results">
-                {searchResults.length === 0 && !searchBusy && <div className="chats-hint">No messages match in this chat.</div>}
-                {searchResults.map(hit => (
-                  <button key={hit.id} className="chat-search-hit" onClick={() => { void jumpToMessage(hit.id); setSearchResults(null) }}>
-                    <span className="avatar small">
-                      <AvatarImage
-                        src={hit.senderAvatarUrl ?? (!isGroup ? openSummary?.peerAvatar : null)}
-                        fallback={initialsFor(hit.senderName, '')}
-                      />
-                    </span>
-                    <span className="chat-search-hit-copy">
-                      <b>{hit.senderName}</b>
-                      <small>
-                        {hit.body || (hit.sharedKind === 'td_invite' ? 'Sent a Truth or Dare invite' : `Sent ${hit.sharedKind ?? 'an attachment'}`)}
-                      </small>
-                    </span>
-                    <small>{relativeTime(hit.createdAt)}</small>
-                  </button>
-                ))}
+                {searchError && <div className="chats-hint error">{searchError}</div>}
+                {searchResults?.length === 0 && !searchBusy && (
+                  <div className="chats-hint">No matching messages in this chat.</div>
+                )}
+                {searchResults?.map((hit, idx) => {
+                  const rawSnippet = hit.body || (hit.sharedKind === 'td_invite' ? 'Sent a Truth or Dare invite' : `Sent ${hit.sharedKind ?? 'an attachment'}`)
+                  const segments = buildHighlightedExcerpt(rawSnippet, searchQuery)
+                  return (
+                    <button
+                      key={hit.id}
+                      type="button"
+                      className={`chat-search-hit${idx === searchActiveIdx ? ' active' : ''}`}
+                      onClick={() => {
+                        setSearchActiveIdx(idx)
+                        void jumpToMessage(hit.id)
+                        setSearchResults(null)
+                      }}
+                    >
+                      <span className="avatar small">
+                        <AvatarImage
+                          src={hit.senderAvatarUrl ?? (!isGroup ? openSummary?.peerAvatar : null)}
+                          fallback={initialsFor(hit.senderName, '')}
+                        />
+                      </span>
+                      <span className="chat-search-hit-copy">
+                        <b>{hit.senderName}</b>
+                        <small>
+                          {segments.map((seg, si) =>
+                            seg.match ? <mark key={si}>{seg.text}</mark> : <span key={si}>{seg.text}</span>
+                          )}
+                        </small>
+                      </span>
+                      <small className="chat-search-hit-time">{relativeTime(hit.createdAt)}</small>
+                    </button>
+                  )
+                })}
               </div>
             )}
 
@@ -2999,54 +3339,84 @@ export default function Chats({
               )}
 
               <div className="chat-toolbar-row">
-                <button
-                  type="button"
-                  className="chat-cam-trigger"
-                  aria-label="Take a photo with camera"
-                  title="Camera"
-                  disabled={sendBlocked || uploadingName !== null}
-                  onClick={() => { void openCameraForChat() }}
-                >
-                  <Camera size={17} />
-                </button>
-                <div className="chat-attach-menu-root" ref={attachMenuRootRef}>
+                <div className={`chat-toolbar-tools${recording ? ' is-hidden' : ''}`}>
                   <button
-                    className="icon-button chat-tool"
-                    aria-label="Attach"
-                    aria-expanded={attachMenuOpen}
-                    onClick={() => setAttachMenuOpen(v => !v)}
-                  ><Paperclip size={17}/></button>
-                  {attachMenuOpen && (
-                    <div className="chat-msg-menu dm-attach-menu">
-                      <button onClick={() => { void openCameraForChat() }}>
-                        <Camera size={13}/> Camera
-                      </button>
-                      <button onClick={() => { setAttachMenuOpen(false); photoInputRef.current?.click() }}>
-                        <Plus size={13}/> Photo / video
-                      </button>
-                      <button onClick={() => { setAttachMenuOpen(false); docInputRef.current?.click() }}>
-                        <FileText size={13}/> Document
-                      </button>
-                    </div>
-                  )}
+                    type="button"
+                    className="chat-cam-trigger"
+                    aria-label="Take a photo with camera"
+                    title="Camera"
+                    disabled={sendBlocked || uploadingName !== null}
+                    onClick={() => { void openCameraForChat() }}
+                  >
+                    <Camera size={17} />
+                  </button>
+                  <div className="chat-attach-menu-root" ref={attachMenuRootRef}>
+                    <button
+                      className="icon-button chat-tool"
+                      aria-label="Attach"
+                      aria-expanded={attachMenuOpen}
+                      onClick={() => setAttachMenuOpen(v => !v)}
+                    ><Paperclip size={17}/></button>
+                    {attachMenuOpen && (
+                      <div className="chat-msg-menu dm-attach-menu">
+                        <button onClick={() => { void openCameraForChat() }}>
+                          <Camera size={13}/> Camera
+                        </button>
+                        <button onClick={() => { setAttachMenuOpen(false); photoInputRef.current?.click() }}>
+                          <Plus size={13}/> Photo / video
+                        </button>
+                        <button onClick={() => { setAttachMenuOpen(false); docInputRef.current?.click() }}>
+                          <FileText size={13}/> Document
+                        </button>
+                      </div>
+                    )}
+                  </div>
                 </div>
 
-                {recording ? (
-                  <div className="chat-voice-rec" role="status" aria-live="polite">
+                {recording && voiceLocked ? (
+                  <>
+                    <div className="chat-voice-rec locked" role="status" aria-live="polite">
+                      <i className="chat-rec-dot" aria-hidden="true"/>
+                      <span className="chat-rec-timer">{(Math.floor(voiceSeconds / 60))}:{String(voiceSeconds % 60).padStart(2, '0')}</span>
+                      <span className="chat-rec-eq" aria-hidden="true">
+                        <i/><i/><i/><i/><i/>
+                      </span>
+                      {voiceSeconds >= MAX_VOICE_SECONDS && <small>2 min</small>}
+                      <span className="flex-spacer"/>
+                      <button
+                        type="button"
+                        className="icon-button chat-tool danger"
+                        aria-label="Discard recording"
+                        onClick={() => { tapHaptic(10); discardRecording() }}
+                      ><Trash2 size={15}/></button>
+                      <button
+                        type="button"
+                        className="icon-button chat-tool chat-voice-pause"
+                        aria-label="Pause and preview voice message"
+                        onClick={() => { tapHaptic(8); stopRecording(false) }}
+                      ><Square size={14}/></button>
+                    </div>
+                    <button
+                      type="button"
+                      className="chat-send voice"
+                      aria-label="Send voice message"
+                      onClick={() => { tapHaptic(10); stopRecording(true) }}
+                    ><Send size={17}/></button>
+                  </>
+                ) : recording ? (
+                  <div className="chat-voice-hold-bar" role="status" aria-live="polite">
                     <i className="chat-rec-dot" aria-hidden="true"/>
                     <span className="chat-rec-timer">{(Math.floor(voiceSeconds / 60))}:{String(voiceSeconds % 60).padStart(2, '0')}</span>
-                    {voiceSeconds >= MAX_VOICE_SECONDS && <small>2 min limit reached</small>}
-                    <span className="flex-spacer"/>
-                    <button
-                      className="icon-button chat-tool danger"
-                      aria-label="Discard recording"
-                      onClick={discardRecording}
-                    ><Trash2 size={15}/></button>
-                    <button
-                      className="chat-send voice"
-                      aria-label="Stop and preview"
-                      onClick={stopRecording}
-                    ><Square size={15}/></button>
+                    <span
+                      className={`chat-voice-slide-cancel${voiceDrag.dx <= -56 ? ' armed' : ''}`}
+                      style={{
+                        transform: `translateX(${Math.round(voiceDrag.dx * 0.45)}px)`,
+                        opacity: Math.max(0.25, 1 + voiceDrag.dx / 92),
+                      }}
+                    >
+                      <ChevronLeft size={14} aria-hidden="true"/>
+                      <span>Slide to cancel</span>
+                    </span>
                   </div>
                 ) : voicePreview ? (
                   <VoicePreviewPanel
@@ -3095,8 +3465,8 @@ export default function Chats({
                     disabled={sendBlocked && !editing}
                   />
                 )}
-                {!recording && !voicePreview && (
-                  draft.trim() || editing || pendingAttachments.length > 0 || voicePreview ? (
+                {!(recording && voiceLocked) && !voicePreview && (
+                  (draft.trim() || editing || pendingAttachments.length > 0) && !recording ? (
                     <button
                       className="chat-send"
                       aria-label={editing ? 'Save edited message' : sending || voiceBusy ? 'Sending' : 'Send message'}
@@ -3111,12 +3481,41 @@ export default function Chats({
                       {sending || voiceBusy ? <span className="mini-spinner"/> : <Send size={17}/>}
                     </button>
                   ) : (
-                    <button
-                      className="chat-send voice mic"
-                      aria-label="Record a voice message"
-                      disabled={sendBlocked || uploadingName !== null}
-                      onClick={() => void startRecording()}
-                    ><Mic size={17}/></button>
+                    <div className="chat-mic-wrap">
+                      {recording && !voiceLocked && (
+                        <div
+                          className={`chat-voice-lock-pill${voiceDrag.dy <= -40 ? ' armed' : ''}`}
+                          aria-hidden="true"
+                          style={{
+                            transform: `translateY(${Math.round(voiceDrag.dy * 0.55)}px)`,
+                          }}
+                        >
+                          <Lock size={14}/>
+                          <ChevronUp size={12}/>
+                        </div>
+                      )}
+                      <button
+                        key="voice-mic-hold"
+                        type="button"
+                        className={`chat-send voice mic${recording ? ' holding' : ''}`}
+                        aria-label={recording ? 'Recording voice message — release to send, slide left to cancel, slide up to lock' : 'Hold to record a voice message'}
+                        disabled={sendBlocked || uploadingName !== null}
+                        style={recording ? {
+                          transform: `translate(${Math.round(voiceDrag.dx)}px, ${Math.round(voiceDrag.dy)}px) scale(1.18)`,
+                        } : undefined}
+                        onPointerDown={handleMicPointerDown}
+                        onPointerMove={handleMicPointerMove}
+                        onPointerUp={event => finishMicPointer(event, false)}
+                        onPointerCancel={event => finishMicPointer(event, true)}
+                        onContextMenu={event => event.preventDefault()}
+                        onKeyDown={event => {
+                          if ((event.key === 'Enter' || event.key === ' ') && !recording) {
+                            event.preventDefault()
+                            void startRecording(false)
+                          }
+                        }}
+                      ><Mic size={17}/></button>
+                    </div>
                   )
                 )}
               </div>
@@ -3496,6 +3895,166 @@ export default function Chats({
               }}
             >
               <Trash2 size={15}/> <span>Delete conversation</span>
+            </button>
+          </div>
+        </div>,
+        document.body,
+      )}
+
+      {threadMenuAnchor && active && typeof document !== 'undefined' && createPortal(
+        <div
+          className="chat-list-context-backdrop"
+          onMouseDown={event => {
+            if (event.target === event.currentTarget) setThreadMenuAnchor(null)
+          }}
+          onTouchStart={event => {
+            if (event.target === event.currentTarget && Date.now() - threadMenuOpenedAtRef.current > 220) {
+              event.preventDefault()
+              setThreadMenuAnchor(null)
+            }
+          }}
+          onContextMenu={event => {
+            event.preventDefault()
+            event.stopPropagation()
+          }}
+        >
+          <div
+            ref={threadMenuRef}
+            className={`chat-list-context-menu origin-${threadMenuPos?.originY ?? 'top'}`}
+            role="menu"
+            aria-label={`Conversation options for ${displayPeerName}`}
+            style={{
+              left: `${threadMenuPos?.left ?? 16}px`,
+              top: `${threadMenuPos?.top ?? 64}px`,
+              opacity: threadMenuPos ? 1 : 0,
+              pointerEvents: threadMenuPos ? 'auto' : 'none',
+            }}
+          >
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setThreadMenuAnchor(null)
+                setSearchOpen(true)
+                window.setTimeout(() => threadSearchInputRef.current?.focus(), 60)
+              }}
+            >
+              <Search size={15}/> <span>Search in chat</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setThreadMenuAnchor(null)
+                setDetailsOpen(true)
+              }}
+            >
+              <Palette size={15}/> <span>Theme &amp; details</span>
+            </button>
+            {active.kind === 'dm' && active.peerId && onOpenProfile && (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const pid = active.peerId!
+                  setThreadMenuAnchor(null)
+                  onOpenProfile(pid)
+                }}
+              >
+                <UserRound size={15}/> <span>View profile</span>
+              </button>
+            )}
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const cid = active.id
+                const isPinned = active.pinned
+                setThreadMenuAnchor(null)
+                void applyPrefs(cid, isPinned ? 'unpin' : 'pin')
+              }}
+            >
+              <Pin size={15}/> <span>{active.pinned ? 'Unpin chat' : 'Pin chat'}</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const cid = active.id
+                const isMuted = active.muted
+                setThreadMenuAnchor(null)
+                void applyPrefs(cid, isMuted ? 'unmute' : 'mute')
+              }}
+            >
+              {active.muted ? <Bell size={15}/> : <BellOff size={15}/>}
+              <span>{active.muted ? 'Unmute notifications' : 'Mute notifications'}</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const cid = active.id
+                const isArchived = active.archived
+                setThreadMenuAnchor(null)
+                void applyPrefs(cid, isArchived ? 'unarchive' : 'archive')
+              }}
+            >
+              <Download size={15}/> <span>{active.archived ? 'Unarchive chat' : 'Archive chat'}</span>
+            </button>
+            {active.kind === 'dm' && active.peerId && (
+              <>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    const pid = active.peerId!
+                    setThreadMenuAnchor(null)
+                    setReportTarget({
+                      label: `chat with ${displayPeerName}`,
+                      reportedUserId: pid,
+                      excerpt: active.lastPreview ?? '',
+                    })
+                  }}
+                >
+                  <Flag size={15}/> <span>Report conversation</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="danger"
+                  onClick={() => {
+                    const pid = active.peerId!
+                    setThreadMenuAnchor(null)
+                    setConfirmAsk({ kind: 'block', userId: pid })
+                  }}
+                >
+                  <Ban size={15}/> <span>Block {displayPeerName}</span>
+                </button>
+              </>
+            )}
+            {active.kind === 'group' && (
+              <button
+                type="button"
+                role="menuitem"
+                className="danger"
+                onClick={() => {
+                  setThreadMenuAnchor(null)
+                  setConfirmAsk({ kind: 'leave' })
+                }}
+              >
+                <LogOut size={15}/> <span>Leave group</span>
+              </button>
+            )}
+            <button
+              type="button"
+              role="menuitem"
+              className="danger"
+              onClick={() => {
+                setThreadMenuAnchor(null)
+                setConfirmAsk({ kind: 'clear' })
+              }}
+            >
+              <Trash2 size={15}/> <span>Clear chat</span>
             </button>
           </div>
         </div>,

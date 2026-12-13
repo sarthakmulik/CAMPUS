@@ -3,20 +3,20 @@
   "versionName": "1.0.37",
   "minSupportedVersionCode": 33,
   "apkUrl": "https://github.com/sarthakmulik/CAMPUS/releases/latest/download/CAMPUS.apk",
-  "sha256": "3e1d26de7b26a9a86ccd34b1114beda1e688eb76725bbe9eeaa1a7f354830929",
-  "sizeBytes": 10304943,
+  "sha256": "dabb12ce364c12f74b34d0139782a0544998770d7c5e705ab0194e52bf342c08",
+  "sizeBytes": 10308363,
   "ota": {
-    "bundleCode": 38,
-    "bundleVersion": "1.0.37",
+    "bundleCode": 39,
+    "bundleVersion": "1.0.37-ota.1",
     "minNativeVersionCode": 38,
     "url": "https://github.com/sarthakmulik/CAMPUS/releases/latest/download/campus-web-bundle.zip",
-    "sha256": "ba6b9b1e63575fa0889b91e756094689b28071d44ef58fd933eefe89f13525b7",
-    "sizeBytes": 1638153
+    "sha256": "48291cf2913d083246f134f5429b536e4323f0a5700be1b0aebaf497b06ae1ff",
+    "sizeBytes": 1641579
   },
-  "publishedAt": "2026-12-11T21:33:50.929Z",
+  "publishedAt": "2026-12-13T13:09:31.367Z",
   "notes": [
-    "Silent background OTA web updates so new features & fixes arrive automatically.",
-    "In-app Android self-updater with SHA-256 verification and 2-strike rollback safety.",
-    "120Hz Android display mode, pinned Chats searchbar, and compact expired poll verdicts."
+    "Android hold-to-record, slide-to-cancel & slide-up-to-lock mic recording",
+    "Separate header Details tap vs 3-dot quick options menu",
+    "Redesigned in-chat search pill with match stepper & dark glass support"
   ]
 }
