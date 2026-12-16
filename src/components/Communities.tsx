@@ -384,7 +384,7 @@ function CommunityCard({ row, onOpen, onJoin, onCancel }: {
         <span className="avatar community-avatar">{logoMedia.ready && logoMedia.url
           ? <img src={logoMedia.url} alt="" loading="lazy"/>
           : initials}</span>
-        <button className="community-card-title" onClick={() => { if (member || row.privacy !== 'hidden') onOpen() }}>
+        <button className="community-card-title" onClick={() => { if (!banned && (member || row.privacy !== 'hidden')) onOpen() }}>
           <b>{row.name}</b>
           <span className="community-card-scope">
             {row.scope === 'college'
@@ -524,7 +524,7 @@ function CreateCommunityModal({ identity, colleges, myCollegeId, onClose, onCrea
     setLogoBusy(true)
     setError(null)
     try {
-      const url = await db.uploadMedia(identity.id, file, { maxEdge: 512 })
+      const url = await db.uploadAvatar(identity.id, file)
       setLogoUrl(url)
     } catch (err) {
       setError(friendlyMessage(err))
@@ -540,7 +540,7 @@ function CreateCommunityModal({ identity, colleges, myCollegeId, onClose, onCrea
     setCoverBusy(true)
     setError(null)
     try {
-      const url = await db.uploadMedia(identity.id, file)
+      const url = await db.uploadMedia(identity.id, file, { audience: 'public', maxEdge: 1600 })
       setCoverUrl(url)
     } catch (err) {
       setError(friendlyMessage(err))

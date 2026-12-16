@@ -42,6 +42,7 @@ type Props = {
   colleges?: College[]
   userId: string
   caps: Caps
+  initialView?: View
   patchProfile: (patch: db.ProfilePatch) => Promise<string | null>
   reloadProfile: () => void
   onOpenConsent?: () => void
@@ -66,6 +67,7 @@ export default function ProfileSettings({
   colleges = [],
   userId,
   caps,
+  initialView = 'menu',
   patchProfile,
   reloadProfile,
   onOpenConsent,
@@ -73,7 +75,7 @@ export default function ProfileSettings({
   onSignOut,
   onClose,
 }: Props) {
-  const [view, setView] = useState<View>('menu')
+  const [view, setView] = useState<View>(initialView)
   const [busy, setBusy] = useState(false)
   const [checkingUpdate, setCheckingUpdate] = useState(false)
   const [otaReadyVersion, setOtaReadyVersion] = useState<string | null>(null)
@@ -1217,11 +1219,40 @@ export default function ProfileSettings({
   }
 
   useEffect(() => {
-    if (typeof document === 'undefined') return
+    if (typeof document === 'undefined' || typeof window === 'undefined') return
+    window.dispatchEvent(new CustomEvent('campus:chrome-reset'))
     document.querySelector('.app-shell')?.classList.remove('chrome-away')
-    const scroller = document.querySelector('.settings-page .settings-list')
-    if (scroller) scroller.scrollTop = 0
+    const scroller = document.querySelector<HTMLElement>('.settings-page .settings-list')
+    if (!scroller) return
+    scroller.scrollTop = 0
+    let rafId: number | null = null
+    const pushScroll = () => {
+      rafId = null
+      window.dispatchEvent(new CustomEvent('campus:chrome-scroll', {
+        detail: {
+          scrollTop: scroller.scrollTop,
+          scrollHeight: scroller.scrollHeight,
+          clientHeight: scroller.clientHeight,
+        },
+      }))
+    }
+    const onListScroll = () => {
+      if (rafId !== null) return
+      rafId = window.requestAnimationFrame(pushScroll)
+    }
+    scroller.addEventListener('scroll', onListScroll, { passive: true })
+    return () => {
+      scroller.removeEventListener('scroll', onListScroll)
+      if (rafId !== null) window.cancelAnimationFrame(rafId)
+      window.dispatchEvent(new CustomEvent('campus:chrome-reset'))
+    }
   }, [view])
+
+  useEffect(() => {
+    if (notifSheetOpen && typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('campus:chrome-reset'))
+    }
+  }, [notifSheetOpen])
 
   const body = view === 'menu'
     ? menuView
@@ -1235,12 +1266,21 @@ export default function ProfileSettings({
             ? preferencesView
             : dataView
 
+  const handleHeadBack = () => {
+    if (view === 'menu' || (initialView !== 'menu' && view === initialView)) {
+      tapHaptic(6)
+      onClose()
+      return
+    }
+    goView('menu')
+  }
+
   return (
     <section className="settings-page">
       <div className="settings-head">
         {view !== 'menu'
-          ? <button type="button" className="icon-button settings-back-btn" aria-label="Back" onClick={() => goView('menu')}><ArrowLeft size={19} /></button>
-          : <button type="button" className="icon-button settings-back-btn" aria-label="Back to profile" onClick={() => { tapHaptic(6); onClose() }}><X size={19} /></button>}
+          ? <button type="button" className="icon-button settings-back-btn" aria-label="Back" onClick={handleHeadBack}><ArrowLeft size={19} /></button>
+          : <button type="button" className="icon-button settings-back-btn" aria-label="Back to profile" onClick={handleHeadBack}><X size={19} /></button>}
         <b>{titleMap[view]}</b>
         <span className="settings-head-spacer" />
       </div>

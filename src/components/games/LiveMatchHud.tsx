@@ -1,7 +1,5 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { lazyWithRetry } from '../../lib/lazyWithRetry'
-import { Capacitor } from '@capacitor/core'
-import { App } from '@capacitor/app'
 import {
   AlertTriangle, Compass, Crosshair, EyeOff, Flag, Footprints, LogOut,
   Minimize2, Navigation, Radio, Shield, ShieldAlert, Skull, Sparkles, Timer, Trophy, Users, Volume2, VolumeX, WifiOff, X, XCircle, Zap,
@@ -48,6 +46,7 @@ import { predictPlayerPosition, shouldPublishGpsFix } from '../../lib/games/tele
 import type { SourceDivergenceReport } from '../../lib/games/qualityEngine'
 import type { GameAbilityKey, GameMatchState } from '../../lib/games/types'
 import { gameHaptic } from '../../platform/haptics'
+import { onAppPause, onAppResume } from '../../platform/lifecycle'
 import { setGameBackGuard } from '../../platform/nativeNavigation'
 import GpsRequiredGate from './GpsRequiredGate'
 import LocationDiagnosticsDrawer from './LocationDiagnosticsDrawer'
@@ -89,8 +88,24 @@ function MatchCountdownClock({
 }) {
   const [tickMs, setTickMs] = useState(() => Date.now())
   useEffect(() => {
-    const id = window.setInterval(() => setTickMs(Date.now()), 1000)
-    return () => window.clearInterval(id)
+    let id: number | null = window.setInterval(() => setTickMs(Date.now()), 1000)
+    const unsubPause = onAppPause(() => {
+      if (id !== null) {
+        window.clearInterval(id)
+        id = null
+      }
+    })
+    const unsubResume = onAppResume(() => {
+      setTickMs(Date.now())
+      if (id === null) {
+        id = window.setInterval(() => setTickMs(Date.now()), 1000)
+      }
+    })
+    return () => {
+      unsubPause()
+      unsubResume()
+      if (id !== null) window.clearInterval(id)
+    }
   }, [])
   const aligned = tickMs + clockOffsetMs
   const target = phase === 'head_start' ? Date.parse(huntStartsAt) : Date.parse(endsAt)
@@ -157,6 +172,9 @@ export default function LiveMatchHud({
   const inertialCursorRef = useRef<InertialCursorState | null>(null)
   const headingDispatchMsRef = useRef<number>(0)
   const lastDispatchedHeadingRef = useRef<number | null>(null)
+  const pdrDispatchMsRef = useRef<number>(0)
+  const lastPdrStepsRef = useRef<number>(0)
+  const lastPdrHeadingRef = useRef<number | null>(null)
   const prevInsideZoneRef = useRef<boolean>(true)
   const lastTickSecRef = useRef<number>(-1)
   const [syncTelemetry, setSyncTelemetry] = useState<{
@@ -321,7 +339,7 @@ export default function LiveMatchHud({
       () => scheduleDebouncedPull(),
       status => {
         realtimeStatusRef.current = status
-        setRealtimeStatus(status)
+        setRealtimeStatus(prev => (prev === status ? prev : status))
       },
     )
 
@@ -353,13 +371,11 @@ export default function LiveMatchHud({
     window.addEventListener('online', handleOnline)
     window.addEventListener('offline', handleOffline)
 
-    const appSub = Capacitor.isNativePlatform()
-      ? App.addListener('appStateChange', ({ isActive }) => {
-          if (!isActive) return
-          void runCompulsoryGpsAudit()
-          void pullMatchState()
-        })
-      : null
+    const unsubResume = onAppResume(() => {
+      if (!mountedRef.current) return
+      void runCompulsoryGpsAudit()
+      void pullMatchState()
+    })
 
     return () => {
       mountedRef.current = false
@@ -369,9 +385,9 @@ export default function LiveMatchHud({
       window.clearInterval(fallbackSync)
       window.removeEventListener('online', handleOnline)
       window.removeEventListener('offline', handleOffline)
-      if (appSub) void appSub.then(h => h.remove())
+      unsubResume()
     }
-  }, [matchId, pullMatchState, scheduleDebouncedPull, dispatchGpsFix, runCompulsoryGpsAudit, realtimeStatus])
+  }, [matchId, pullMatchState, scheduleDebouncedPull, dispatchGpsFix, runCompulsoryGpsAudit])
 
   // Persist active match for 1-tap instant rejoin anywhere in CAMPUS + shield Android hardware Back
   const isMatchLive = !match || (match.phase !== 'ended' && match.phase !== 'cancelled')
@@ -463,6 +479,8 @@ export default function LiveMatchHud({
           isEstimated: false,
         }
         setSelfFix(anchoredFix)
+        lastPdrStepsRef.current = 0
+        lastPdrHeadingRef.current = anchoredFix.headingDeg
         setLivePdrFix(null)
         setGpsError(null)
         setGpsLockedOut(false)
@@ -523,13 +541,20 @@ export default function LiveMatchHud({
       },
     )
     const stopInertial = watchInertialSensors(reading => {
-      if (reading.elevationDeltaM !== undefined || reading.lightLux !== undefined) {
+      if (reading.elevationDeltaM != null || reading.lightLux != null) {
         setImuMeta(prev => {
-          if (
-            prev.elevationDeltaM === reading.elevationDeltaM &&
-            prev.lightLux === reading.lightLux &&
-            prev.inPocket === reading.inPocket
-          ) {
+          const elevChanged =
+            (prev.elevationDeltaM == null) !== (reading.elevationDeltaM == null) ||
+            (prev.elevationDeltaM != null &&
+              reading.elevationDeltaM != null &&
+              Math.abs(prev.elevationDeltaM - reading.elevationDeltaM) >= 0.4)
+          const luxChanged =
+            (prev.lightLux == null) !== (reading.lightLux == null) ||
+            (prev.lightLux != null &&
+              reading.lightLux != null &&
+              Math.abs(prev.lightLux - reading.lightLux) >= 10)
+          const pocketChanged = prev.inPocket !== reading.inPocket
+          if (!elevChanged && !luxChanged && !pocketChanged) {
             return prev
           }
           return {
@@ -543,12 +568,27 @@ export default function LiveMatchHud({
       if (!nextCursor) return
       inertialCursorRef.current = nextCursor
 
-      // Keep real GPS anchor immutable; throttle pure compass heading updates (>= 6 deg & >= 280ms)
-      // to eliminate 15Hz React re-renders over the live MapLibre canvas.
+      // Keep real GPS anchor immutable and coalesce PDR / compass updates so
+      // ~15Hz Android IMU packets never force 15Hz React re-renders over MapLibre.
+      const now = reading.ts || Date.now()
       if (nextCursor.stepsSinceGps > 0 && nextCursor.baseGps.accuracyM <= 45 && !nextCursor.baseGps.coarseOnly) {
-        setLivePdrFix(toPdrEstimatedFix(nextCursor, reading.ts))
+        const stepChanged = nextCursor.stepsSinceGps !== lastPdrStepsRef.current
+        const prevPdrH = lastPdrHeadingRef.current
+        const curH = nextCursor.headingDeg
+        const deltaH =
+          curH === null
+            ? 0
+            : prevPdrH === null
+              ? 180
+              : Math.abs((((curH - prevPdrH) % 360) + 540) % 360 - 180)
+        const elapsed = now - pdrDispatchMsRef.current
+        if ((stepChanged && elapsed >= 180) || (deltaH >= 6 && elapsed >= 280)) {
+          pdrDispatchMsRef.current = now
+          lastPdrStepsRef.current = nextCursor.stepsSinceGps
+          if (curH !== null) lastPdrHeadingRef.current = curH
+          setLivePdrFix(toPdrEstimatedFix(nextCursor, now))
+        }
       } else if (nextCursor.headingDeg !== null) {
-        const now = reading.ts || Date.now()
         const prevH = lastDispatchedHeadingRef.current
         const deltaH = prevH === null ? 180 : Math.abs((((nextCursor.headingDeg - prevH) % 360) + 540) % 360 - 180)
         if (deltaH >= 6 && now - headingDispatchMsRef.current >= 280) {
@@ -718,6 +758,193 @@ export default function LiveMatchHud({
       })),
     [match?.clues],
   )
+
+  const activeRunners = useMemo(
+    () => predictedPlayers.filter(p => p.role === 'runner' && p.status === 'active'),
+    [predictedPlayers],
+  )
+  const ghostRemSec = cooldownSecondsRemaining(match?.myGhostUntil ?? null, alignedNowMs)
+
+  // Quick-reach context checks so player sees 1-tap Tag / Claim without opening drawers
+  const inRangeRunner = useMemo(() => {
+    if (
+      !match ||
+      match.myRole !== 'hunter' ||
+      match.myStatus !== 'active' ||
+      match.phase === 'head_start' ||
+      !selfFix
+    ) {
+      return null
+    }
+    for (const r of activeRunners) {
+      if (r.lat === null || r.lng === null) continue
+      const d = computeTargetVector(selfFix.lat, selfFix.lng, r.lat, r.lng).distanceM
+      if (d <= match.captureRadiusM + 8) return { runner: r, distM: d }
+    }
+    return null
+  }, [match, activeRunners, selfFix])
+
+  const claimableObjective = useMemo(() => {
+    if (!match || match.myStatus !== 'active' || !selfFix) return null
+    for (const o of match.objectives) {
+      if (o.status !== 'active') continue
+      const d = computeTargetVector(selfFix.lat, selfFix.lng, o.lat, o.lng).distanceM
+      if (d <= o.radiusM + 10) return { objective: o, distM: d }
+    }
+    return null
+  }, [match, selfFix])
+
+  // Single concise highest-priority status pill (never stack multiple clunky alert banners!)
+  const singleStatusPill = useMemo(() => {
+    if (!match) return null
+    if (!insideZone && match.myStatus === 'active') {
+      return {
+        tone: 'danger' as const,
+        icon: 'alert' as const,
+        text: `Outside Safe Zone (${match.currentSafeRadiusM}m) · Head inward`,
+      }
+    }
+    if (gpsError) {
+      return {
+        tone: 'warn' as const,
+        icon: 'alert' as const,
+        text: gpsError,
+      }
+    }
+    if (sourceDivergence?.hasConflict && sourceDivergence.resolvedBy === 'awaiting_gnss') {
+      return {
+        tone: 'warn' as const,
+        icon: 'alert' as const,
+        text: `GPS sources diverge (${sourceDivergence.maxDistanceMeters}m) · Waiting for satellites`,
+      }
+    }
+    if (!isOnline || queuedFixesCount > 0) {
+      return {
+        tone: 'warn' as const,
+        icon: 'offline' as const,
+        text: !isOnline ? 'Offline · Caching GPS updates' : 'Reconnecting · Syncing GPS…',
+      }
+    }
+    if (ghostRemSec > 0) {
+      return {
+        tone: 'stealth' as const,
+        icon: 'ghost' as const,
+        text: `Ghost Stealth · ${ghostRemSec}s`,
+      }
+    }
+    if (match.phase === 'head_start') {
+      return {
+        tone: 'neutral' as const,
+        icon: 'timer' as const,
+        text:
+          match.myRole === 'hunter'
+            ? `Head Start · Hunt begins in ${countdownSec}s`
+            : `Head Start · Get into cover (${countdownSec}s)`,
+      }
+    }
+    if (match.phase === 'final_hunt') {
+      return {
+        tone: 'danger' as const,
+        icon: 'alert' as const,
+        text: 'FINAL HUNT · All runner signals active',
+      }
+    }
+    return null
+  }, [
+    match,
+    insideZone,
+    gpsError,
+    sourceDivergence,
+    isOnline,
+    queuedFixesCount,
+    ghostRemSec,
+    countdownSec,
+  ])
+
+  const diagnosticPins: MapDiagnosticPin[] = useMemo(() => {
+    if (!showDiagOverlay) return []
+    const pins: MapDiagnosticPin[] = []
+    if (rawSourcesMap.GNSS_GPS) {
+      pins.push({
+        id: 'raw-gnss',
+        label: 'Raw GNSS',
+        kind: 'raw_gnss',
+        lat: rawSourcesMap.GNSS_GPS.lat,
+        lng: rawSourcesMap.GNSS_GPS.lng,
+        accuracyM: rawSourcesMap.GNSS_GPS.accuracyM,
+        color: '#22c55e',
+      })
+    }
+    if (rawSourcesMap.FUSED) {
+      pins.push({
+        id: 'raw-fused',
+        label: 'Raw Fused',
+        kind: 'raw_fused',
+        lat: rawSourcesMap.FUSED.lat,
+        lng: rawSourcesMap.FUSED.lng,
+        accuracyM: rawSourcesMap.FUSED.accuracyM,
+        color: '#38bdf8',
+      })
+    }
+    if (rawSourcesMap.NETWORK) {
+      pins.push({
+        id: 'raw-network',
+        label: 'Raw Network',
+        kind: 'raw_network',
+        lat: rawSourcesMap.NETWORK.lat,
+        lng: rawSourcesMap.NETWORK.lng,
+        accuracyM: rawSourcesMap.NETWORK.accuracyM,
+        color: '#ef4444',
+      })
+    }
+    if (rawSourcesMap.BROWSER) {
+      pins.push({
+        id: 'raw-browser',
+        label: 'Raw Browser',
+        kind: 'raw_browser',
+        lat: rawSourcesMap.BROWSER.lat,
+        lng: rawSourcesMap.BROWSER.lng,
+        accuracyM: rawSourcesMap.BROWSER.accuracyM,
+        color: '#eab308',
+      })
+    }
+    if (selfFix) {
+      pins.push({
+        id: 'filtered',
+        label: 'Filtered',
+        kind: 'filtered',
+        lat: selfFix.lat,
+        lng: selfFix.lng,
+        accuracyM: selfFix.accuracyM,
+        color: '#a855f7',
+      })
+    }
+    if (livePdrFix) {
+      pins.push({
+        id: 'pdr',
+        label: 'PDR Est',
+        kind: 'pdr',
+        lat: livePdrFix.lat,
+        lng: livePdrFix.lng,
+        accuracyM: livePdrFix.accuracyM,
+        color: '#f97316',
+      })
+    }
+    return pins
+  }, [showDiagOverlay, rawSourcesMap, selfFix, livePdrFix])
+
+  const serverSelfCoord = useMemo(() => {
+    const me = match?.players.find(p => p.userId === currentUserId)
+    if (!me) return null
+    return {
+      lat: me.lat,
+      lng: me.lng,
+      accuracyM: me.accuracyM,
+      source: me.source ?? null,
+      quality: me.quality ?? null,
+      updatedAt: me.positionUpdatedAt,
+    }
+  }, [match?.players, currentUserId])
 
   const runExclusiveAction = async (key: string, fn: () => Promise<void>) => {
     if (actionMutexRef.current) return
@@ -968,186 +1195,8 @@ export default function LiveMatchHud({
   }
 
   const abilities = match.myRole === 'hunter' ? HUNTER_ABILITIES : RUNNER_ABILITIES
-  const activeRunners = predictedPlayers.filter(p => p.role === 'runner' && p.status === 'active')
-  const ghostRemSec = cooldownSecondsRemaining(match.myGhostUntil, alignedNowMs)
-
-  // Quick-reach context checks so player sees 1-tap Tag / Claim without opening drawers
-  const inRangeRunner = useMemo(() => {
-    if (match.myRole !== 'hunter' || match.myStatus !== 'active' || match.phase === 'head_start' || !selfFix) {
-      return null
-    }
-    for (const r of activeRunners) {
-      if (r.lat === null || r.lng === null) continue
-      const d = computeTargetVector(selfFix.lat, selfFix.lng, r.lat, r.lng).distanceM
-      if (d <= match.captureRadiusM + 8) return { runner: r, distM: d }
-    }
-    return null
-  }, [match.myRole, match.myStatus, match.phase, match.captureRadiusM, activeRunners, selfFix])
-
-  const claimableObjective = useMemo(() => {
-    if (match.myStatus !== 'active' || !selfFix) return null
-    for (const o of match.objectives) {
-      if (o.status !== 'active') continue
-      const d = computeTargetVector(selfFix.lat, selfFix.lng, o.lat, o.lng).distanceM
-      if (d <= o.radiusM + 10) return { objective: o, distM: d }
-    }
-    return null
-  }, [match.myStatus, match.objectives, selfFix])
-
-  // Single concise highest-priority status pill (never stack multiple clunky alert banners!)
-  const singleStatusPill = useMemo(() => {
-    if (!insideZone && match.myStatus === 'active') {
-      return {
-        tone: 'danger' as const,
-        icon: 'alert' as const,
-        text: `Outside Safe Zone (${match.currentSafeRadiusM}m) · Head inward`,
-      }
-    }
-    if (gpsError) {
-      return {
-        tone: 'warn' as const,
-        icon: 'alert' as const,
-        text: gpsError,
-      }
-    }
-    if (sourceDivergence?.hasConflict && sourceDivergence.resolvedBy === 'awaiting_gnss') {
-      return {
-        tone: 'warn' as const,
-        icon: 'alert' as const,
-        text: `GPS sources diverge (${sourceDivergence.maxDistanceMeters}m) · Waiting for satellites`,
-      }
-    }
-    if (!isOnline || queuedFixesCount > 0) {
-      return {
-        tone: 'warn' as const,
-        icon: 'offline' as const,
-        text: !isOnline ? 'Offline · Caching GPS updates' : 'Reconnecting · Syncing GPS…',
-      }
-    }
-    if (ghostRemSec > 0) {
-      return {
-        tone: 'stealth' as const,
-        icon: 'ghost' as const,
-        text: `Ghost Stealth · ${ghostRemSec}s`,
-      }
-    }
-    if (match.phase === 'head_start') {
-      return {
-        tone: 'neutral' as const,
-        icon: 'timer' as const,
-        text:
-          match.myRole === 'hunter'
-            ? `Head Start · Hunt begins in ${countdownSec}s`
-            : `Head Start · Get into cover (${countdownSec}s)`,
-      }
-    }
-    if (match.phase === 'final_hunt') {
-      return {
-        tone: 'danger' as const,
-        icon: 'alert' as const,
-        text: 'FINAL HUNT · All runner signals active',
-      }
-    }
-    return null
-  }, [
-    insideZone,
-    match.myStatus,
-    match.currentSafeRadiusM,
-    match.phase,
-    match.myRole,
-    gpsError,
-    sourceDivergence,
-    isOnline,
-    queuedFixesCount,
-    ghostRemSec,
-    countdownSec,
-  ])
-
   const visualSelfFix = livePdrFix ?? selfFix
   const activeObjectivesCount = match.objectives.filter(o => o.status === 'active').length
-  const diagnosticPins: MapDiagnosticPin[] = useMemo(() => {
-    if (!showDiagOverlay) return []
-    const pins: MapDiagnosticPin[] = []
-    if (rawSourcesMap.GNSS_GPS) {
-      pins.push({
-        id: 'raw-gnss',
-        label: 'Raw GNSS',
-        kind: 'raw_gnss',
-        lat: rawSourcesMap.GNSS_GPS.lat,
-        lng: rawSourcesMap.GNSS_GPS.lng,
-        accuracyM: rawSourcesMap.GNSS_GPS.accuracyM,
-        color: '#22c55e',
-      })
-    }
-    if (rawSourcesMap.FUSED) {
-      pins.push({
-        id: 'raw-fused',
-        label: 'Raw Fused',
-        kind: 'raw_fused',
-        lat: rawSourcesMap.FUSED.lat,
-        lng: rawSourcesMap.FUSED.lng,
-        accuracyM: rawSourcesMap.FUSED.accuracyM,
-        color: '#38bdf8',
-      })
-    }
-    if (rawSourcesMap.NETWORK) {
-      pins.push({
-        id: 'raw-network',
-        label: 'Raw Network',
-        kind: 'raw_network',
-        lat: rawSourcesMap.NETWORK.lat,
-        lng: rawSourcesMap.NETWORK.lng,
-        accuracyM: rawSourcesMap.NETWORK.accuracyM,
-        color: '#ef4444',
-      })
-    }
-    if (rawSourcesMap.BROWSER) {
-      pins.push({
-        id: 'raw-browser',
-        label: 'Raw Browser',
-        kind: 'raw_browser',
-        lat: rawSourcesMap.BROWSER.lat,
-        lng: rawSourcesMap.BROWSER.lng,
-        accuracyM: rawSourcesMap.BROWSER.accuracyM,
-        color: '#eab308',
-      })
-    }
-    if (selfFix) {
-      pins.push({
-        id: 'filtered',
-        label: 'Filtered',
-        kind: 'filtered',
-        lat: selfFix.lat,
-        lng: selfFix.lng,
-        accuracyM: selfFix.accuracyM,
-        color: '#a855f7',
-      })
-    }
-    if (livePdrFix) {
-      pins.push({
-        id: 'pdr',
-        label: 'PDR Est',
-        kind: 'pdr',
-        lat: livePdrFix.lat,
-        lng: livePdrFix.lng,
-        accuracyM: livePdrFix.accuracyM,
-        color: '#f97316',
-      })
-    }
-    return pins
-  }, [showDiagOverlay, rawSourcesMap, selfFix, livePdrFix])
-  const serverSelfCoord = useMemo(() => {
-    const me = match.players.find(p => p.userId === currentUserId)
-    if (!me) return null
-    return {
-      lat: me.lat,
-      lng: me.lng,
-      accuracyM: me.accuracyM,
-      source: me.source ?? null,
-      quality: me.quality ?? null,
-      updatedAt: me.positionUpdatedAt,
-    }
-  }, [match.players, currentUserId])
   const envStatus = visualSelfFix
     ? classifyPlayerEnvironment({
         accuracyM: visualSelfFix.accuracyM,

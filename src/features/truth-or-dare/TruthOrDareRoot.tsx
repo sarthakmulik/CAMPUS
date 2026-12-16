@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useAuth } from '../../lib/auth'
+import { onAppPause, onAppResume } from '../../platform/lifecycle'
 import { setGameBackGuard } from '../../platform/nativeNavigation'
 import { gameHaptic } from '../../platform/haptics'
 import {
@@ -384,8 +385,24 @@ export default function TruthOrDareRoot({
   useEffect(() => {
     if (!onlineSnapshot || onlineSnapshot.status !== 'playing') return
     setNowTick(Date.now())
-    const id = window.setInterval(() => setNowTick(Date.now()), 250)
-    return () => window.clearInterval(id)
+    let id: number | null = window.setInterval(() => setNowTick(Date.now()), 250)
+    const unsubPause = onAppPause(() => {
+      if (id !== null) {
+        window.clearInterval(id)
+        id = null
+      }
+    })
+    const unsubResume = onAppResume(() => {
+      setNowTick(Date.now())
+      if (id === null) {
+        id = window.setInterval(() => setNowTick(Date.now()), 250)
+      }
+    })
+    return () => {
+      unsubPause()
+      unsubResume()
+      if (id !== null) window.clearInterval(id)
+    }
   }, [onlineSnapshot?.id, onlineSnapshot?.status])
 
   const loadInvitePreview = useCallback(

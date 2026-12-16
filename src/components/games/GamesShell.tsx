@@ -19,6 +19,8 @@ import {
 } from '../../lib/games/registry'
 import { clearActiveGameSession } from '../../lib/games/sessionStore'
 import type { TdLaunchIntent } from '../../features/truth-or-dare/api/tdOnlineTypes'
+import type { SkLaunchIntent } from '../../features/skribbl/types'
+import type { ImpLaunchIntent } from '../../features/imposter/types'
 import type {
   GameArena,
   GameLeaderboardScope,
@@ -37,6 +39,8 @@ import '../../styles.games.css'
 
 const TacticalMap3D = lazyWithRetry(() => import('./TacticalMap3D'))
 const TruthOrDareRoot = lazyWithRetry(() => import('../../features/truth-or-dare/TruthOrDareRoot'))
+const SkribblRoot = lazyWithRetry(() => import('../../features/skribbl/SkribblRoot'))
+const ImposterRoot = lazyWithRetry(() => import('../../features/imposter/ImposterRoot'))
 
 const LOCAL_TRUTH_OR_DARE_ENTRY: NonNullable<GamesHomeSummary['catalog']>[number] = {
   key: 'truth_or_dare',
@@ -52,6 +56,34 @@ const LOCAL_TRUTH_OR_DARE_ENTRY: NonNullable<GamesHomeSummary['catalog']>[number
   config: { mode: 'pass_play' },
 }
 
+const LOCAL_SKRIBBL_ENTRY: NonNullable<GamesHomeSummary['catalog']>[number] = {
+  key: 'skribbl',
+  title: 'Skribbl Campus',
+  tagline: 'Draw fast. Guess faster. Live campus sketching.',
+  description: '2–12 player real-time drawing and guessing game powered by PixiJS with public matchmaking, friend rooms & practice.',
+  category: 'party',
+  minPlayers: 2,
+  maxPlayers: 12,
+  supportsGps: false,
+  supports3d: false,
+  status: 'live',
+  config: { onlineEnabled: true, supportsPractice: true },
+}
+
+const LOCAL_IMPOSTER_ENTRY: NonNullable<GamesHomeSummary['catalog']>[number] = {
+  key: 'imposter',
+  title: 'Imposter: Campus',
+  tagline: 'Give clever clues, catch contradictions, and unmask the hidden Imposter.',
+  description: '4–10 player server-authoritative social deduction game with Classic, Campus Chaos, and Quick Match tables.',
+  category: 'party',
+  minPlayers: 4,
+  maxPlayers: 10,
+  supportsGps: false,
+  supports3d: false,
+  status: 'live',
+  config: { onlineEnabled: true },
+}
+
 type Identity = { id: string; name: string; username: string; initials: string; avatarUrl?: string | null }
 
 type Props = {
@@ -65,7 +97,12 @@ type Props = {
   onRoomCodeConsumed?: () => void
   pendingTdLaunch?: TdLaunchIntent | null
   onConsumeTdLaunch?: () => void
+  pendingSkLaunch?: SkLaunchIntent | null
+  onConsumeSkLaunch?: () => void
+  pendingImpLaunch?: ImpLaunchIntent | null
+  onConsumeImpLaunch?: () => void
   onSharePost?: (body: string) => boolean
+  onFullscreenChange?: (active: boolean) => void
 }
 
 type GamesTab = 'home' | 'arenas' | 'leaderboards' | 'profile'
@@ -97,11 +134,25 @@ export default function GamesShell({
   onRoomCodeConsumed,
   pendingTdLaunch,
   onConsumeTdLaunch,
+  pendingSkLaunch,
+  onConsumeSkLaunch,
+  pendingImpLaunch,
+  onConsumeImpLaunch,
   onSharePost,
+  onFullscreenChange,
 }: Props) {
   const [tab, setTab] = useState<GamesTab>('home')
   /** Level 1 ('null') shows the multi-game CAMPUS GAMES Hub; Level 2 ('manhunt') opens that game's dedicated view. */
   const [selectedGameKey, setSelectedGameKey] = useState<string | null>(null)
+  const [impFullscreen, setImpFullscreen] = useState(false)
+
+  useEffect(() => {
+    const active = selectedGameKey === 'imposter' && tab === 'home' && impFullscreen
+    onFullscreenChange?.(active)
+    return () => {
+      onFullscreenChange?.(false)
+    }
+  }, [selectedGameKey, tab, impFullscreen, onFullscreenChange])
 
   const [summary, setSummary] = useState<GamesHomeSummary | null>(null)
   const [loading, setLoading] = useState(true)
@@ -315,6 +366,89 @@ export default function GamesShell({
     setTab('home')
   }, [pendingTdLaunch, configured, isMember, identity])
 
+  useEffect(() => {
+    if (!pendingSkLaunch || !configured || !isMember || !identity) return
+    setSelectedGameKey('skribbl')
+    setTab('home')
+  }, [pendingSkLaunch, configured, isMember, identity])
+
+  useEffect(() => {
+    if (!pendingImpLaunch || !configured || !isMember || !identity) return
+    setSelectedGameKey('imposter')
+    setTab('home')
+  }, [pendingImpLaunch, configured, isMember, identity])
+
+  if (selectedGameKey === 'imposter' && tab === 'home') {
+    const impCatalogEntry = summary?.catalog?.find(g => g.key === 'imposter')
+    const impOnlineEnabled = Boolean(
+      configured &&
+        isMember &&
+        identity &&
+        (impCatalogEntry?.config?.onlineEnabled ?? true),
+    )
+    return (
+      <div
+        className={`games-page games-page-imposter ${impFullscreen ? 'is-fullscreen' : ''}`}
+        data-no-page-swipe="true"
+      >
+        <Suspense
+          fallback={
+            <div className="games-stack" aria-busy="true">
+              <div className="games-skel games-skel-hero" />
+            </div>
+          }
+        >
+          <ImposterRoot
+            hostIdentity={identity}
+            onlineEnabled={impOnlineEnabled}
+            pendingLaunch={pendingImpLaunch}
+            onConsumeLaunch={onConsumeImpLaunch}
+            notify={notify}
+            onSharePost={onSharePost}
+            onRefreshHubStats={() => void loadHome()}
+            onFullscreenChange={setImpFullscreen}
+            onExitToHub={() => {
+              setImpFullscreen(false)
+              setSelectedGameKey(null)
+            }}
+          />
+        </Suspense>
+      </div>
+    )
+  }
+
+  if (selectedGameKey === 'skribbl' && tab === 'home') {
+    const skCatalogEntry = summary?.catalog?.find(g => g.key === 'skribbl')
+    const skOnlineEnabled = Boolean(
+      configured &&
+        isMember &&
+        identity &&
+        (skCatalogEntry?.config?.onlineEnabled ?? true),
+    )
+    return (
+      <div className="games-page games-page-skribbl" data-no-page-swipe="true">
+        <Suspense
+          fallback={
+            <div className="games-stack" aria-busy="true">
+              <div className="games-skel games-skel-hero" />
+            </div>
+          }
+        >
+          <SkribblRoot
+            hostIdentity={identity}
+            onlineEnabled={skOnlineEnabled}
+            pendingLaunch={pendingSkLaunch}
+            onConsumeLaunch={onConsumeSkLaunch}
+            notify={notify}
+            onSharePost={onSharePost}
+            onRefreshHubStats={() => void loadHome()}
+            onExitToHub={() => setSelectedGameKey(null)}
+          />
+        </Suspense>
+      </div>
+    )
+  }
+
   if (selectedGameKey === 'truth_or_dare' && tab === 'home') {
     const tdCatalogOnlineEnabled = Boolean(
       configured &&
@@ -352,16 +486,28 @@ export default function GamesShell({
           <Gamepad2 size={26} />
           <h2>CAMPUS Games</h2>
           <p>CAMPUS is offline right now — reconnect for 3D GPS maps, or launch offline Pass &amp; Play below.</p>
-          <button
-            type="button"
-            className="games-cta-primary"
-            onClick={() => {
-              setSelectedGameKey('truth_or_dare')
-              setTab('home')
-            }}
-          >
-            <Play size={15} /> Play Truth or Dare (Offline)
-          </button>
+          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', justifyContent: 'center' }}>
+            <button
+              type="button"
+              className="games-cta-primary"
+              onClick={() => {
+                setSelectedGameKey('skribbl')
+                setTab('home')
+              }}
+            >
+              <Play size={15} /> Practice Skribbl Offline
+            </button>
+            <button
+              type="button"
+              className="games-cta-secondary"
+              onClick={() => {
+                setSelectedGameKey('truth_or_dare')
+                setTab('home')
+              }}
+            >
+              <Play size={15} /> Play Truth or Dare (Offline)
+            </button>
+          </div>
         </div>
       </div>
     )
@@ -388,7 +534,7 @@ export default function GamesShell({
 
   const featured = summary?.catalog.find(g => g.key === 'manhunt') ?? summary?.catalog[0] ?? null
   const rawCatalog = summary?.catalog ?? []
-  const catalogGames = rawCatalog.some(g => g.key === 'truth_or_dare')
+  const withTd = rawCatalog.some(g => g.key === 'truth_or_dare')
     ? rawCatalog
     : (() => {
         const idx = rawCatalog.findIndex(g => g.key === 'manhunt')
@@ -401,6 +547,12 @@ export default function GamesShell({
         }
         return [LOCAL_TRUTH_OR_DARE_ENTRY, ...rawCatalog]
       })()
+  const withSk = withTd.some(g => g.key === 'skribbl')
+    ? withTd
+    : [LOCAL_SKRIBBL_ENTRY, ...withTd]
+  const catalogGames = withSk.some(g => g.key === 'imposter')
+    ? withSk
+    : [LOCAL_IMPOSTER_ENTRY, ...withSk]
   const stats = summary?.stats
   const xpProg = xpProgressInLevel(stats?.xp ?? 0)
   const winRate = stats && stats.gamesPlayed > 0
@@ -416,13 +568,13 @@ export default function GamesShell({
   }
 
   const handleOpenGameCard = (gameKey: string, gameStatus: string) => {
-    if (gameKey === 'truth_or_dare') {
-      setSelectedGameKey('truth_or_dare')
+    if (gameKey === 'truth_or_dare' || gameKey === 'skribbl' || gameKey === 'imposter') {
+      setSelectedGameKey(gameKey)
       setTab('home')
       return
     }
     if (gameStatus !== 'live') {
-      notify('This game mode is coming soon — Real-World Manhunt & Truth or Dare are live now!')
+      notify('This game mode is coming soon — Imposter, Skribbl Campus, Real-World Manhunt & Truth or Dare are live now!')
       return
     }
     void ensureCompulsoryGps(() => {
@@ -1068,7 +1220,13 @@ export default function GamesShell({
                     <div className="games-catalog-foot">
                       <small>
                         {game.minPlayers}–{game.maxPlayers} players ·{' '}
-                        {game.supportsGps ? `GPS${game.supports3d ? ' + 3D Map' : ''}` : 'Pass & Play'}
+                        {game.supportsGps
+                          ? `GPS${game.supports3d ? ' + 3D Map' : ''}`
+                          : game.key === 'skribbl'
+                            ? 'Live Canvas'
+                            : game.key === 'imposter'
+                              ? 'Social Deduction'
+                              : 'Pass & Play'}
                       </small>
                       {isLive && <ChevronRight size={16} />}
                     </div>

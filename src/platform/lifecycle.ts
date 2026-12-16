@@ -34,6 +34,7 @@ function registerAppState(matchActive: boolean, callback: () => void): () => voi
 
 export function onAppResume(callback: () => void): () => void {
   if (isNativeApp) return registerAppState(true, callback)
+  if (typeof document === 'undefined') return () => {}
   const onVisible = () => { if (!document.hidden) callback() }
   document.addEventListener('visibilitychange', onVisible)
   return () => document.removeEventListener('visibilitychange', onVisible)
@@ -41,6 +42,7 @@ export function onAppResume(callback: () => void): () => void {
 
 export function onAppPause(callback: () => void): () => void {
   if (isNativeApp) return registerAppState(false, callback)
+  if (typeof document === 'undefined') return () => {}
   const onHidden = () => { if (document.hidden) callback() }
   document.addEventListener('visibilitychange', onHidden)
   return () => document.removeEventListener('visibilitychange', onHidden)

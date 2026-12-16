@@ -20,6 +20,7 @@ import CommentsSheet from './CommentsSheet'
 import CommunityChat from './CommunityChat'
 import ReportDialog, { type ReportTarget } from './ReportDialog'
 import ShareContentSheet, { type ShareTarget } from './chat/ShareContentSheet'
+import EditCommunityModal from './EditCommunityModal'
 import RichText from './RichText'
 
 type Identity = { id: string; name: string; username: string; initials: string }
@@ -139,14 +140,22 @@ export default function CommunityDetail({
       </div>
     )
   }
-  if (loadState === 'missing' || (detail && detail.privacy === 'hidden' && !detail.my_status)) {
+  if (
+    loadState === 'missing'
+    || (detail && (detail.my_status === 'banned' || (detail.privacy === 'hidden' && detail.my_status !== 'active')))
+  ) {
+    const isBanned = detail?.my_status === 'banned'
     return (
       <div className="community-detail">
-        <DetailTopBar onBack={onBack} title={detail?.name ?? 'Community'} privacy={detail?.privacy} />
+        <DetailTopBar onBack={onBack} title={isBanned ? 'Community' : (detail?.name ?? 'Community')} privacy={isBanned ? undefined : detail?.privacy} />
         <div className="empty-state">
           <EyeOff size={30}/>
           <b>You don't have access</b>
-          <span>This community is hidden. Only its members can see it — you need an invitation.</span>
+          <span>
+            {isBanned
+              ? 'Moderators removed you from this community.'
+              : 'This community is hidden. Only its members can see it — you need an invitation.'}
+          </span>
         </div>
       </div>
     )
@@ -333,7 +342,7 @@ function CommunityActions({ detail, identity, isOwner, notify, requireAuth, onCh
     }
   }
 
-  const communitySlugUrl = `${publicWebOrigin()}${window.location.pathname}#/communities/${detail.slug}`
+  const communitySlugUrl = cm.buildCommunityShareUrl(detail.slug, publicWebOrigin(), window.location.pathname)
 
   const copyLink = async () => {
     const failure = await db.copyToClipboard(communitySlugUrl)
@@ -514,6 +523,20 @@ function CommunityFeedPanel({ detail, identity, isModerator, notify, requireAuth
   const [reportTarget, setReportTarget] = useState<ReportTarget | null>(null)
   const inputRef = useRef<HTMLInputElement>(null)
   const allowPost = detail.my_status === 'active' && !detail.archived
+
+  // Create and deterministically revoke image preview object URLs across replace,
+  // composer clear, publish reset, and component unmount.
+  useEffect(() => {
+    if (!image) {
+      setImagePreview(null)
+      return
+    }
+    const previewUrl = URL.createObjectURL(image)
+    setImagePreview(previewUrl)
+    return () => {
+      URL.revokeObjectURL(previewUrl)
+    }
+  }, [image])
   const load = useCallback(async () => {
     setLoading(true)
     setError(null)
@@ -575,6 +598,10 @@ function CommunityFeedPanel({ detail, identity, isModerator, notify, requireAuth
       requireAuth('post in communities', 'Communities')
       return
     }
+    if (detail.archived) {
+      notify('This archived community is read-only.')
+      return
+    }
     const body = composerBody.trim()
     if (!editingPostId && !body && !image) { notify('Write something or add an image first.'); return }
     setPublishing(true)
@@ -607,7 +634,6 @@ function CommunityFeedPanel({ detail, identity, isModerator, notify, requireAuth
       })
       setComposerBody('')
       setImage(null)
-      setImagePreview(null)
       notify('Posted to the community.')
       void load()
     } catch (err) {
@@ -623,7 +649,6 @@ function CommunityFeedPanel({ detail, identity, isModerator, notify, requireAuth
     if (problem) { notify(problem); return }
     if (file.size > db.MAX_MEDIA_BYTES) { notify('That image is over 25 MB.'); return }
     setImage(file)
-    setImagePreview(URL.createObjectURL(file))
   }
 
   const deletePost = async (post: CampusPost) => {
@@ -685,7 +710,7 @@ function CommunityFeedPanel({ detail, identity, isModerator, notify, requireAuth
           {imagePreview && (
             <div className="composer-preview">
               <img src={imagePreview} alt=""/>
-              <button onClick={() => { setImage(null); setImagePreview(null) }} aria-label="Remove image"><X size={14}/></button>
+              <button onClick={() => setImage(null)} aria-label="Remove image"><X size={14}/></button>
             </div>
           )}
           <div className="composer-row">
@@ -814,6 +839,7 @@ function ResourcesPanel({ communityId, identity, isMember, isModerator, requireA
     try {
       const fresh = await cm.fetchCommunityResources(communityId)
       setRows(fresh)
+      void cm.retryPendingResourceCleanups()
       // hydrate which of these the member saved (0026; no-op before migration)
       void bk.hydrateResourceSaves(fresh.map(r => r.id)).catch(() => undefined)
     } catch (err) {
@@ -864,15 +890,23 @@ function ResourcesPanel({ communityId, identity, isMember, isModerator, requireA
     setBusy(true)
     setError(null)
     try {
-      let upload: { path: string; name: string; size: number; mime: string } | null = null
-      if (file) upload = await cm.uploadResourceFile(communityId, identity.id, file)
-      await cm.addCommunityResource({
-        clubId: communityId,
-        title: trimmedTitle,
-        description: description.trim(),
-        linkUrl: upload ? '' : linkUrl.trim(),
-        upload,
-      })
+      if (file) {
+        await cm.shareCommunityFileResource({
+          clubId: communityId,
+          uploaderId: identity.id,
+          title: trimmedTitle,
+          description: description.trim(),
+          file,
+        })
+      } else {
+        await cm.addCommunityResource({
+          clubId: communityId,
+          title: trimmedTitle,
+          description: description.trim(),
+          linkUrl: linkUrl.trim(),
+          upload: null,
+        })
+      }
       setTitle(''); setDescription(''); setLinkUrl(''); setFile(null); setAddOpen(false)
       notify('Resource shared with the community.')
       void load()
@@ -902,9 +936,9 @@ function ResourcesPanel({ communityId, identity, isMember, isModerator, requireA
   const remove = async (row: cm.ResourceRow) => {
     if (!window.confirm(`Remove "${row.title}"? ${row.file_name ? 'The uploaded file is deleted too.' : ''}`)) return
     try {
-      await cm.deleteCommunityResource(row)
+      const result = await cm.deleteCommunityResource(row, communityId)
       setRows(current => current.filter(r => r.id !== row.id))
-      notify('Resource removed.')
+      notify(result.storageCleanupPending ? 'Resource removed — file cleanup queued.' : 'Resource removed.')
     } catch (err) {
       notify(friendlyMessage(err))
     }
@@ -1435,6 +1469,12 @@ function AboutPanel({ detail, identity, isModerator, isOwner, notify, onChanged 
 }) {
   const [reports, setReports] = useState<cm.CommunityReportRow[] | null>(null)
   const [reportsOpen, setReportsOpen] = useState(false)
+  const [editOpen, setEditOpen] = useState(false)
+  const canManageEdit = cm.canOpenCommunityEditor(detail) && Boolean(identity)
+
+  useEffect(() => {
+    if (!canManageEdit && editOpen) setEditOpen(false)
+  }, [canManageEdit, editOpen])
 
   const loadReports = useCallback(async () => {
     if (!isModerator) return
@@ -1474,6 +1514,20 @@ function AboutPanel({ detail, identity, isModerator, isOwner, notify, onChanged 
           : 'No rules yet — the community-wide CAMPUS guidelines still apply, and platform safety always outranks community preferences.'}
       </div>
 
+      {canManageEdit && identity && (
+        <div className="about-block">
+          <h4>Manage Community</h4>
+          <p>
+            {isOwner
+              ? 'Update this community’s name, icon, cover image, category, description, rules, or privacy.'
+              : 'Update this community’s description and member guidelines.'}
+          </p>
+          <button className="primary-button" onClick={() => setEditOpen(true)}>
+            <Pencil size={14}/> Edit Community
+          </button>
+        </div>
+      )}
+
       {isModeratorGuard && (
         <div className="about-block">
           <h4>Moderation</h4>
@@ -1486,7 +1540,7 @@ function AboutPanel({ detail, identity, isModerator, isOwner, notify, onChanged 
                 <li key={report.id}>
                   <b>{report.reason}</b>
                   {report.details && <p>{report.details}</p>}
-                  <span>by {report.reporter_name ?? 'a member'} · <span className="capitalize">{report.status}</span> · {relativeTime(report.created_at)}</span>
+                  <span>Anonymous report · <span className="capitalize">{report.status}</span> · {relativeTime(report.created_at)}</span>
                 </li>
               ))}
             </ul>
@@ -1497,6 +1551,19 @@ function AboutPanel({ detail, identity, isModerator, isOwner, notify, onChanged 
       <p className="about-footnote">
         One honest limitation: threaded "Discussion" posts are served by the community feed for now — this page's feed covers text, images, comments, reactions and pinned announcements.
       </p>
+
+      {editOpen && canManageEdit && identity && (
+        <EditCommunityModal
+          detail={detail}
+          identity={identity}
+          notify={notify}
+          onClose={() => setEditOpen(false)}
+          onSaved={() => {
+            setEditOpen(false)
+            onChanged()
+          }}
+        />
+      )}
     </section>
   )
 }

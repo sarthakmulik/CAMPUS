@@ -5,7 +5,7 @@ import {
 } from 'lucide-react'
 import { useAuth } from '../lib/auth'
 import * as db from '../lib/db'
-import { supabase } from '../lib/supabase'
+import * as cm from '../lib/communities'
 
 type StepKey = 'name' | 'username' | 'college' | 'academics' | 'profile' | 'welcome'
 
@@ -103,25 +103,33 @@ export default function OnboardingWizard() {
   const [avatarError, setAvatarError] = useState<string | null>(null)
   const [bio, setBio] = useState(() => profile?.bio ?? '')
   const [interests, setInterests] = useState<string[]>([])
-  const [selectedClubs, setSelectedClubs] = useState<string[]>([])
+  const [clubMemberships, setClubMemberships] = useState<Record<string, cm.OnboardingClubMembership>>({})
+  const [membershipsLoading, setMembershipsLoading] = useState(false)
+  const [busyClubs, setBusyClubs] = useState<Record<string, boolean>>({})
+  const [clubActionError, setClubActionError] = useState<string | null>(null)
+  const membershipControllerRef = useRef(
+    cm.createOnboardingMembershipController({
+      joinCommunity: cm.joinCommunity,
+      leaveCommunity: cm.leaveCommunity,
+      cancelJoinRequest: cm.cancelJoinRequest,
+    }),
+  )
   const fileInput = useRef<HTMLInputElement | null>(null)
 
-  // Load saved interests and club memberships once for the current account.
+  // Load saved interests and club memberships via RPC once for the current account.
   useEffect(() => {
     if (!user) return
     let cancelled = false
     void db.loadInterests(user.id).then(rows => { if (!cancelled) setInterests(rows) })
-    if (supabase) {
-      void supabase
-        .from('club_members')
-        .select('club_id')
-        .eq('user_id', user.id)
-        .then(({ data }) => {
-          if (!cancelled && data) {
-            setSelectedClubs(data.map((r: { club_id: string }) => r.club_id))
-          }
-        })
-    }
+    setMembershipsLoading(true)
+    void cm.fetchMyCommunityMemberships()
+      .then(map => {
+        if (!cancelled) setClubMemberships(map)
+      })
+      .catch(() => { /* keep initial empty map if offline/unauthenticated */ })
+      .finally(() => {
+        if (!cancelled) setMembershipsLoading(false)
+      })
     return () => { cancelled = true }
   }, [user])
 
@@ -456,18 +464,33 @@ export default function OnboardingWizard() {
 
   const toggleClub = async (clubId: string) => {
     if (!user) return
-    const joining = !selectedClubs.includes(clubId)
-    setSelectedClubs(current => (joining ? [...current, clubId] : current.filter(id => id !== clubId)))
+    if (membershipControllerRef.current.isInFlight(clubId)) return
+    setClubActionError(null)
+    setBusyClubs(current => ({ ...current, [clubId]: true }))
     try {
-      if (!supabase) throw new Error('CAMPUS is not connected.')
-      const query = joining
-        ? supabase.from('club_members').insert({ club_id: clubId, user_id: user.id })
-        : supabase.from('club_members').delete().eq('club_id', clubId).eq('user_id', user.id)
-      const { error } = await query
-      if (error) throw new Error(db.friendlyMessage(error))
+      const currentMembership = clubMemberships[clubId] ?? null
+      const outcome = await membershipControllerRef.current.toggleMembership(clubId, currentMembership)
+      if (outcome.skipped) return
+      setClubMemberships(current => {
+        const next = { ...current }
+        if (outcome.next) next[clubId] = outcome.next
+        else delete next[clubId]
+        return next
+      })
+      if (outcome.action === 'requested') {
+        notify('Request sent — a moderator will review it.')
+      }
     } catch (clubError) {
-      setSelectedClubs(current => (joining ? current.filter(id => id !== clubId) : [...current, clubId]))
-      notify(db.friendlyMessage(clubError))
+      const msg = db.friendlyMessage(clubError)
+      setClubActionError(msg)
+      notify(msg)
+    } finally {
+      setBusyClubs(current => {
+        if (!current[clubId]) return current
+        const next = { ...current }
+        delete next[clubId]
+        return next
+      })
     }
   }
 
@@ -861,16 +884,28 @@ export default function OnboardingWizard() {
               {clubs.length > 0 ? (
                 <div className="chip-row">
                   {clubs.map(club => {
-                    const active = selectedClubs.includes(club.id)
+                    const membership = clubMemberships[club.id]
+                    const active = membership?.status === 'active'
+                    const pending = membership?.status === 'pending'
+                    const isOwner = active && cm.isCommunityOwnerRole(membership.role)
+                    const clubBusy = Boolean(busyClubs[club.id])
                     return (
                       <button
                         key={club.id}
                         type="button"
-                        className={`chip ${active ? 'active' : ''}`}
-                        aria-pressed={active}
+                        className={`chip ${active || pending ? 'active' : ''}`}
+                        aria-pressed={active || pending}
+                        disabled={membershipsLoading || clubBusy || isOwner}
+                        title={
+                          isOwner
+                            ? 'You are the owner of this community.'
+                            : pending
+                              ? 'Pending moderator approval — click to cancel request'
+                              : undefined
+                        }
                         onClick={() => void toggleClub(club.id)}
                       >
-                        <Users size={13} /> {club.name}
+                        <Users size={13} /> {club.name}{pending ? ' (Requested)' : ''}
                       </button>
                     )
                   })}
@@ -878,6 +913,7 @@ export default function OnboardingWizard() {
               ) : (
                 <p className="field-hint">No clubs are published on CAMPUS yet. You can join clubs any time from the Clubs page.</p>
               )}
+              {clubActionError && <p className="form-error" role="alert">{clubActionError}</p>}
             </fieldset>
           </section>
         )}

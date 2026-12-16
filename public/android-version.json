@@ -1,22 +1,22 @@
 {
-  "versionCode": 44,
-  "versionName": "1.0.43",
+  "versionCode": 45,
+  "versionName": "1.0.44",
   "minSupportedVersionCode": 33,
   "apkUrl": "https://github.com/sarthakmulik/CAMPUS/releases/latest/download/CAMPUS.apk",
-  "sha256": "ef42ddd71190fb228bc9342db36f09c7b7c10c5f602e17522d640a0376a1d477",
-  "sizeBytes": 10318957,
+  "sha256": "50ad1d591b2f7c60a4d43a0e09f9ed1d8f2a8b0af11d8807f4e25953dd94e48d",
+  "sizeBytes": 10669462,
   "ota": {
-    "bundleCode": 44,
-    "bundleVersion": "1.0.43",
+    "bundleCode": 45,
+    "bundleVersion": "1.0.44",
     "minNativeVersionCode": 41,
     "url": "https://github.com/sarthakmulik/CAMPUS/releases/latest/download/campus-web-bundle.zip",
-    "sha256": "eef1c6a86eab2ac963a82dcb064067c84ee995f213891723102077fb833093c5",
-    "sizeBytes": 3159078
+    "sha256": "3cc5098c99f1f5664c1f7c14eba2e68d3022d12132dcbb2bd1748c45e3500d98",
+    "sizeBytes": 2002996
   },
-  "publishedAt": "2026-12-13T17:35:00.000Z",
+  "publishedAt": "2026-12-16T22:50:03.438Z",
   "notes": [
-    "Fixed Settings & activity sticky header overlap and card clipping while scrolling on mobile",
-    "Anchored desktop Settings header cleanly beneath the top header bar",
-    "Includes college lock isolation, one-time academic setup & automatic Indian semester progression"
+    "Communities customization, hardening & onboarding RPC membership security",
+    "Campus Games update featuring Skribbl Campus and Imposter: Campus Edition",
+    "Profile, Settings & Chats physics polish and Android stability improvements"
   ]
 }

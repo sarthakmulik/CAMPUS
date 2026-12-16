@@ -1,7 +1,5 @@
 import { Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import { lazyWithRetry } from '../../lib/lazyWithRetry'
-import { Capacitor } from '@capacitor/core'
-import { App } from '@capacitor/app'
 import {
   ArrowLeft, Check, CheckCircle2, Copy, Crown, Globe, LocateFixed, Lock, LogOut, MapPin,
   Play, Radio, Settings2, Share2, ShieldAlert, ShieldCheck, UserPlus, Users, X,
@@ -15,6 +13,7 @@ import {
   type GpsPermissionState,
 } from '../../lib/games/geolocation'
 import { clearActiveGameSession, saveActiveGameSession } from '../../lib/games/sessionStore'
+import { onAppPause, onAppResume } from '../../platform/lifecycle'
 import { setGameBackGuard } from '../../platform/nativeNavigation'
 import type {
   GameInvitableFriend,
@@ -71,7 +70,10 @@ export default function GameLobby({
   const [confirmLeave, setConfirmLeave] = useState(false)
   const [confirmKickId, setConfirmKickId] = useState<string | null>(null)
   const actionLockRef = useRef(false)
+  const mountedRef = useRef(true)
   const pullDebounceRef = useRef<number | null>(null)
+  const confirmKickTimerRef = useRef<number | null>(null)
+  const confirmLeaveTimerRef = useRef<number | null>(null)
   const liveStatusRef = useRef<string>('CONNECTING')
   liveStatusRef.current = liveStatus
   const onRoomUpdatedRef = useRef(onRoomUpdated)
@@ -82,15 +84,29 @@ export default function GameLobby({
   onBackHomeRef.current = onBackHome
 
   useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      if (confirmKickTimerRef.current !== null) window.clearTimeout(confirmKickTimerRef.current)
+      if (confirmLeaveTimerRef.current !== null) window.clearTimeout(confirmLeaveTimerRef.current)
+    }
+  }, [])
+
+  useEffect(() => {
     setSafetyChecked(me?.safetyAccepted ?? false)
   }, [me?.safetyAccepted])
 
   const auditGps = useCallback(() => {
     void checkGpsPermission().then(st => {
+      if (!mountedRef.current) return
       setGpsStatus(st)
       if (st === 'granted') {
         void getCurrentGpsFix(8000)
-          .then(fix => setSelfPreviewFix({ lat: fix.lat, lng: fix.lng, accuracyM: fix.accuracyM }))
+          .then(fix => {
+            if (mountedRef.current) {
+              setSelfPreviewFix({ lat: fix.lat, lng: fix.lng, accuracyM: fix.accuracyM })
+            }
+          })
           .catch(() => undefined)
       }
     })
@@ -172,29 +188,43 @@ export default function GameLobby({
     )
     // Snappy fallback lobby sync guarantees players joining/leaving always show automatically
     let tick = 0
-    const syncTimer = window.setInterval(() => {
-      tick += 1
-      if (liveStatusRef.current === 'SUBSCRIBED' && tick % 2 === 1) return
-      void refreshRoom()
-    }, 3000)
+    let syncTimer: number | null = null
+    const startSyncTimer = () => {
+      if (syncTimer !== null) return
+      syncTimer = window.setInterval(() => {
+        tick += 1
+        if (liveStatusRef.current === 'SUBSCRIBED' && tick % 2 === 1) return
+        void refreshRoom()
+      }, 3000)
+    }
+    const stopSyncTimer = () => {
+      if (syncTimer !== null) {
+        window.clearInterval(syncTimer)
+        syncTimer = null
+      }
+    }
+    startSyncTimer()
+
     const onOnline = () => {
       auditGps()
       void refreshRoom()
     }
     window.addEventListener('online', onOnline)
-    const appSub = Capacitor.isNativePlatform()
-      ? App.addListener('appStateChange', ({ isActive }) => {
-          if (!isActive) return
-          auditGps()
-          void refreshRoom()
-        })
-      : null
+    const unsubPause = onAppPause(() => {
+      stopSyncTimer()
+    })
+    const unsubResume = onAppResume(() => {
+      startSyncTimer()
+      auditGps()
+      void refreshRoom()
+    })
     return () => {
       unsub()
       if (pullDebounceRef.current !== null) window.clearTimeout(pullDebounceRef.current)
-      window.clearInterval(syncTimer)
+      stopSyncTimer()
       window.removeEventListener('online', onOnline)
-      if (appSub) void appSub.then(h => h.remove())
+      unsubPause()
+      unsubResume()
     }
   }, [room.id, refreshRoom, auditGps])
 
@@ -644,7 +674,11 @@ export default function GameLobby({
                       disabled={busyAction === member.userId}
                       onClick={() => {
                         setConfirmKickId(member.userId)
-                        window.setTimeout(() => setConfirmKickId(c => (c === member.userId ? null : c)), 3500)
+                        if (confirmKickTimerRef.current !== null) window.clearTimeout(confirmKickTimerRef.current)
+                        confirmKickTimerRef.current = window.setTimeout(() => {
+                          confirmKickTimerRef.current = null
+                          setConfirmKickId(c => (c === member.userId ? null : c))
+                        }, 3500)
                       }}
                     >
                       <X size={14} />
@@ -730,7 +764,11 @@ export default function GameLobby({
               disabled={busyAction === 'leave'}
               onClick={() => {
                 setConfirmLeave(true)
-                window.setTimeout(() => setConfirmLeave(false), 4000)
+                if (confirmLeaveTimerRef.current !== null) window.clearTimeout(confirmLeaveTimerRef.current)
+                confirmLeaveTimerRef.current = window.setTimeout(() => {
+                  confirmLeaveTimerRef.current = null
+                  setConfirmLeave(false)
+                }, 4000)
               }}
             >
               <LogOut size={14} /> {isHost ? 'Close Room' : 'Leave'}

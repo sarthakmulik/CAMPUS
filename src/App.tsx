@@ -31,6 +31,10 @@ import * as navHistory from './lib/navHistory'
 import { subscribeActiveGameSession, type ActiveGameSession } from './lib/games/sessionStore'
 import { parseTdHashLaunch, readPendingTdLaunch, savePendingTdLaunch } from './features/truth-or-dare/api/tdLaunchStorage'
 import type { TdLaunchIntent } from './features/truth-or-dare/api/tdOnlineTypes'
+import { parseSkHashLaunch, readPendingSkLaunch, savePendingSkLaunch } from './features/skribbl/api/skLaunchStorage'
+import type { SkLaunchIntent } from './features/skribbl/types'
+import { parseImpHashLaunch, readPendingImpLaunch, savePendingImpLaunch } from './features/imposter/api/impLaunchStorage'
+import type { ImpLaunchIntent } from './features/imposter/types'
 import * as db from './lib/db'
 import { uploadPostMedia, type StorageProvider } from './services/mediaUploadService'
 import WelcomeScreen from './components/WelcomeScreen'
@@ -313,6 +317,10 @@ function CAMPUSApp() {
   const { user, profile, status, configured, colleges, requireAuth, notify, gateInfo, closeGate, profileError, reloadProfile, caps, patchProfile } = auth
 
   const [activeNav, setActiveNav] = useState('Home')
+  const [gameFullscreen, setGameFullscreen] = useState(false)
+  useEffect(() => {
+    if (activeNav !== 'Campus Games' && gameFullscreen) setGameFullscreen(false)
+  }, [activeNav, gameFullscreen])
 
   /* ---- history-aware view (see src/lib/navHistory.ts) --------------------- */
   /** a direct/group conversation occupies the mobile thread screen */
@@ -520,6 +528,8 @@ function CAMPUSApp() {
   const [openListingSlug, setOpenListingSlug] = useState<string | null>(null)
   const [pendingGameCode, setPendingGameCode] = useState<string | null>(null)
   const [pendingTdLaunch, setPendingTdLaunch] = useState<TdLaunchIntent | null>(() => readPendingTdLaunch())
+  const [pendingSkLaunch, setPendingSkLaunch] = useState<SkLaunchIntent | null>(() => readPendingSkLaunch())
+  const [pendingImpLaunch, setPendingImpLaunch] = useState<ImpLaunchIntent | null>(() => readPendingImpLaunch())
   const [activeGameSession, setActiveGameSession] = useState<ActiveGameSession | null>(null)
   useEffect(
     () =>
@@ -544,13 +554,15 @@ function CAMPUSApp() {
   )
   const handleConsumeGameCode = useCallback(() => setPendingGameCode(null), [])
   const handleConsumeTdLaunch = useCallback(() => setPendingTdLaunch(null), [])
+  const handleConsumeSkLaunch = useCallback(() => setPendingSkLaunch(null), [])
+  const handleConsumeImpLaunch = useCallback(() => setPendingImpLaunch(null), [])
 
   useEffect(() => {
-    if (status === 'member' && pendingTdLaunch) {
+    if (status === 'member' && (pendingTdLaunch || pendingSkLaunch || pendingImpLaunch)) {
       setExplored(true)
       setActiveNav('Campus Games')
     }
-  }, [status, pendingTdLaunch])
+  }, [status, pendingTdLaunch, pendingSkLaunch, pendingImpLaunch])
   const [chatDraft, setChatDraft] = useState<string | null>(null)
   const [clubs, setClubs] = useState<db.Club[]>([])
   const openCommunityIdRef = useRef<string | null>(null)
@@ -1076,13 +1088,23 @@ function CAMPUSApp() {
     return () => { cancelled = true }
   }, [status, user])
 
-  // Clubs for search results (and later the Clubs page).
+  // Clubs for search results and Popular Communities sidebar (refreshed on edits without reload).
   useEffect(() => {
     let cancelled = false
-    void db.loadClubs()
-      .then(rows => { if (!cancelled && rows.length) setClubs(rows) })
-      .catch(() => {})
-    return () => { cancelled = true }
+    const syncClubs = () => {
+      void db.loadClubs()
+        .then(rows => { if (!cancelled && rows.length) setClubs(rows) })
+        .catch(() => {})
+    }
+    syncClubs()
+    const unsubscribe = cm.onCommunityMutated(change => {
+      setClubs(prev => cm.patchClubDirectoryRow(prev, change))
+      syncClubs()
+    })
+    return () => {
+      cancelled = true
+      unsubscribe()
+    }
   }, [])
 
   // Deep link protection: a signed-out visitor opening ?view=Chats sees the
@@ -1889,9 +1911,17 @@ function CAMPUSApp() {
         setExplored(true)
         if (window.location.hash.startsWith('#game/')) {
           const tdIntent = parseTdHashLaunch(window.location.hash)
+          const skIntent = parseSkHashLaunch(window.location.hash)
+          const impIntent = parseImpHashLaunch(window.location.hash)
           if (tdIntent) {
             savePendingTdLaunch(tdIntent)
             setPendingTdLaunch(tdIntent)
+          } else if (skIntent) {
+            savePendingSkLaunch(skIntent)
+            setPendingSkLaunch(skIntent)
+          } else if (impIntent) {
+            savePendingImpLaunch(impIntent)
+            setPendingImpLaunch(impIntent)
           } else {
             const code = window.location.hash.slice('#game/'.length).trim()
             if (code) setPendingGameCode(code)
@@ -1941,6 +1971,10 @@ function CAMPUSApp() {
       const communityMatch = /#c\/([a-z0-9-]+)$/i.exec(window.location.hash)
       if (communityMatch) {
         const slug = communityMatch[1].toLowerCase()
+        // Wait for initial session restoration so authenticated users opening a
+        // hidden community on fresh launch do not query as anon first and lock
+        // handledCommunitySlug on a false negative.
+        if (status === 'loading') return
         if (handledCommunitySlug !== slug) {
           handledCommunitySlug = slug
           markWelcomeSeen()
@@ -1952,7 +1986,10 @@ function CAMPUSApp() {
               setOpenCommunityId(id)
               navHistory.preserveCurrentEntry()
             })
-            .catch(error => flash(db.friendlyMessage(error)))
+            .catch(error => {
+              handledCommunitySlug = null
+              flash(db.friendlyMessage(error))
+            })
         }
         return
       }
@@ -2627,14 +2664,14 @@ function CAMPUSApp() {
   const chromeClock = useRef({ lastTop: 0, accum: 0, hidden: false, filtersHidden: false, chatsNavHidden: false })
   const chromeRafRef = useRef<number | null>(null)
   const mobileQueryRef = useRef<MediaQueryList | null>(null)
-  const CHROME = { topZone: 56, hideAfter: 56, showAfter: 16, chatsHideAfter: 18, filtersTopZone: 14, filtersHideAfter: 14 }
+  const CHROME = { topZone: 24, hideAfter: 28, profileTopZone: 24, profileHideAfter: 28, showAfter: 14, chatsHideAfter: 18, filtersTopZone: 14, filtersHideAfter: 14 }
 
-  const updateChrome = (reset = false) => {
-    const scroller = mainRef.current
+  const applyChromeScroll = (scrollTop: number, scrollHeight: number, clientHeight: number, reset = false) => {
     const shell = shellRef.current
     const header = mobileHeaderRef.current
-    if (!scroller || !header) return
-    const top = scroller.scrollTop
+    if (!header) return
+    const top = Math.max(0, scrollTop)
+    const maxScroll = Math.max(0, scrollHeight - clientHeight)
     const isScrolled = top > 6
     if (header.classList.contains('scrolled') !== isScrolled) {
       header.classList.toggle('scrolled', isScrolled)
@@ -2659,26 +2696,34 @@ function CAMPUSApp() {
       return
     }
     const isChatsInbox = activeNavRef.current === 'Chats'
-    const shortChatsInbox = isChatsInbox && (scroller.scrollHeight - scroller.clientHeight < 28)
+    const isProfileNav = activeNavRef.current === 'Profile'
+    const shortChatsInbox = isChatsInbox && (maxScroll < 28)
+    const topZone = isProfileNav ? CHROME.profileTopZone : CHROME.topZone
+    const hideAfter = isProfileNav ? CHROME.profileHideAfter : CHROME.hideAfter
     const clock = chromeClock.current
     const delta = top - clock.lastTop
     clock.lastTop = top
 
     if (isChatsInbox) {
-      // Chats keeps the top bar, "Chats" heading, "New group", and search bar visible:
-      // scrolling down only tucks filter pills into the search bar and slides the bottom nav away.
-      clock.hidden = false
+      // Chats keeps "Chats" heading, "New group", and search bar visible while
+      // scrolling down smoothly slides away the top CAMPUS bar (.chrome-away),
+      // bottom nav (.chats-nav-away), and tucks filter pills (.chats-filters-away).
       if (shortChatsInbox || top <= CHROME.filtersTopZone) {
         clock.accum = 0
+        clock.hidden = false
         clock.filtersHidden = false
         clock.chatsNavHidden = false
       } else if (delta > 0.5) {
         clock.accum = clock.accum > 0 ? clock.accum + delta : delta
         if (clock.accum >= CHROME.filtersHideAfter) clock.filtersHidden = true
-        if (clock.accum >= CHROME.chatsHideAfter) clock.chatsNavHidden = true
+        if (clock.accum >= CHROME.chatsHideAfter) {
+          clock.chatsNavHidden = true
+          clock.hidden = true
+        }
       } else if (delta < -0.5) {
         clock.accum = clock.accum < 0 ? clock.accum + delta : delta
         if (clock.accum <= -CHROME.showAfter) {
+          clock.hidden = false
           clock.filtersHidden = false
           clock.chatsNavHidden = false
           clock.accum = 0
@@ -2687,12 +2732,12 @@ function CAMPUSApp() {
     } else {
       clock.filtersHidden = false
       clock.chatsNavHidden = false
-      if (top <= CHROME.topZone) {
+      if (maxScroll < 28 || top <= topZone) {
         clock.accum = 0
         clock.hidden = false
       } else if (delta > 0.5) {
         clock.accum = clock.accum > 0 ? clock.accum + delta : delta
-        if (clock.accum >= CHROME.hideAfter) { clock.hidden = true; clock.accum = 0 }
+        if (clock.accum >= hideAfter) { clock.hidden = true; clock.accum = 0 }
       } else if (delta < -0.5) {
         clock.accum = clock.accum < 0 ? clock.accum + delta : delta
         if (clock.accum <= -CHROME.showAfter) { clock.hidden = false; clock.accum = 0 }
@@ -2708,6 +2753,12 @@ function CAMPUSApp() {
     if (shell.classList.contains('chats-nav-away') !== clock.chatsNavHidden) {
       shell.classList.toggle('chats-nav-away', clock.chatsNavHidden)
     }
+  }
+
+  const updateChrome = (reset = false) => {
+    const scroller = mainRef.current
+    if (!scroller) return
+    applyChromeScroll(scroller.scrollTop, scroller.scrollHeight, scroller.clientHeight, reset)
   }
 
   // restore each page's scroll depth synchronously before paint (mobile only —
@@ -2949,7 +3000,25 @@ function CAMPUSApp() {
         updateChrome()
       })
     }
+    const onExternalChromeScroll = (event: Event) => {
+      const detail = (event as CustomEvent<{ scrollTop?: number; scrollHeight?: number; clientHeight?: number }>).detail
+      if (!detail || typeof detail.scrollTop !== 'number') return
+      applyChromeScroll(
+        detail.scrollTop,
+        detail.scrollHeight ?? detail.scrollTop,
+        detail.clientHeight ?? window.innerHeight,
+      )
+    }
+    const onExternalChromeReset = () => {
+      chromeClock.current = { lastTop: 0, accum: 0, hidden: false, filtersHidden: false, chatsNavHidden: false }
+      const shell = shellRef.current
+      if (shell) shell.classList.remove('chrome-away', 'chats-filters-away', 'chats-nav-away')
+      const header = mobileHeaderRef.current
+      if (header) header.classList.remove('scrolled')
+    }
     main.addEventListener('scroll', onScrollEdge, { passive: true })
+    window.addEventListener('campus:chrome-scroll', onExternalChromeScroll)
+    window.addEventListener('campus:chrome-reset', onExternalChromeReset)
     onScrollEdge()
     cleanupRef.current = () => {
       main.removeEventListener('touchstart', onSwipeStart)
@@ -2957,6 +3026,8 @@ function CAMPUSApp() {
       main.removeEventListener('touchend', finishOrCancel)
       main.removeEventListener('touchcancel', finishOrCancel)
       main.removeEventListener('scroll', onScrollEdge)
+      window.removeEventListener('campus:chrome-scroll', onExternalChromeScroll)
+      window.removeEventListener('campus:chrome-reset', onExternalChromeReset)
       if (chromeRafRef.current !== null) {
         window.cancelAnimationFrame(chromeRafRef.current)
         chromeRafRef.current = null
@@ -3699,37 +3770,41 @@ function CAMPUSApp() {
   ) : null
   return (
     <div
-      className={`app-shell${dmThread && isMobileViewport() ? ' nav-hidden' : ''}${chromePersistent ? ' chrome-keep' : ''}`}
+      className={`app-shell${dmThread && isMobileViewport() ? ' nav-hidden' : ''}${chromePersistent ? ' chrome-keep' : ''}${gameFullscreen ? ' game-fullscreen' : ''}`}
       ref={el => { shellRef.current = el }}
     >
       {/* Desktop-only global header. display:none below 651px, so the mobile
           chrome above it is the only header a phone ever renders. */}
-      <DesktopHeader
-        campusName={myInstitutionName}
-        campusShort={myInstitutionShort}
-        initials={identity.initials}
-        avatarUrl={profile?.avatar_url ?? null}
-        signedIn={status === 'member'}
-        unread={unreadNotifs}
-        searchOpen={searchOpen}
-        searchSlot={desktopSearch && searchOpen ? searchSurface : null}
-        onOpenSearch={() => setSearchOpen(true)}
-        onOpenNotifications={() => navigate('Notifications')}
-        onOpenChats={() => navigate('Chats')}
-        onOpenProfile={() => navigate('Profile')}
-        onChangeCollege={() => navigate('My College')}
-      />
+      {!gameFullscreen && (
+        <DesktopHeader
+          campusName={myInstitutionName}
+          campusShort={myInstitutionShort}
+          initials={identity.initials}
+          avatarUrl={profile?.avatar_url ?? null}
+          signedIn={status === 'member'}
+          unread={unreadNotifs}
+          searchOpen={searchOpen}
+          searchSlot={desktopSearch && searchOpen ? searchSurface : null}
+          onOpenSearch={() => setSearchOpen(true)}
+          onOpenNotifications={() => navigate('Notifications')}
+          onOpenChats={() => navigate('Chats')}
+          onOpenProfile={() => navigate('Profile')}
+          onChangeCollege={() => navigate('My College')}
+        />
+      )}
 
-      <header className="mobile-header" ref={el => { mobileHeaderRef.current = el }}>
-        <div className="mobile-header-left">
-          <button className="icon-button" aria-label="Menu" ref={menuButtonRef} onClick={() => setMobileMenu(true)}><Menu size={21}/></button>
-          <button className="brand-mini" onClick={() => navigate('Home')}><span className="brand-mark">C</span><b>CAMPUS</b></button>
-        </div>
-        <div className="mobile-header-actions">
-          <button className="icon-button" aria-label="Search" onClick={() => setSearchOpen(v => !v)}><Search size={21}/></button>
-          <button className="icon-button" aria-label="Notifications" onClick={() => navigate('Notifications')}><Bell size={21}/>{unreadNotifs > 0 && <i className="notification-dot"/>}</button>
-        </div>
-      </header>
+      {!gameFullscreen && (
+        <header className="mobile-header" ref={el => { mobileHeaderRef.current = el }}>
+          <div className="mobile-header-left">
+            <button className="icon-button" aria-label="Menu" ref={menuButtonRef} onClick={() => setMobileMenu(true)}><Menu size={21}/></button>
+            <button className="brand-mini" onClick={() => navigate('Home')}><span className="brand-mark">C</span><b>CAMPUS</b></button>
+          </div>
+          <div className="mobile-header-actions">
+            <button className="icon-button" aria-label="Search" onClick={() => setSearchOpen(v => !v)}><Search size={21}/></button>
+            <button className="icon-button" aria-label="Notifications" onClick={() => navigate('Notifications')}><Bell size={21}/>{unreadNotifs > 0 && <i className="notification-dot"/>}</button>
+          </div>
+        </header>
+      )}
 
       <aside ref={attachSidebarRef} className={`left-sidebar ${mobileMenu ? 'mobile-open' : ''}`} role={mobileMenu ? 'dialog' : undefined} aria-modal={mobileMenu ? 'true' : undefined} aria-label="Navigation menu">
         <button className="icon-button sidebar-close" aria-label="Close menu" onClick={() => setMobileMenu(false)}><X size={20}/></button>
@@ -3787,10 +3862,10 @@ function CAMPUSApp() {
       </aside>
 
       <main ref={attachMainRef} className={`main-column ${slideDir !== 'none' ? `page-anim ${slideDir}` : ''}`}>
-        <div className={`sidebar-scrim ${mobileMenu ? 'open' : ''}`} onClick={() => setMobileMenu(false)} aria-hidden="true"/>
-        <div className="desktop-page-title"><h1>{activeNav}</h1>{activeNav !== 'Home' && <span className="section-kicker">YOUR CAMPUS SPACE</span>}</div>
+        {!gameFullscreen && <div className={`sidebar-scrim ${mobileMenu ? 'open' : ''}`} onClick={() => setMobileMenu(false)} aria-hidden="true"/>}
+        {!gameFullscreen && <div className="desktop-page-title"><h1>{activeNav}</h1>{activeNav !== 'Home' && <span className="section-kicker">YOUR CAMPUS SPACE</span>}</div>}
 
-        {status === 'visitor' && (
+        {status === 'visitor' && !gameFullscreen && (
           <div className="visitor-strip">
             <EyeOff size={16}/>
             <span>You are exploring CAMPUS read-only. Join to post, react and chat.</span>
@@ -4227,6 +4302,11 @@ function CAMPUSApp() {
                     onRoomCodeConsumed={handleConsumeGameCode}
                     pendingTdLaunch={pendingTdLaunch}
                     onConsumeTdLaunch={handleConsumeTdLaunch}
+                    pendingSkLaunch={pendingSkLaunch}
+                    onConsumeSkLaunch={handleConsumeSkLaunch}
+                    pendingImpLaunch={pendingImpLaunch}
+                    onConsumeImpLaunch={handleConsumeImpLaunch}
+                    onFullscreenChange={setGameFullscreen}
                     onSharePost={body => {
                       setDraft(body)
                       return openComposer('post')
@@ -4359,7 +4439,7 @@ function CAMPUSApp() {
         </button>
       )}
 
-      {!(dmThread && isMobileViewport()) && (
+      {!(dmThread && isMobileViewport()) && !gameFullscreen && (
         <nav className="mobile-bottom-nav">
           <button className={activeNav==='Home'?'active':''} onClick={() => navigate('Home')}><Home size={21}/><span>Home</span></button>
           <button className={activeNav==='Discover'?'active':''} onClick={() => navigate('Discover')}><Compass size={21}/><span>Discover</span></button>

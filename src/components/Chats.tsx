@@ -341,6 +341,7 @@ export default function Chats({
   const attachMenuRootRef = useRef<HTMLDivElement | null>(null)
   const listPaneRef = useRef<HTMLDivElement | null>(null)
   const stickyChromeRef = useRef<HTMLDivElement | null>(null)
+  const inboxScrollRef = useRef<HTMLDivElement | null>(null)
   const chatListScrollRef = useRef<HTMLDivElement | null>(null)
   const listFiltersRef = useRef<HTMLDivElement | null>(null)
   const listMenuRef = useRef<HTMLDivElement | null>(null)
@@ -2140,7 +2141,8 @@ export default function Chats({
       const target = event.target
       const mainScroller = chatListScrollRef.current?.closest('.main-column') ?? null
       const isChatScroller =
-        target === chatListScrollRef.current
+        target === inboxScrollRef.current
+        || target === chatListScrollRef.current
         || target === mainScroller
         || target === scrollRef.current
         || target === document
@@ -2508,13 +2510,47 @@ export default function Chats({
     return () => ro.disconnect()
   }, [searchActive, groupPanel, totalUnread])
 
+  useEffect(() => {
+    if (typeof window === 'undefined' || mobileThread) return
+    const scroller = inboxScrollRef.current
+    window.dispatchEvent(new CustomEvent('campus:chrome-reset'))
+    if (!scroller) return
+    let rafId: number | null = null
+    const pushScroll = () => {
+      rafId = null
+      window.dispatchEvent(new CustomEvent('campus:chrome-scroll', {
+        detail: {
+          scrollTop: scroller.scrollTop,
+          scrollHeight: scroller.scrollHeight,
+          clientHeight: scroller.clientHeight,
+        },
+      }))
+    }
+    const onInboxScroll = () => {
+      cancelRowLongPress()
+      if (rafId !== null) return
+      rafId = window.requestAnimationFrame(pushScroll)
+    }
+    scroller.addEventListener('scroll', onInboxScroll, { passive: true })
+    return () => {
+      scroller.removeEventListener('scroll', onInboxScroll)
+      if (rafId !== null) window.cancelAnimationFrame(rafId)
+      window.dispatchEvent(new CustomEvent('campus:chrome-reset'))
+    }
+  }, [mobileThread, searchActive, groupPanel, cancelRowLongPress])
+
   const selectInboxFilter = useCallback((nextFilter: ListFilter) => {
     if (nextFilter !== filter) tapHaptic(8)
     setFilter(nextFilter)
+    const inboxScroller = inboxScrollRef.current
+    if (inboxScroller && inboxScroller.scrollTop > 0) {
+      inboxScroller.scrollTo({ top: 0, behavior: 'smooth' })
+    }
     const scroller = listPaneRef.current?.closest('.main-column')
     if (scroller && scroller.scrollTop > 0) {
       scroller.scrollTo({ top: 0, behavior: 'smooth' })
     }
+    window.dispatchEvent(new CustomEvent('campus:chrome-reset'))
   }, [filter])
   const menuConversation = listMenuState
     ? conversations.find(c => c.id === listMenuState.conversationId) ?? null
@@ -2775,7 +2811,7 @@ export default function Chats({
         )}
 
         {!searchActive && (
-          <div className={groupPanel ? 'chats-inbox-body is-group-open' : 'chats-inbox-body'}>
+          <div ref={inboxScrollRef} className={groupPanel ? 'chats-inbox-body is-group-open' : 'chats-inbox-body'}>
             {groupPanel && filterPills}
 
             {listNotice && (

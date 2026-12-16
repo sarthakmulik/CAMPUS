@@ -12,6 +12,7 @@ import NotificationSettings from './NotificationSettings'
 import {
   currentPermission, dismissPushPrompt, pushConfigured, pushPromptDismissed,
 } from '../lib/webPush'
+import { fetchRelation } from '../lib/socialGraph'
 
 type Identity = { id: string; name: string; username: string; initials: string }
 
@@ -450,26 +451,19 @@ export default function NotificationCenter({
         const client = db.getSupabaseClient()
         if (!client) { setSuggestions([]); return
         }
-        const [following, memberships, candidateFollowers] = await Promise.all([
+        const [following, relations, candidateFollowers] = await Promise.all([
           client.from('follows').select('followed_id').eq('follower_id', identity.id).in('followed_id', ids),
-          client.from('club_members').select('user_id, club_id').in('user_id', [identity.id, ...ids]),
+          Promise.all(ids.map(id => fetchRelation(id).catch(() => null))),
           client.from('follows').select('follower_id, followed_id').in('followed_id', ids),
         ])
-        if (following.error || memberships.error || candidateFollowers.error) throw following.error ?? memberships.error ?? candidateFollowers.error
+        if (following.error || candidateFollowers.error) throw following.error ?? candidateFollowers.error
         const followingIds = new Set((following.data ?? []).map(row => String(row.followed_id)))
-        const clubsOf = new Map<string, Set<string>>()
-        for (const row of (memberships.data ?? []) as { user_id: string; club_id: string }[]) {
-          const set = clubsOf.get(String(row.user_id)) ?? new Set<string>()
-          set.add(String(row.club_id))
-          clubsOf.set(String(row.user_id), set)
-        }
-        const myClubs = clubsOf.get(identity.id) ?? new Set<string>()
         const followerCount = new Map<string, number>()
         for (const row of (candidateFollowers.data ?? []) as { follower_id: string; followed_id: string }[]) {
           followerCount.set(String(row.followed_id), (followerCount.get(String(row.followed_id)) ?? 0) + 1)
         }
-        setSuggestions(base.map(person => {
-          const shared = [...myClubs].filter(club => (clubsOf.get(person.id) ?? new Set()).has(club)).length
+        setSuggestions(base.map((person, index) => {
+          const shared = relations[index]?.sharedClubs ?? 0
           const followers = followerCount.get(person.id) ?? 0
           return {
             id: person.id,

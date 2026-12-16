@@ -38,6 +38,31 @@ const ALLOWED_RESOURCE_EXTENSIONS = [
   'png', 'jpg', 'jpeg', 'gif', 'ipynb',
 ]
 
+/** Explicitly reject active/executable MIME types even when renamed. */
+const BLOCKED_RESOURCE_MIME_TYPES = new Set([
+  'text/html',
+  'application/xhtml+xml',
+  'text/javascript',
+  'application/javascript',
+  'application/x-javascript',
+  'application/x-msdownload',
+  'application/x-msdos-program',
+  'application/x-sh',
+  'image/svg+xml',
+])
+
+/** Build the canonical #c/<slug> link expected by App.tsx and nativeNavigation.ts. */
+export function buildCommunityShareUrl(
+  slug: string,
+  origin: string,
+  pathname = '/',
+): string {
+  const cleanOrigin = origin.replace(/\/+$/, '')
+  const cleanPath = pathname.startsWith('/') ? pathname : `/${pathname}`
+  const cleanSlug = encodeURIComponent(slug.trim().toLowerCase())
+  return `${cleanOrigin}${cleanPath}#c/${cleanSlug}`
+}
+
 export interface CommunitySummary {
   id: string
   slug: string
@@ -275,6 +300,304 @@ export async function createCommunity(input: CreateCommunityInput): Promise<stri
   return data as string
 }
 
+export interface UpdateCommunityInput {
+  clubId: string
+  name?: string
+  description?: string
+  category?: string
+  privacy?: CommunityPrivacy
+  rules?: string
+  logoUrl?: string
+  coverUrl?: string
+  clearLogo?: boolean
+  clearCover?: boolean
+}
+
+export interface UpdateClubRpcParams {
+  p_club: string
+  p_name: string | null
+  p_description: string | null
+  p_category: string | null
+  p_privacy: CommunityPrivacy | null
+  p_rules: string | null
+  p_logo_url: string | null
+  p_cover_url: string | null
+  p_clear_logo: boolean
+  p_clear_cover: boolean
+}
+
+/**
+ * Build unambiguous update_club RPC parameters:
+ * - Omitted optional fields stay null (unchanged server-side).
+ * - Conflicting clear + replacement arguments throw immediately.
+ */
+export function buildUpdateClubRpcParams(input: UpdateCommunityInput): UpdateClubRpcParams {
+  const clearLogo = Boolean(input.clearLogo)
+  const clearCover = Boolean(input.clearCover)
+  if (clearLogo && input.logoUrl !== undefined) {
+    throw new Error('Cannot both clear and set the community icon.')
+  }
+  if (clearCover && input.coverUrl !== undefined) {
+    throw new Error('Cannot both clear and set the community cover.')
+  }
+  if (input.logoUrl !== undefined && !input.logoUrl.trim()) {
+    throw new Error('Use clearLogo to remove the community icon.')
+  }
+  if (input.coverUrl !== undefined && !input.coverUrl.trim()) {
+    throw new Error('Use clearCover to remove the community cover.')
+  }
+  return {
+    p_club: input.clubId,
+    p_name: input.name !== undefined ? input.name : null,
+    p_description: input.description !== undefined ? input.description : null,
+    p_category: input.category !== undefined ? input.category : null,
+    p_privacy: input.privacy !== undefined ? input.privacy : null,
+    p_rules: input.rules !== undefined ? input.rules : null,
+    p_logo_url: input.logoUrl !== undefined ? input.logoUrl.trim() : null,
+    p_cover_url: input.coverUrl !== undefined ? input.coverUrl.trim() : null,
+    p_clear_logo: clearLogo,
+    p_clear_cover: clearCover,
+  }
+}
+
+export type CommunityMutationEvent = {
+  clubId: string
+  name?: string
+  description?: string
+}
+
+const communityMutationListeners = new Set<(event: CommunityMutationEvent) => void>()
+
+export function onCommunityMutated(listener: (event: CommunityMutationEvent) => void): () => void {
+  communityMutationListeners.add(listener)
+  return () => { communityMutationListeners.delete(listener) }
+}
+
+export function emitCommunityMutated(event: CommunityMutationEvent): void {
+  for (const listener of [...communityMutationListeners]) {
+    try { listener(event) } catch { /* listeners must never break caller writes */ }
+  }
+}
+
+export function patchClubDirectoryRow<T extends { id: string; name: string; description: string | null }>(
+  rows: T[],
+  change: CommunityMutationEvent,
+): T[] {
+  let changed = false
+  const next = rows.map(row => {
+    if (row.id !== change.clubId) return row
+    const nextName = change.name ?? row.name
+    const nextDesc = change.description !== undefined ? change.description : row.description
+    if (nextName === row.name && nextDesc === row.description) return row
+    changed = true
+    return { ...row, name: nextName, description: nextDesc }
+  })
+  return changed ? next : rows
+}
+
+export async function updateCommunity(input: UpdateCommunityInput): Promise<void> {
+  if (!supabase) throw new Error('CAMPUS is not connected.')
+  const params = buildUpdateClubRpcParams(input)
+  const { error } = await supabase.rpc('update_club', params)
+  if (error) throw new Error(friendlyMessage(error))
+  void clientCache.invalidatePrefix('communities:', getCacheScope())
+  void clientCache.invalidatePrefix('events:', getCacheScope())
+  await clientCache.drop('dir:clubs')
+  emitCommunityMutated({
+    clubId: input.clubId,
+    name: params.p_name !== null ? params.p_name.trim() : undefined,
+    description: params.p_description !== null ? params.p_description.trim() : undefined,
+  })
+}
+
+export const MIN_COMMUNITY_NAME_CHARS = 3
+export const MAX_COMMUNITY_NAME_CHARS = 60
+export const MAX_COMMUNITY_DESCRIPTION_CHARS = 500
+export const MAX_COMMUNITY_RULES_CHARS = 2000
+export const MAX_COMMUNITY_ICON_BYTES = 5 * 1024 * 1024
+export const MAX_COMMUNITY_COVER_BYTES = 10 * 1024 * 1024
+export const MAX_COMMUNITY_IMAGE_BYTES = MAX_COMMUNITY_COVER_BYTES
+export const ALLOWED_COMMUNITY_IMAGE_MIMES = new Set([
+  'image/jpeg',
+  'image/jpg',
+  'image/pjpeg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+])
+
+export function isCommunityOwnerRole(role: string | null | undefined): boolean {
+  return role === 'owner' || role === 'admin'
+}
+
+export function canOpenCommunityEditor(
+  detail: Pick<CommunityDetail, 'archived' | 'my_status' | 'my_role'> | null | undefined,
+): boolean {
+  if (!detail || detail.archived || detail.my_status !== 'active') return false
+  return ['owner', 'admin', 'moderator'].includes(detail.my_role ?? '')
+}
+
+export function parseCommunityRules(raw: string): string[] {
+  if (!raw) return []
+  return raw
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .filter(Boolean)
+}
+
+export function serializeCommunityRules(rules: string[]): string {
+  return rules
+    .map(rule => rule.replace(/[\r\n]+/g, ' ').trim())
+    .filter(Boolean)
+    .join('\n')
+}
+
+export function moveCommunityRule(rules: string[], index: number, delta: -1 | 1): string[] {
+  const nextIndex = index + delta
+  if (index < 0 || index >= rules.length || nextIndex < 0 || nextIndex >= rules.length) {
+    return rules
+  }
+  const copy = [...rules]
+  const [moved] = copy.splice(index, 1)
+  copy.splice(nextIndex, 0, moved)
+  return copy
+}
+
+export function validateCommunityImageFile(file: File, kind: 'icon' | 'cover' = 'cover'): string | null {
+  const mime = (file.type || '').trim().toLowerCase().split(';')[0].trim()
+  if (!ALLOWED_COMMUNITY_IMAGE_MIMES.has(mime)) {
+    return 'Only JPEG, PNG, WebP, or GIF images are supported.'
+  }
+  if (file.size <= 0) return 'That image file looks empty.'
+  const maxBytes = kind === 'icon' ? MAX_COMMUNITY_ICON_BYTES : MAX_COMMUNITY_COVER_BYTES
+  if (file.size > maxBytes) {
+    return kind === 'icon'
+      ? 'Please choose a community icon under 5 MB.'
+      : 'Please choose a cover image under 10 MB.'
+  }
+  return null
+}
+
+/** Extract bucket + object path only for legacy Supabase Storage uploads
+ *  so best-effort cleanup on failed multi-uploads never touches CDN/foreign URLs. */
+export function extractSupabaseStorageTarget(url: string): { bucket: 'avatars' | 'media'; path: string } | null {
+  const match = /\/storage\/v1\/object\/(?:public|authenticated)\/(avatars|media)\/([^?\s#]+)$/i.exec(url)
+  if (!match) return null
+  const bucket = match[1].toLowerCase() as 'avatars' | 'media'
+  return { bucket, path: decodeURIComponent(match[2]) }
+}
+
+export interface CommunityEditDraft {
+  name: string
+  category: string
+  description: string
+  privacy: CommunityPrivacy
+  rules: string[]
+  iconFile: File | null
+  coverFile: File | null
+  removeIcon: boolean
+  removeCover: boolean
+}
+
+export interface CommunityEditCoordinatorDeps {
+  uploadIcon: (userId: string, file: File) => Promise<string>
+  uploadCover: (userId: string, file: File) => Promise<string>
+  updateCommunityRpc: (input: UpdateCommunityInput) => Promise<void>
+  cleanupUploadedUrl?: (url: string) => Promise<void>
+}
+
+/** Orchestrates image uploads (only on Save), partial-failure cleanup of newly
+ *  uploaded storage objects, and minimal role-respecting update_club payloads. */
+export function createCommunityEditCoordinator(deps: CommunityEditCoordinatorDeps) {
+  async function saveCommunityEdits(params: {
+    userId: string
+    detail: Pick<CommunityDetail, 'id' | 'name' | 'description' | 'category' | 'privacy' | 'rules' | 'logo_url' | 'cover_image_url' | 'archived' | 'my_status' | 'my_role'>
+    draft: CommunityEditDraft
+  }): Promise<{ saved: boolean }> {
+    const { userId, detail, draft } = params
+    if (!canOpenCommunityEditor(detail)) {
+      throw new Error('Only active owners and moderators can customize an active community.')
+    }
+    const isOwner = isCommunityOwnerRole(detail.my_role)
+
+    const trimmedDesc = draft.description.trim()
+    if (trimmedDesc.length > MAX_COMMUNITY_DESCRIPTION_CHARS) {
+      throw new Error(`Description must be ${MAX_COMMUNITY_DESCRIPTION_CHARS} characters or fewer.`)
+    }
+    const serializedRules = serializeCommunityRules(draft.rules)
+    if (serializedRules.length > MAX_COMMUNITY_RULES_CHARS) {
+      throw new Error(`Community rules must be ${MAX_COMMUNITY_RULES_CHARS} characters or fewer in total.`)
+    }
+
+    const input: UpdateCommunityInput = { clubId: detail.id }
+    if (trimmedDesc !== detail.description.trim()) input.description = trimmedDesc
+    if (serializedRules !== serializeCommunityRules(parseCommunityRules(detail.rules))) {
+      input.rules = serializedRules
+    }
+
+    const newlyUploadedUrls: string[] = []
+    try {
+      if (isOwner) {
+        const trimmedName = draft.name.trim()
+        if (trimmedName.length < MIN_COMMUNITY_NAME_CHARS || trimmedName.length > MAX_COMMUNITY_NAME_CHARS) {
+          throw new Error(`Community name must be ${MIN_COMMUNITY_NAME_CHARS}–${MAX_COMMUNITY_NAME_CHARS} characters.`)
+        }
+        if (!COMMUNITY_CATEGORIES.includes(draft.category as typeof COMMUNITY_CATEGORIES[number])) {
+          throw new Error('Pick a category from the list.')
+        }
+        if (!['public', 'private', 'hidden'].includes(draft.privacy)) {
+          throw new Error('Choose public, private, or hidden.')
+        }
+        if (draft.iconFile) {
+          const problem = validateCommunityImageFile(draft.iconFile, 'icon')
+          if (problem) throw new Error(problem)
+        }
+        if (draft.coverFile) {
+          const problem = validateCommunityImageFile(draft.coverFile, 'cover')
+          if (problem) throw new Error(problem)
+        }
+
+        if (trimmedName !== detail.name.trim()) input.name = trimmedName
+        if (draft.category !== detail.category) input.category = draft.category
+        if (draft.privacy !== detail.privacy) input.privacy = draft.privacy
+
+        if (draft.iconFile) {
+          const uploadedLogoUrl = await deps.uploadIcon(userId, draft.iconFile)
+          newlyUploadedUrls.push(uploadedLogoUrl)
+          input.logoUrl = uploadedLogoUrl
+        } else if (draft.removeIcon && detail.logo_url) {
+          input.clearLogo = true
+        }
+
+        if (draft.coverFile) {
+          const uploadedCoverUrl = await deps.uploadCover(userId, draft.coverFile)
+          newlyUploadedUrls.push(uploadedCoverUrl)
+          input.coverUrl = uploadedCoverUrl
+        } else if (draft.removeCover && detail.cover_image_url) {
+          input.clearCover = true
+        }
+      }
+
+      const hasChanges = Object.keys(input).length > 1
+      if (!hasChanges) {
+        return { saved: false }
+      }
+
+      await deps.updateCommunityRpc(input)
+      return { saved: true }
+    } catch (err) {
+      if (deps.cleanupUploadedUrl && newlyUploadedUrls.length > 0) {
+        for (const url of newlyUploadedUrls) {
+          await deps.cleanupUploadedUrl(url).catch(() => undefined)
+        }
+      }
+      throw err
+    }
+  }
+
+  return { saveCommunityEdits }
+}
+
 /** 'joined' for open communities, 'requested' when a moderator must approve. */
 export async function joinCommunity(clubId: string): Promise<'joined' | 'requested'> {
   if (!supabase) throw new Error('CAMPUS is not connected.')
@@ -300,6 +623,111 @@ export async function cancelJoinRequest(clubId: string): Promise<void> {
   const { error } = await supabase.rpc('cancel_join_request', { p_club: clubId })
   if (error) throw new Error(friendlyMessage(error))
   void clientCache.invalidatePrefix('communities:', getCacheScope())
+}
+
+export type OnboardingClubMembershipStatus = 'active' | 'pending'
+
+export interface OnboardingClubMembership {
+  status: OnboardingClubMembershipStatus
+  role: string | null
+}
+
+/**
+ * Uncached RPC-backed lookup of the signed-in user's active and pending
+ * community memberships via list_clubs(p_membership := 'any').
+ */
+export async function fetchMyCommunityMemberships(): Promise<Record<string, OnboardingClubMembership>> {
+  if (!supabase) return {}
+  const pageSize = 60
+  const maxPages = 5
+  const result: Record<string, OnboardingClubMembership> = {}
+
+  for (let page = 0; page < maxPages; page += 1) {
+    const { data, error } = await supabase.rpc('list_clubs', {
+      p_query: '',
+      p_scope: 'any',
+      p_category: 'any',
+      p_college_id: null,
+      p_membership: 'any',
+      p_sort: 'new',
+      p_limit: pageSize,
+      p_offset: page * pageSize,
+    })
+    if (error) throw new Error(friendlyMessage(error))
+    const rows = (data ?? []) as Pick<CommunitySummary, 'id' | 'my_status' | 'my_role'>[]
+    for (const row of rows) {
+      if (row.my_status === 'active' || row.my_status === 'pending') {
+        result[row.id] = {
+          status: row.my_status,
+          role: row.my_role ?? null,
+        }
+      }
+    }
+    if (rows.length < pageSize) break
+  }
+
+  return result
+}
+
+export interface OnboardingMembershipControllerDeps {
+  joinCommunity: (clubId: string) => Promise<'joined' | 'requested'>
+  leaveCommunity: (clubId: string) => Promise<void>
+  cancelJoinRequest: (clubId: string) => Promise<void>
+}
+
+export type OnboardingToggleResult =
+  | { skipped: true }
+  | { skipped: false; action: 'joined'; next: OnboardingClubMembership }
+  | { skipped: false; action: 'requested'; next: OnboardingClubMembership }
+  | { skipped: false; action: 'left' | 'cancelled'; next: null }
+
+/**
+ * Coordinates onboarding membership toggles through SECURITY DEFINER RPCs
+ * with per-club in-flight deduplication and strict server-backed transitions.
+ */
+export function createOnboardingMembershipController(deps: OnboardingMembershipControllerDeps) {
+  const inFlight = new Set<string>()
+
+  function isInFlight(clubId: string): boolean {
+    return inFlight.has(clubId)
+  }
+
+  async function toggleMembership(
+    clubId: string,
+    current: OnboardingClubMembership | null | undefined,
+  ): Promise<OnboardingToggleResult> {
+    if (inFlight.has(clubId)) return { skipped: true }
+    inFlight.add(clubId)
+    try {
+      if (!current) {
+        const outcome = await deps.joinCommunity(clubId)
+        if (outcome === 'requested') {
+          return {
+            skipped: false,
+            action: 'requested',
+            next: { status: 'pending', role: 'member' },
+          }
+        }
+        return {
+          skipped: false,
+          action: 'joined',
+          next: { status: 'active', role: 'member' },
+        }
+      }
+
+      if (current.status === 'pending') {
+        await deps.cancelJoinRequest(clubId)
+        return { skipped: false, action: 'cancelled', next: null }
+      }
+
+      await deps.leaveCommunity(clubId)
+      return { skipped: false, action: 'left', next: null }
+    } finally {
+      inFlight.delete(clubId)
+    }
+  }
+
+  return { isInFlight, toggleMembership }
 }
 
 export async function respondJoinRequest(clubId: string, userId: string, accept: boolean): Promise<void> {
@@ -433,6 +861,10 @@ export function resourceExtension(file: File): string {
 export function resourceUploadProblem(file: File): string | null {
   if (file.size <= 0) return 'That file looks empty.'
   if (file.size > MAX_RESOURCE_BYTES) return 'Files can be at most 25 MB.'
+  const normalizedMime = file.type.split(';')[0].trim().toLowerCase()
+  if (normalizedMime && BLOCKED_RESOURCE_MIME_TYPES.has(normalizedMime)) {
+    return 'That file type is not allowed for security reasons.'
+  }
   const ext = resourceExtension(file)
   if (!ALLOWED_RESOURCE_EXTENSIONS.includes(ext)) {
     return `.${ext || '(none)'} files are not supported here.`
@@ -447,7 +879,7 @@ export async function uploadResourceFile(clubId: string, uploaderId: string, fil
   if (!supabase) throw new Error('CAMPUS is not connected.')
   const problem = resourceUploadProblem(file)
   if (problem) throw new Error(problem)
-  const safeName = file.name.replace(/[^\w.\-]+/g, '_').slice(-120) || 'file'
+  const safeName = file.name.replace(/[^\w.-]+/g, '_').slice(-120) || 'file'
   const path = `${clubId}/${uploaderId}/${Date.now()}-${safeName}`
   const { error } = await supabase.storage
     .from('resources')
@@ -480,6 +912,214 @@ export async function addCommunityResource(input: AddResourceInput): Promise<str
   return data as string
 }
 
+export interface PendingResourceCleanup {
+  clubId: string | null
+  storagePath: string
+  failedAt: string
+}
+
+export interface DeleteResourceResult {
+  deleted: true
+  storageCleanupPending: boolean
+  storagePath: string | null
+}
+
+const PENDING_CLEANUP_KEY = 'campus.community.pending_resource_cleanups'
+const memoryPendingCleanups: PendingResourceCleanup[] = []
+
+function readStoredCleanups(): PendingResourceCleanup[] {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const raw = window.localStorage.getItem(PENDING_CLEANUP_KEY)
+      if (raw) {
+        const parsed = JSON.parse(raw) as unknown
+        if (Array.isArray(parsed)) {
+          return parsed.filter(
+            (item): item is PendingResourceCleanup =>
+              Boolean(item && typeof item === 'object' && typeof (item as PendingResourceCleanup).storagePath === 'string'),
+          )
+        }
+      }
+    }
+  } catch {
+    /* ignore storage errors */
+  }
+  return [...memoryPendingCleanups]
+}
+
+function writeStoredCleanups(items: PendingResourceCleanup[]): void {
+  const bounded = items.slice(-50)
+  memoryPendingCleanups.length = 0
+  memoryPendingCleanups.push(...bounded)
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      if (bounded.length === 0) window.localStorage.removeItem(PENDING_CLEANUP_KEY)
+      else window.localStorage.setItem(PENDING_CLEANUP_KEY, JSON.stringify(bounded))
+    }
+  } catch {
+    /* ignore storage errors */
+  }
+}
+
+export function getPendingResourceCleanups(): PendingResourceCleanup[] {
+  return readStoredCleanups()
+}
+
+export function recordPendingResourceCleanup(clubId: string | null, storagePath: string): void {
+  if (!storagePath) return
+  const existing = readStoredCleanups().filter(item => item.storagePath !== storagePath)
+  existing.push({ clubId, storagePath, failedAt: new Date().toISOString() })
+  writeStoredCleanups(existing)
+}
+
+export function clearPendingResourceCleanup(storagePath: string): void {
+  const next = readStoredCleanups().filter(item => item.storagePath !== storagePath)
+  writeStoredCleanups(next)
+}
+
+export interface ResourceLifecycleDeps {
+  uploadFile: (clubId: string, uploaderId: string, file: File) => Promise<{ path: string; name: string; size: number; mime: string }>
+  addMetadata: (input: AddResourceInput) => Promise<string>
+  deleteMetadataRpc: (resourceId: string, clubId: string | null) => Promise<string | null>
+  removeStorageObject: (path: string) => Promise<{ error: unknown | null }>
+  recordOrphan: (clubId: string | null, path: string) => void
+  onRollbackWarn?: (message: string, details: Record<string, unknown>) => void
+}
+
+/** Failure-safe upload (with rollback) and deletion (DB RPC first, storage after). */
+export function createResourceLifecycleHandlers(deps: ResourceLifecycleDeps) {
+  async function shareFileResource(input: {
+    clubId: string
+    uploaderId: string
+    title: string
+    description?: string
+    file: File
+  }): Promise<string> {
+    const trimmedTitle = input.title.trim()
+    if (!trimmedTitle) throw new Error('Give the resource a title.')
+    const problem = resourceUploadProblem(input.file)
+    if (problem) throw new Error(problem)
+
+    const upload = await deps.uploadFile(input.clubId, input.uploaderId, input.file)
+    try {
+      return await deps.addMetadata({
+        clubId: input.clubId,
+        title: trimmedTitle,
+        description: input.description ?? '',
+        linkUrl: '',
+        upload,
+      })
+    } catch (metadataError) {
+      let rollbackErr: unknown = null
+      try {
+        const res = await deps.removeStorageObject(upload.path)
+        if (res?.error) rollbackErr = res.error
+      } catch (err) {
+        rollbackErr = err
+      }
+      if (rollbackErr) {
+        deps.recordOrphan(input.clubId, upload.path)
+        deps.onRollbackWarn?.('[communities] Failed to roll back orphaned resource upload.', {
+          clubId: input.clubId,
+          storagePath: upload.path,
+          error: rollbackErr,
+        })
+      }
+      throw metadataError
+    }
+  }
+
+  async function deleteResource(row: Pick<ResourceRow, 'id' | 'storage_path'>, clubId?: string): Promise<DeleteResourceResult> {
+    if (!row.id) throw new Error('Missing resource id.')
+    if (clubId && row.storage_path && !row.storage_path.startsWith(`${clubId}/`)) {
+      throw new Error('That resource does not belong to this community.')
+    }
+
+    const deletedPath = await deps.deleteMetadataRpc(row.id, clubId ?? null)
+    const storagePath = deletedPath ?? row.storage_path ?? null
+    if (!storagePath) {
+      return { deleted: true, storageCleanupPending: false, storagePath: null }
+    }
+    if (clubId && !storagePath.startsWith(`${clubId}/`)) {
+      deps.recordOrphan(clubId, storagePath)
+      return { deleted: true, storageCleanupPending: true, storagePath }
+    }
+
+    try {
+      const { error: storageError } = await deps.removeStorageObject(storagePath)
+      if (storageError) {
+        deps.recordOrphan(clubId ?? null, storagePath)
+        deps.onRollbackWarn?.('[communities] Resource metadata removed, storage cleanup deferred.', {
+          clubId: clubId ?? null,
+          storagePath,
+          error: storageError,
+        })
+        return { deleted: true, storageCleanupPending: true, storagePath }
+      }
+      return { deleted: true, storageCleanupPending: false, storagePath }
+    } catch (err) {
+      deps.recordOrphan(clubId ?? null, storagePath)
+      deps.onRollbackWarn?.('[communities] Resource metadata removed, storage cleanup deferred.', {
+        clubId: clubId ?? null,
+        storagePath,
+        error: err,
+      })
+      return { deleted: true, storageCleanupPending: true, storagePath }
+    }
+  }
+
+  return { shareFileResource, deleteResource }
+}
+
+const defaultResourceHandlers = createResourceLifecycleHandlers({
+  uploadFile: uploadResourceFile,
+  addMetadata: addCommunityResource,
+  deleteMetadataRpc: async (resourceId, clubId) => {
+    if (!supabase) throw new Error('CAMPUS is not connected.')
+    const { data, error } = await supabase.rpc('delete_club_resource', {
+      p_resource: resourceId,
+      p_club: clubId,
+    })
+    if (error) throw new Error(friendlyMessage(error))
+    return (data as string | null) ?? null
+  },
+  removeStorageObject: async (path: string) => {
+    if (!supabase) return { error: new Error('CAMPUS is not connected.') }
+    const { error } = await supabase.storage.from('resources').remove([path])
+    return { error: error ?? null }
+  },
+  recordOrphan: recordPendingResourceCleanup,
+  onRollbackWarn: (message, details) => console.warn(message, details),
+})
+
+export async function shareCommunityFileResource(input: {
+  clubId: string
+  uploaderId: string
+  title: string
+  description?: string
+  file: File
+}): Promise<string> {
+  return defaultResourceHandlers.shareFileResource(input)
+}
+
+export async function retryPendingResourceCleanups(): Promise<number> {
+  if (!supabase) return 0
+  const pending = readStoredCleanups()
+  let cleaned = 0
+  for (const item of pending) {
+    try {
+      const { error } = await supabase.storage.from('resources').remove([item.storagePath])
+      if (!error) {
+        clearPendingResourceCleanup(item.storagePath)
+        cleaned += 1
+      }
+    } catch {
+      /* keep queued for future retry */
+    }
+  }
+  return cleaned
+}
+
 /** Short-lived signed URL for a private resource file (one hour). */
 export async function resourceDownloadUrl(path: string): Promise<string> {
   if (!supabase) throw new Error('CAMPUS is not connected.')
@@ -489,14 +1129,8 @@ export async function resourceDownloadUrl(path: string): Promise<string> {
   return data.signedUrl
 }
 
-export async function deleteCommunityResource(row: ResourceRow): Promise<void> {
-  if (!supabase) throw new Error('CAMPUS is not connected.')
-  if (row.storage_path) {
-    const { error: storageError } = await supabase.storage.from('resources').remove([row.storage_path])
-    if (storageError) throw new Error(friendlyMessage(storageError))
-  }
-  const { error } = await supabase.from('community_resources').delete().eq('id', row.id)
-  if (error) throw new Error(friendlyMessage(error))
+export async function deleteCommunityResource(row: ResourceRow, clubId?: string): Promise<DeleteResourceResult> {
+  return defaultResourceHandlers.deleteResource(row, clubId)
 }
 
 export async function fetchCommunityResources(clubId: string): Promise<ResourceRow[]> {
@@ -581,7 +1215,6 @@ export interface CommunityReportRow {
   details: string | null
   status: string
   created_at: string
-  reporter_name: string | null
 }
 
 export async function fetchCommunityReports(clubId: string): Promise<CommunityReportRow[]> {

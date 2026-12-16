@@ -57,6 +57,30 @@ export const GAME_MANIFEST: Record<string, RegisteredGameMeta> = {
       'No-repeat player fairness & full round summary',
     ],
   },
+  skribbl: {
+    key: 'skribbl',
+    badge: 'Live Draw & Guess',
+    accent: '#6654f5',
+    minAgeRule: '2-12 players · PixiJS Canvas · Online & Solo Practice',
+    highlights: [
+      'Smooth PixiJS 8 vector sketchpad on desktop & mobile',
+      'Public matchmaking, 7-char private codes & friend invites',
+      'Server-authoritative word secrecy, hints & speed scoring',
+      'Shared CAMPUS XP & Leaderboard progression',
+    ],
+  },
+  imposter: {
+    key: 'imposter',
+    badge: 'Social Deduction',
+    accent: '#f43f5e',
+    minAgeRule: '4-10 players · Server-Authoritative Roles · Classic & Campus Chaos',
+    highlights: [
+      'Everyone gets the secret campus word except the hidden Imposter',
+      'Synchronized clue turns, live table discussion & secret ballots',
+      'Isolated per-player secrets, deterministic ties & last-gasp word guess',
+      'Shared CAMPUS XP, achievements & Leaderboard progression',
+    ],
+  },
 }
 
 /** Deterministic XP curve: level 1 starts at 0, scales smoothly by 200 * level. */

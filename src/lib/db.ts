@@ -233,9 +233,16 @@ export function isValidUuid(value: string): boolean {
 
 /** Turn Supabase/Postgres errors into sentences a student can act on. */
 export function friendlyMessage(error: unknown): string {
-  const anyError = error as { message?: string; code?: string } | null
+  const anyError = error as { message?: string; code?: string; details?: string; hint?: string } | null
   const raw = String(anyError?.message ?? error ?? 'Something went wrong.')
-  if (/23505|unique constraint|duplicate key/i.test(raw)) {
+  const detailText = `${anyError?.code ?? ''} ${raw} ${anyError?.details ?? ''} ${anyError?.hint ?? ''}`
+  if (anyError?.code === '23505' || /23505|unique constraint|duplicate key/i.test(raw)) {
+    if (/clubs_active_name_scope_uniq/i.test(detailText)) {
+      return 'A community with that name already exists in this scope.'
+    }
+    if (/clubs_slug_unique/i.test(detailText)) {
+      return 'That URL slug is already taken — try another.'
+    }
     return 'That username was just taken by someone else. Please choose another.'
   }
   if (/permission denied|row-level security/i.test(raw)) {
@@ -5524,40 +5531,153 @@ function gamesErrorMessage(error: unknown): string {
 }
 
 type RealtimeBroadcastChannel = ReturnType<NonNullable<typeof supabase>['channel']>
+type RealtimeChannelLike = {
+  subscribe: (cb: (status: string) => void) => unknown
+  send: (payload: { type: 'broadcast'; event: string; payload: Record<string, unknown> }) => Promise<unknown> | unknown
+}
+type RealtimeClientLike<TChannel extends RealtimeChannelLike = RealtimeChannelLike> = {
+  channel: (name: string, opts?: { config?: { broadcast?: { self?: boolean } } }) => TChannel
+  removeChannel: (channel: TChannel) => Promise<unknown> | unknown
+}
+
 const activeRoomChannels = new Map<string, RealtimeBroadcastChannel>()
 const activeMatchChannels = new Map<string, RealtimeBroadcastChannel>()
+const inFlightPulseCleanups = new Map<string, () => void>()
+
+export type EphemeralPulseOptions<TChannel extends RealtimeChannelLike> = {
+  client: RealtimeClientLike<TChannel> | null | undefined
+  channelName: string
+  event: string
+  entityId: string
+  activeChannels?: Map<string, TChannel>
+  inFlightCleanups?: Map<string, () => void>
+  timeoutMs?: number
+  lingerMs?: number
+}
+
+/**
+ * Shared transient broadcast helper with single-flight coalescing, hard timeout,
+ * error/timeout channel removal, and post-settlement callback blocking.
+ */
+export function dispatchEphemeralRealtimePulse<TChannel extends RealtimeChannelLike>({
+  client,
+  channelName,
+  event,
+  entityId,
+  activeChannels,
+  inFlightCleanups = inFlightPulseCleanups,
+  timeoutMs = 3500,
+  lingerMs = 400,
+}: EphemeralPulseOptions<TChannel>): () => void {
+  if (!client || !entityId || !channelName) return () => {}
+
+  const existing = activeChannels?.get(entityId)
+  if (existing) {
+    try {
+      void Promise.resolve(
+        existing.send({ type: 'broadcast', event, payload: { ts: Date.now() } }),
+      ).catch(() => {})
+    } catch {
+      // ignore synchronous send failure on closing channel
+    }
+    return () => {}
+  }
+
+  const pendingCleanup = inFlightCleanups.get(channelName)
+  if (pendingCleanup) {
+    // Prevent duplicate transient channel creation for the same topic while in flight.
+    return pendingCleanup
+  }
+
+  let disposed = false
+  let removed = false
+  let sendStarted = false
+  let hardTimer: ReturnType<typeof setTimeout> | null = null
+  let lingerTimer: ReturnType<typeof setTimeout> | null = null
+  let channel: TChannel | null = null
+
+  const cleanup = () => {
+    disposed = true
+    try {
+      if (hardTimer) {
+        clearTimeout(hardTimer)
+        hardTimer = null
+      }
+      if (lingerTimer) {
+        clearTimeout(lingerTimer)
+        lingerTimer = null
+      }
+      if (inFlightCleanups.get(channelName) === cleanup) {
+        inFlightCleanups.delete(channelName)
+      }
+    } finally {
+      if (!removed && channel) {
+        removed = true
+        try {
+          void Promise.resolve(client.removeChannel(channel)).catch(() => {})
+        } catch {
+          // ignore synchronous removeChannel errors
+        }
+      }
+    }
+  }
+
+  inFlightCleanups.set(channelName, cleanup)
+  hardTimer = setTimeout(cleanup, timeoutMs)
+
+  try {
+    channel = client.channel(channelName, { config: { broadcast: { self: false } } })
+    channel.subscribe(status => {
+      if (disposed) return
+      if (status === 'SUBSCRIBED') {
+        if (sendStarted) return
+        sendStarted = true
+        if (hardTimer) {
+          clearTimeout(hardTimer)
+          hardTimer = null
+        }
+        try {
+          void Promise.resolve(
+            channel!.send({ type: 'broadcast', event, payload: { ts: Date.now() } }),
+          )
+            .catch(() => {})
+            .finally(() => {
+              if (disposed || removed) return
+              lingerTimer = setTimeout(cleanup, lingerMs)
+            })
+        } catch {
+          cleanup()
+        }
+      } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+        cleanup()
+      }
+    })
+  } catch {
+    cleanup()
+  }
+
+  return cleanup
+}
 
 function broadcastRoomPulse(roomId: string): void {
   if (!supabase || !roomId) return
-  const existing = activeRoomChannels.get(roomId)
-  if (existing) {
-    void existing.send({ type: 'broadcast', event: 'room_sync', payload: { ts: Date.now() } })
-    return
-  }
-  const ch = supabase.channel(`game-room:${roomId}`, { config: { broadcast: { self: false } } })
-  ch.subscribe(status => {
-    if (status === 'SUBSCRIBED') {
-      void ch.send({ type: 'broadcast', event: 'room_sync', payload: { ts: Date.now() } }).finally(() => {
-        setTimeout(() => { void supabase?.removeChannel(ch) }, 400)
-      })
-    }
+  dispatchEphemeralRealtimePulse({
+    client: supabase as unknown as RealtimeClientLike<RealtimeBroadcastChannel>,
+    channelName: `game-room:${roomId}`,
+    event: 'room_sync',
+    entityId: roomId,
+    activeChannels: activeRoomChannels,
   })
 }
 
 function broadcastMatchPulse(matchId: string): void {
   if (!supabase || !matchId) return
-  const existing = activeMatchChannels.get(matchId)
-  if (existing) {
-    void existing.send({ type: 'broadcast', event: 'match_sync', payload: { ts: Date.now() } })
-    return
-  }
-  const ch = supabase.channel(`game-match:${matchId}`, { config: { broadcast: { self: false } } })
-  ch.subscribe(status => {
-    if (status === 'SUBSCRIBED') {
-      void ch.send({ type: 'broadcast', event: 'match_sync', payload: { ts: Date.now() } }).finally(() => {
-        setTimeout(() => { void supabase?.removeChannel(ch) }, 400)
-      })
-    }
+  dispatchEphemeralRealtimePulse({
+    client: supabase as unknown as RealtimeClientLike<RealtimeBroadcastChannel>,
+    channelName: `game-match:${matchId}`,
+    event: 'match_sync',
+    entityId: matchId,
+    activeChannels: activeMatchChannels,
   })
 }
 
@@ -5790,38 +5910,51 @@ export function subscribeGameRoom(
   onChange: () => void,
   onStatus?: (status: string) => void,
 ): () => void {
-  if (!supabase) return () => {}
+  if (!supabase || !roomId) return () => {}
   const client = supabase
+  const topic = `game-room:${roomId}`
+  inFlightPulseCleanups.get(topic)?.()
+
+  let disposed = false
+  const safeOnChange = () => {
+    if (!disposed) onChange()
+  }
+  const safeOnStatus = (status: string) => {
+    if (!disposed) onStatus?.(status)
+  }
+
   const channel = client
-    .channel(`game-room:${roomId}`, { config: { broadcast: { self: false } } })
+    .channel(topic, { config: { broadcast: { self: false } } })
     .on(
       'postgres_changes',
       { event: '*', schema: 'public', table: 'game_rooms', filter: `id=eq.${roomId}` },
-      () => onChange(),
+      safeOnChange,
     )
     .on(
       'postgres_changes',
       { event: '*', schema: 'public', table: 'game_room_members', filter: `room_id=eq.${roomId}` },
-      () => onChange(),
+      safeOnChange,
     )
     .on(
       'postgres_changes',
       { event: '*', schema: 'public', table: 'game_room_invites', filter: `room_id=eq.${roomId}` },
-      () => onChange(),
+      safeOnChange,
     )
     .on(
       'postgres_changes',
       { event: 'INSERT', schema: 'public', table: 'game_matches', filter: `room_id=eq.${roomId}` },
-      () => onChange(),
+      safeOnChange,
     )
-    .on('broadcast', { event: 'room_sync' }, () => onChange())
-    .subscribe(status => onStatus?.(status))
+    .on('broadcast', { event: 'room_sync' }, safeOnChange)
+    .subscribe(safeOnStatus)
   activeRoomChannels.set(roomId, channel)
   return () => {
+    if (disposed) return
+    disposed = true
     if (activeRoomChannels.get(roomId) === channel) {
       activeRoomChannels.delete(roomId)
     }
-    void client.removeChannel(channel)
+    void Promise.resolve(client.removeChannel(channel)).catch(() => {})
   }
 }
 
@@ -5829,21 +5962,27 @@ export function subscribeGameRoom(
 export function subscribeGameInvites(userId: string, onChange: () => void): () => void {
   if (!supabase || !userId) return () => {}
   const client = supabase
+  let disposed = false
+  const safeOnChange = () => {
+    if (!disposed) onChange()
+  }
   const channel = client
     .channel(`game-invites:${userId}`)
     .on(
       'postgres_changes',
       { event: '*', schema: 'public', table: 'game_room_invites', filter: `invitee_id=eq.${userId}` },
-      () => onChange(),
+      safeOnChange,
     )
     .on(
       'postgres_changes',
       { event: '*', schema: 'public', table: 'game_rooms' },
-      () => onChange(),
+      safeOnChange,
     )
     .subscribe()
   return () => {
-    void client.removeChannel(channel)
+    if (disposed) return
+    disposed = true
+    void Promise.resolve(client.removeChannel(channel)).catch(() => {})
   }
 }
 
@@ -6038,41 +6177,54 @@ export function subscribeGameMatch(
 ): () => void {
   if (!supabase || !matchId) return () => {}
   const client = supabase
+  const topic = `game-match:${matchId}`
+  inFlightPulseCleanups.get(topic)?.()
+
+  let disposed = false
+  const safeOnChange = () => {
+    if (!disposed) onChange()
+  }
+  const safeOnStatus = (status: string) => {
+    if (!disposed) onStatus?.(status)
+  }
+
   const channel = client
-    .channel(`game-match:${matchId}`, { config: { broadcast: { self: false } } })
+    .channel(topic, { config: { broadcast: { self: false } } })
     .on(
       'postgres_changes',
       { event: '*', schema: 'public', table: 'game_matches', filter: `id=eq.${matchId}` },
-      () => onChange(),
+      safeOnChange,
     )
     .on(
       'postgres_changes',
       { event: '*', schema: 'public', table: 'game_match_players', filter: `match_id=eq.${matchId}` },
-      () => onChange(),
+      safeOnChange,
     )
     .on(
       'postgres_changes',
       { event: 'INSERT', schema: 'public', table: 'game_match_events', filter: `match_id=eq.${matchId}` },
-      () => onChange(),
+      safeOnChange,
     )
     .on(
       'postgres_changes',
       { event: '*', schema: 'public', table: 'game_match_objectives', filter: `match_id=eq.${matchId}` },
-      () => onChange(),
+      safeOnChange,
     )
     .on(
       'postgres_changes',
       { event: '*', schema: 'public', table: 'game_clue_pings', filter: `match_id=eq.${matchId}` },
-      () => onChange(),
+      safeOnChange,
     )
-    .on('broadcast', { event: 'match_sync' }, () => onChange())
-    .subscribe(status => onStatus?.(status))
+    .on('broadcast', { event: 'match_sync' }, safeOnChange)
+    .subscribe(safeOnStatus)
   activeMatchChannels.set(matchId, channel)
   return () => {
+    if (disposed) return
+    disposed = true
     if (activeMatchChannels.get(matchId) === channel) {
       activeMatchChannels.delete(matchId)
     }
-    void client.removeChannel(channel)
+    void Promise.resolve(client.removeChannel(channel)).catch(() => {})
   }
 }
 

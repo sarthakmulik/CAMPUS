@@ -1,51 +1,19 @@
 /**
  * Zero-asset procedural Web Audio tactical sound synthesizer for CAMPUS Games.
- * Generates crisp sonar pings, stealth cloaks, countdown ticks, capture stingers,
- * and danger pulses completely offline with zero network dependency.
+ * Delegates context management, shared mute state, and pause/resume lifecycle
+ * handling to the shared GameAudioManager while preserving public SFX APIs.
  */
 import type { GameAbilityKey } from './types'
+import { gameAudioManager } from './gameAudioManager'
 
-const MUTE_KEY = 'campus:games:sfx_muted'
-
-let audioCtx: AudioContext | null = null
-let cachedMuted = readInitialMuted()
-
-function readInitialMuted(): boolean {
-  if (typeof window === 'undefined') return false
-  try {
-    return window.localStorage.getItem(MUTE_KEY) === '1'
-  } catch {
-    return false
-  }
-}
+export { gameAudioManager }
 
 export function isGameSfxMuted(): boolean {
-  return cachedMuted
+  return gameAudioManager.isMuted()
 }
 
 export function setGameSfxMuted(muted: boolean): boolean {
-  cachedMuted = muted
-  if (typeof window !== 'undefined') {
-    try {
-      window.localStorage.setItem(MUTE_KEY, muted ? '1' : '0')
-    } catch {
-      /* ignore */
-    }
-  }
-  return cachedMuted
-}
-
-function getAudioContext(): AudioContext | null {
-  if (cachedMuted || typeof window === 'undefined') return null
-  const Ctor = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
-  if (!Ctor) return null
-  if (!audioCtx) {
-    audioCtx = new Ctor()
-  }
-  if (audioCtx.state === 'suspended') {
-    void audioCtx.resume().catch(() => undefined)
-  }
-  return audioCtx
+  return gameAudioManager.setMuted(muted)
 }
 
 function playTone(
@@ -56,27 +24,15 @@ function playTone(
   gainPeak = 0.14,
   delaySec = 0,
 ): void {
-  const ctx = getAudioContext()
-  if (!ctx) return
-  try {
-    const start = ctx.currentTime + delaySec
-    const osc = ctx.createOscillator()
-    const gain = ctx.createGain()
-    osc.type = type
-    osc.frequency.setValueAtTime(freqStart, start)
-    if (freqEnd !== freqStart) {
-      osc.frequency.exponentialRampToValueAtTime(Math.max(30, freqEnd), start + durationSec)
-    }
-    gain.gain.setValueAtTime(0.0001, start)
-    gain.gain.exponentialRampToValueAtTime(gainPeak, start + Math.min(0.025, durationSec * 0.25))
-    gain.gain.exponentialRampToValueAtTime(0.0001, start + durationSec)
-    osc.connect(gain)
-    gain.connect(ctx.destination)
-    osc.start(start)
-    osc.stop(start + durationSec + 0.02)
-  } catch {
-    /* ignore audio policy rejections cleanly */
-  }
+  gameAudioManager.playTone({
+    freqStart,
+    freqEnd,
+    durationSec,
+    type,
+    gainPeak,
+    delaySec,
+    attackCapSec: 0.025,
+  })
 }
 
 export function playCountdownTick(finalHorn = false): void {

@@ -92,7 +92,7 @@ function normaliseView(view: CampusView): CampusView {
 
 /* ---- overlay registry ------------------------------------------------- */
 
-type OverlayCloser = () => void
+type OverlayCloser = () => unknown
 const overlayClosers = new Map<string, OverlayCloser>()
 let overlaySeq = 0
 
@@ -105,8 +105,15 @@ export function closeTopOverlay(): boolean {
   const openKeys = [...overlayClosers.keys()]
   const topKey = openKeys[openKeys.length - 1]
   const closer = overlayClosers.get(topKey)
+  const dismissed = closer ? closer() !== false : true
+  if (!dismissed) {
+    // Preserve the closer registration and restore its history guard above
+    // the popped destination entry when an overlay is locked (e.g. saving).
+    myDepth += 1
+    window.history.pushState(encodeState({ d: myDepth, overlay: topKey }), '')
+    return true
+  }
   overlayClosers.delete(topKey)
-  if (closer) closer()
   return true
 }
 
@@ -290,7 +297,7 @@ import { useEffect, useRef } from 'react'
  * entries, so neither path can fight an in-flight view push or leave a
  * dead Back step. `close` should be idempotent.
  */
-export function useOverlayBackGuard(open: boolean, close: () => void) {
+export function useOverlayBackGuard(open: boolean, close: () => unknown) {
   const keyRef = useRef<string | null>(null)
   const closeRef = useRef(close)
   closeRef.current = close

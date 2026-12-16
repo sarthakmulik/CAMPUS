@@ -1,24 +1,10 @@
 /**
  * Procedural Web Audio synthesizer tailored for CAMPUS Truth or Dare.
- * Respects the shared `campus:games:sfx_muted` setting used across CAMPUS Games,
- * generates tactile spin ticks, reveal fanfare, Truth/Dare stings, and completion chords.
+ * Delegates to the shared GameAudioManager (`campus:games:sfx_muted` & single
+ * shared AudioContext with pause/resume suspension) while preserving existing APIs.
  */
+import { gameAudioManager } from '../../../lib/games/gameAudioManager'
 import { isGameSfxMuted, setGameSfxMuted } from '../../../lib/games/soundEngine'
-
-let ctx: AudioContext | null = null
-
-function getCtx(): AudioContext | null {
-  if (isGameSfxMuted() || typeof window === 'undefined') return null
-  const Ctor =
-    window.AudioContext ||
-    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
-  if (!Ctor) return null
-  if (!ctx) ctx = new Ctor()
-  if (ctx.state === 'suspended') {
-    void ctx.resume().catch(() => undefined)
-  }
-  return ctx
-}
 
 function playTone(
   freqStart: number,
@@ -28,27 +14,15 @@ function playTone(
   gainPeak = 0.1,
   delaySec = 0,
 ): void {
-  const audio = getCtx()
-  if (!audio) return
-  try {
-    const start = audio.currentTime + delaySec
-    const osc = audio.createOscillator()
-    const gain = audio.createGain()
-    osc.type = type
-    osc.frequency.setValueAtTime(freqStart, start)
-    if (freqEnd !== freqStart) {
-      osc.frequency.exponentialRampToValueAtTime(Math.max(30, freqEnd), start + durationSec)
-    }
-    gain.gain.setValueAtTime(0.0001, start)
-    gain.gain.exponentialRampToValueAtTime(gainPeak, start + Math.min(0.02, durationSec * 0.25))
-    gain.gain.exponentialRampToValueAtTime(0.0001, start + durationSec)
-    osc.connect(gain)
-    gain.connect(audio.destination)
-    osc.start(start)
-    osc.stop(start + durationSec + 0.02)
-  } catch {
-    /* ignore autoplay policy rejections cleanly */
-  }
+  gameAudioManager.playTone({
+    freqStart,
+    freqEnd,
+    durationSec,
+    type,
+    gainPeak,
+    delaySec,
+    attackCapSec: 0.02,
+  })
 }
 
 export { isGameSfxMuted as isTdSfxMuted, setGameSfxMuted as setTdSfxMuted }

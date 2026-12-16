@@ -1763,9 +1763,28 @@
   }
 }
 
-body:has(.games-live-fullscreen) .toast {
+body:has(.games-live-fullscreen) .toast,
+body:has(.imp-fullscreen-stage) .toast {
   z-index: 1300;
-  bottom: calc(146px + var(--safe-inset-bottom, 0px));
+  bottom: calc(92px + var(--safe-inset-bottom, 0px));
+}
+
+.games-page.games-page-imposter {
+  padding: 6px 6px calc(92px + var(--safe-inset-bottom, 0px));
+  background: #140d33;
+  border-color: rgba(167, 139, 250, 0.22);
+}
+
+.games-page.games-page-imposter.is-fullscreen {
+  max-width: none;
+  width: 100%;
+  height: 100dvh;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  overflow: hidden;
 }
 
 .games-diag-drawer { max-height: 78vh }

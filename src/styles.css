@@ -135,3 +135,26 @@ html.native-app [contenteditable="true"]{
 @media (prefers-reduced-transparency: reduce){
   .campus-game-rejoin-dock{background:#121422;backdrop-filter:none;-webkit-backdrop-filter:none}
 }
+
+/* Full-screen active game shell: strips app header, sidebars, bottom dock, and gutters */
+.app-shell.game-fullscreen {
+  display: block;
+  padding: 0 !important;
+  min-height: 100dvh;
+  background: #130c2e;
+}
+.app-shell.game-fullscreen .left-sidebar,
+.app-shell.game-fullscreen .right-sidebar,
+.app-shell.game-fullscreen .mobile-header,
+.app-shell.game-fullscreen .mobile-bottom-nav,
+.app-shell.game-fullscreen .desktop-topbar,
+.app-shell.game-fullscreen .desktop-page-title {
+  display: none !important;
+}
+.app-shell.game-fullscreen .main-column {
+  border: 0 !important;
+  padding: 0 !important;
+  margin: 0 !important;
+  min-height: 100dvh;
+  background: #130c2e;
+}

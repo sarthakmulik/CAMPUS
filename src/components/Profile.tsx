@@ -1,14 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
-  BadgeCheck, Camera, Clapperboard, EllipsisVertical, Grid3X3, Loader2, Link2,
-  MessageCircle, Play, UserRound, UserPlus,
+  BadgeCheck, Bookmark, Building2, Camera, Clapperboard, EllipsisVertical,
+  GraduationCap, Grid3X3, Layers, Link2, Loader2, Lock, MessageCircle, Play,
+  Search, Share2, UserPlus, UserRound, X,
 } from 'lucide-react'
 import * as db from '../lib/db'
 import {
   fetchCachedRelation, fetchMutualList, peekCachedRelation, readCachedRelation,
   relationshipExplanation, type MutualPerson, type SocialRelation,
 } from '../lib/socialGraph'
+import { tapHaptic } from '../platform/haptics'
 import { publicWebOrigin } from '../platform/platform'
+import { shareLink } from '../platform/share'
 import { onAppResume } from '../platform/lifecycle'
 import type { CampusPost, Caps, College, PersonResult, Profile as DbProfile, ProfileStats } from '../lib/db'
 import { friendlyMessage, initialsFor } from '../lib/db'
@@ -64,10 +67,20 @@ export default function Profile({ profileId, myUserId, colleges, isMember, caps,
   /** the caller's real relation to this member (0065); null = nothing to say */
   const [relation, setRelation] = useState<SocialRelation | null>(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [settingsInitialView, setSettingsInitialView] = useState<'menu' | 'account'>('menu')
+  const [avatarLightboxOpen, setAvatarLightboxOpen] = useState(false)
+  const [memberQuery, setMemberQuery] = useState('')
   const [verifyNote, setVerifyNote] = useState<string | null>(null)
   const [note, setNote] = useState<string | null>(null)
   const noteTimer = useRef<number | undefined>(undefined)
   useEffect(() => () => { if (noteTimer.current) window.clearTimeout(noteTimer.current) }, [])
+
+  // Keep top/bottom chrome synced whenever switching between Profile and Settings
+  // or between Posts/Reels grids or another member's profile.
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    window.dispatchEvent(new CustomEvent('campus:chrome-reset'))
+  }, [settingsOpen, followTab, profileId])
 
   const isSelf = !profileId || profileId === myUserId
 
@@ -244,6 +257,7 @@ export default function Profile({ profileId, myUserId, colleges, isMember, caps,
     if (!stats || !profile) return
     const req = ++listReqRef.current
     const targetProfileId = profile.id
+    setMemberQuery('')
     setMemberList({ mode, rows: [] })
     if (mode === 'followers' && stats.followerCount === 0) return
     if (mode === 'following' && stats.followingCount === 0) return
@@ -321,6 +335,24 @@ export default function Profile({ profileId, myUserId, colleges, isMember, caps,
     }
   }
 
+  async function shareProfile() {
+    if (!profile) return
+    tapHaptic(4)
+    const base = `${publicWebOrigin()}${window.location.pathname}`
+    const link = profile.username ? `${base}#u/${profile.username}` : base
+    const label = profile.display_name?.trim() || (profile.username ? `@${profile.username}` : 'CAMPUS member')
+    const outcome = await shareLink({
+      title: `${label} on CAMPUS`,
+      text: profile.username ? `Check out @${profile.username} on CAMPUS` : `Connect with ${label} on CAMPUS`,
+      url: link,
+    })
+    if (outcome === 'copied') {
+      showNote(profile.username ? 'Profile link copied to clipboard.' : 'CAMPUS link copied.')
+    } else if (outcome === 'failed') {
+      showNote(`Could not share — link: ${link}`)
+    }
+  }
+
   function showNote(message: string) {
     setNote(message)
     if (noteTimer.current) window.clearTimeout(noteTimer.current)
@@ -344,12 +376,13 @@ export default function Profile({ profileId, myUserId, colleges, isMember, caps,
         colleges={colleges}
         userId={myUserId}
         caps={caps}
+        initialView={settingsInitialView}
         patchProfile={patchProfile}
         reloadProfile={reloadProfile}
         onOpenConsent={onOpenConsent}
         onOpenBookmarks={() => { setSettingsOpen(false); onOpenBookmarks?.() }}
         onSignOut={onSignOut}
-        onClose={() => { setSettingsOpen(false); void load() }}
+        onClose={() => { setSettingsOpen(false); setSettingsInitialView('menu'); void load() }}
       />
     )
   }
@@ -385,58 +418,81 @@ export default function Profile({ profileId, myUserId, colleges, isMember, caps,
       ? `Sem ${profile.semester}`
       : null
 
-  const academicDetails = [
-    academicInfo?.programName ?? profile.course ?? null,
-    academicInfo?.departmentName ?? profile.department ?? null,
-    displayYear,
-    displaySem,
-  ].filter(Boolean).join(' · ') as string
-  const academic = academicDetails || null
+  const academicProgram = academicInfo?.programName ?? profile.course ?? null
+  const academicDepartment = academicInfo?.departmentName ?? profile.department ?? null
+  const academicPills = [academicProgram, academicDepartment, displayYear, displaySem].filter(Boolean) as string[]
+  const locationLabel = [campusName, locality, academicInfo?.groupName].filter(Boolean).join(' · ')
+  const hasAcademicCard = Boolean(institutionName || locationLabel || academicPills.length > 0)
   const hasUsername = Boolean(profile.username)
 
   const kindLabel = (post: CampusPost) => post.kind === 'confession' ? 'Confession'
     : post.kind === 'poll' ? 'Poll'
     : post.kind === 'reel' ? 'Reel' : 'Post'
 
+  const filteredMembers = memberQuery.trim()
+    ? memberList.rows.filter(person => {
+        const q = memberQuery.trim().toLowerCase()
+        return person.displayName.toLowerCase().includes(q)
+          || (person.username ?? '').toLowerCase().includes(q)
+          || (person.collegeShort ?? '').toLowerCase().includes(q)
+      })
+    : memberList.rows
+
   return (
     <section className="profile-page">
       <div className="profile-head">
         <div className="profile-hero">
-          <span className="avatar profile-avatar">
-            <AvatarImage
-              src={profile.avatar_url}
-              fallback={initialsFor(display, profile.username ?? '')}
-              alt={`${display}'s profile photo`}
-              loading="eager"
-            />
-          </span>
+          <button
+            type="button"
+            className="profile-avatar-btn"
+            onClick={() => { tapHaptic(4); setAvatarLightboxOpen(true) }}
+            aria-label={`View ${display}'s profile photo`}
+          >
+            <span className="avatar profile-avatar">
+              <AvatarImage
+                src={profile.avatar_url}
+                fallback={initialsFor(display, profile.username ?? '')}
+                alt={`${display}'s profile photo`}
+                loading="eager"
+              />
+            </span>
+            {isSelf && !profile.avatar_url && (
+              <span className="profile-avatar-badge" aria-hidden="true">
+                <Camera size={12} />
+              </span>
+            )}
+          </button>
+
           <div className="profile-identity">
             <h1>
-              {display}
+              <span>{display}</span>
               {profile.is_verified && <BadgeCheck size={17} className="verified-tick" aria-label="Verified"/>}
-              {profile.is_private && <span className="profile-private-chip">private</span>}
+              {profile.is_private && (
+                <span className="profile-private-chip">
+                  <Lock size={10} aria-hidden="true" /> private
+                </span>
+              )}
             </h1>
             <small className={hasUsername ? undefined : 'profile-username-empty'}>
               {hasUsername ? `@${profile.username}` : 'no username yet'}
             </small>
-            {(institutionName || academic) && (
-              <span className="profile-institution" title={institutionName ?? undefined}>
-                {institutionName ?? 'No college set'}
-              </span>
-            )}
-            {(campusName || locality || academicInfo?.groupName || academic) && (
-              <span className="profile-meta-chip">
-                {[campusName, locality, academicInfo?.groupName, academic].filter(Boolean).join(' · ')}
-              </span>
+            {college && (
+              <span className="profile-college-tag">{college}</span>
             )}
           </div>
+
           <div className="profile-head-tools">
-            <button className="icon-button" aria-label="Copy profile link" onClick={() => void copyProfileLink()}>
-              <Link2 size={19}/>
+            <button type="button" className="icon-button" aria-label="Copy profile link" onClick={() => void copyProfileLink()}>
+              <Link2 size={18}/>
             </button>
             {isSelf && (
-              <button className="icon-button profile-settings-trigger" aria-label="Edit profile and settings" onClick={() => setSettingsOpen(true)}>
-                <EllipsisVertical size={21}/>
+              <button
+                type="button"
+                className="icon-button profile-settings-trigger"
+                aria-label="Settings and activity"
+                onClick={() => { tapHaptic(4); setSettingsInitialView('menu'); setSettingsOpen(true) }}
+              >
+                <EllipsisVertical size={20}/>
               </button>
             )}
           </div>
@@ -446,29 +502,28 @@ export default function Profile({ profileId, myUserId, colleges, isMember, caps,
           <p className="profile-bio"><RichText text={profile.bio} onMention={onOpenMention} onHashtag={onOpenHashtag}/></p>
         )}
 
-        <div className="profile-actions">
-          {isSelf ? (
-            <>
-              <button className="profile-edit" onClick={() => setSettingsOpen(true)}>
-                <UserRound size={14}/> Edit profile
-              </button>
-            </>
-          ) : (
-            <>
-              {isAdminViewer && (
-                <button className="profile-follow is-following" disabled={verifyBusy} onClick={() => void toggleVerified()}>
-                  {verifyBusy ? <Loader2 size={14} className="search-spin"/> : <BadgeCheck size={14}/>} {profile.is_verified ? 'Unverify' : 'Verify'}
-                </button>
-              )}
-              <button className={`profile-follow ${following ? 'is-following' : ''}`} disabled={followBusy} onClick={() => void toggleFollow()}>
-                {followBusy ? <Loader2 size={14} className="search-spin"/> : following ? <><UserRound size={14}/> Following</> : <><UserPlus size={14}/> Follow</>}
-              </button>
-              <button className="profile-message" onClick={() => onMessagePerson(profile.id)}>
-                <MessageCircle size={14}/> {following ? 'Message' : 'Chat request'}
-              </button>
-            </>
-          )}
-        </div>
+        {hasAcademicCard && (
+          <div className="profile-academic-card">
+            {institutionName && (
+              <div className="profile-academic-inst">
+                <Building2 size={14} className="profile-academic-icon" aria-hidden="true" />
+                <div className="profile-academic-copy">
+                  <span className="profile-institution" title={institutionName}>{institutionName}</span>
+                  {locationLabel && <small className="profile-academic-loc">{locationLabel}</small>}
+                </div>
+              </div>
+            )}
+            {academicPills.length > 0 && (
+              <div className="profile-academic-pills">
+                <GraduationCap size={13} className="profile-academic-icon" aria-hidden="true" />
+                {academicPills.map((item, idx) => (
+                  <span key={idx} className="profile-meta-chip">{item}</span>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
         {relation && (
           <div className="profile-relation" aria-label={relationshipExplanation(relation).join(', ')}>
             {(relation.mutual || relation.followsMe) && (
@@ -477,7 +532,7 @@ export default function Profile({ profileId, myUserId, colleges, isMember, caps,
               </span>
             )}
             {relation.commonFollowing > 0 && (
-              <button className="profile-relation-chip is-link" onClick={() => void openMemberList('mutuals')}>
+              <button type="button" className="profile-relation-chip is-link" onClick={() => void openMemberList('mutuals')}>
                 {relation.commonFollowing === 1
                   ? '1 mutual connection'
                   : `${relation.commonFollowing} mutual connections`}
@@ -492,63 +547,71 @@ export default function Profile({ profileId, myUserId, colleges, isMember, caps,
             {relation.sameDepartment && <span className="profile-relation-chip">Same department</span>}
           </div>
         )}
-        {verifyNote && <div className="settings-note">{verifyNote}</div>}
-        {note && <div className="settings-note" role="status">{note}</div>}
 
         {stats && (
           <div className="profile-stats">
-            <button className={followTab === 'post' ? 'on' : ''} onClick={() => setFollowTab('post')} aria-label={`Posts: ${stats.postCount}. Switch to posts`}>
+            <button type="button" className={followTab === 'post' ? 'on' : ''} onClick={() => setFollowTab('post')} aria-label={`Posts: ${stats.postCount}. Switch to posts`}>
               <b>{stats.postCount}</b><span>{stats.postCount === 1 ? 'post' : 'posts'}</span>
             </button>
-            <button className={followTab === 'reel' ? 'on' : ''} onClick={() => setFollowTab('reel')} aria-label={`Reels: ${stats.reelCount}. Switch to reels`}>
+            <button type="button" className={followTab === 'reel' ? 'on' : ''} onClick={() => setFollowTab('reel')} aria-label={`Reels: ${stats.reelCount}. Switch to reels`}>
               <b>{stats.reelCount}</b><span>{stats.reelCount === 1 ? 'reel' : 'reels'}</span>
             </button>
-            <button onClick={() => void openMemberList('followers')} aria-label={`Followers: ${stats.followerCount}. Open list`}>
+            <button type="button" onClick={() => void openMemberList('followers')} aria-label={`Followers: ${stats.followerCount}. Open list`}>
               <b>{stats.followerCount}</b><span>{stats.followerCount === 1 ? 'follower' : 'followers'}</span>
             </button>
-            <button onClick={() => void openMemberList('following')} aria-label={`Following: ${stats.followingCount}. Open list`}>
+            <button type="button" onClick={() => void openMemberList('following')} aria-label={`Following: ${stats.followingCount}. Open list`}>
               <b>{stats.followingCount}</b><span>following</span>
             </button>
           </div>
         )}
-      </div>
 
-      {memberList.mode && (
-        <div className="profile-list-panel">
-          <h3>
-            {memberList.mode === 'followers'
-              ? 'Followers'
-              : memberList.mode === 'following'
-                ? 'Following'
-                : 'Mutual connections'}
-          </h3>
-          {listLoading && <div className="search-hint"><Loader2 size={15} className="search-spin"/>Loading…</div>}
-          {!listLoading && memberList.rows.length === 0 && (
-            <div className="search-hint">
-              {memberList.mode === 'mutuals'
-                ? 'No accounts you both follow yet — mutual connections appear here.'
-                : 'Nobody here yet — follows appear as members follow each other.'}
-            </div>
-          )}
-          {memberList.rows.map(person => (
-            <div key={person.id} className="search-row">
-              <button className="search-row-link" onClick={() => onOpenMention(person.id)} aria-label={`Open ${person.displayName}'s profile`}>
-                <span className="avatar small">
-                  <AvatarImage src={person.avatarUrl} fallback={initialsFor(person.displayName, person.username ?? '')} />
-                </span>
-                <span className="search-row-copy">
-                  <b>{person.displayName}</b>
-                  <small>{person.username ? `@${person.username}` : ''}{person.isPrivate ? ' · private' : ''}</small>
-                </span>
+        <div className="profile-actions">
+          {isSelf ? (
+            <>
+              <button
+                type="button"
+                className="profile-edit"
+                onClick={() => { tapHaptic(4); setSettingsInitialView('account'); setSettingsOpen(true) }}
+              >
+                <UserRound size={15}/> Edit profile
               </button>
-              {!isSelf && person.id !== myUserId && (
-                <button className="search-message" onClick={() => onMessagePerson(person.id)}><MessageCircle size={13}/> Message</button>
+              <button type="button" className="profile-share" onClick={() => void shareProfile()}>
+                <Share2 size={15}/> Share profile
+              </button>
+              {onOpenBookmarks && (
+                <button
+                  type="button"
+                  className="profile-saved-btn"
+                  aria-label="Saved posts"
+                  title="Saved posts"
+                  onClick={() => { tapHaptic(4); onOpenBookmarks() }}
+                >
+                  <Bookmark size={16}/>
+                </button>
               )}
-            </div>
-          ))}
-          <button className="text-button profile-list-close" onClick={() => setMemberList({ mode: null, rows: [] })}>Close</button>
+            </>
+          ) : (
+            <>
+              {isAdminViewer && (
+                <button type="button" className="profile-follow is-following" disabled={verifyBusy} onClick={() => void toggleVerified()}>
+                  {verifyBusy ? <Loader2 size={14} className="search-spin"/> : <BadgeCheck size={14}/>} {profile.is_verified ? 'Unverify' : 'Verify'}
+                </button>
+              )}
+              <button type="button" className={`profile-follow ${following ? 'is-following' : ''}`} disabled={followBusy} onClick={() => void toggleFollow()}>
+                {followBusy ? <Loader2 size={14} className="search-spin"/> : following ? <><UserRound size={14}/> Following</> : <><UserPlus size={14}/> Follow</>}
+              </button>
+              <button type="button" className="profile-message" onClick={() => onMessagePerson(profile.id)}>
+                <MessageCircle size={14}/> {following ? 'Message' : 'Chat request'}
+              </button>
+              <button type="button" className="profile-saved-btn" aria-label="Share profile" onClick={() => void shareProfile()}>
+                <Share2 size={15}/>
+              </button>
+            </>
+          )}
         </div>
-      )}
+        {verifyNote && <div className="settings-note">{verifyNote}</div>}
+        {note && <div className="settings-note" role="status">{note}</div>}
+      </div>
 
       {locked ? (
         <div className="profile-locked">
@@ -559,16 +622,16 @@ export default function Profile({ profileId, myUserId, colleges, isMember, caps,
       ) : (
         <>
           <div className="profile-segment" role="tablist" aria-label={`${display}'s uploads`}>
-            <button role="tab" aria-selected={followTab === 'post'} className={followTab === 'post' ? 'on' : ''} onClick={() => setFollowTab('post')}>
-              <Grid3X3 size={14}/> Posts
+            <button type="button" role="tab" aria-selected={followTab === 'post'} className={followTab === 'post' ? 'on' : ''} onClick={() => setFollowTab('post')}>
+              <Grid3X3 size={15}/> Posts
             </button>
-            <button role="tab" aria-selected={followTab === 'reel'} className={followTab === 'reel' ? 'on' : ''} onClick={() => setFollowTab('reel')}>
-              <Clapperboard size={14}/> Reels
+            <button type="button" role="tab" aria-selected={followTab === 'reel'} className={followTab === 'reel' ? 'on' : ''} onClick={() => setFollowTab('reel')}>
+              <Clapperboard size={15}/> Reels
             </button>
           </div>
 
           {postsLoading ? (
-            <div className="profile-grid" aria-hidden="true">
+            <div className={`profile-grid ${followTab === 'reel' ? 'is-reels' : 'is-posts'}`} aria-hidden="true">
               {Array.from({ length: 6 }, (_, i) => <div key={i} className="profile-grid-item skeleton-tile"><span className="skeleton-fill"/></div>)}
             </div>
           ) : posts.length === 0 ? (
@@ -579,13 +642,13 @@ export default function Profile({ profileId, myUserId, colleges, isMember, caps,
                 ? `Share your first ${followTab === 'reel' ? 'reel' : 'post'} with your campus.`
                 : 'When they post, it appears here.'}</p>
               {isSelf && onCreatePost && (
-                <button className="profile-empty-cta" onClick={() => onCreatePost(followTab === 'reel' ? 'reel' : 'post')}>
+                <button type="button" className="profile-empty-cta" onClick={() => onCreatePost(followTab === 'reel' ? 'reel' : 'post')}>
                   {followTab === 'reel' ? 'Create your first reel' : 'Create your first post'}
                 </button>
               )}
             </div>
           ) : (
-             <div className="profile-grid">
+             <div className={`profile-grid ${followTab === 'reel' ? 'is-reels' : 'is-posts'}`}>
                {posts.map(post => (
                  <ProfileGridTile
                    key={post.id}
@@ -598,6 +661,130 @@ export default function Profile({ profileId, myUserId, colleges, isMember, caps,
            )}
          </>
        )}
+
+      {memberList.mode && (
+        <div
+          className="overlay profile-sheet-overlay"
+          onClick={e => { if (e.target === e.currentTarget) setMemberList({ mode: null, rows: [] }) }}
+        >
+          <div className="bottom-sheet profile-members-sheet" role="dialog" aria-modal="true" aria-label={memberList.mode}>
+            <span className="sheet-grabber" aria-hidden="true" />
+            <div className="profile-sheet-head">
+              <h3>
+                {memberList.mode === 'followers'
+                  ? 'Followers'
+                  : memberList.mode === 'following'
+                    ? 'Following'
+                    : 'Mutual connections'}
+              </h3>
+              <button
+                type="button"
+                className="icon-button"
+                aria-label="Close list"
+                onClick={() => setMemberList({ mode: null, rows: [] })}
+              >
+                <X size={18} />
+              </button>
+            </div>
+            {!listLoading && memberList.rows.length > 5 && (
+              <label className="profile-sheet-search">
+                <Search size={14} aria-hidden="true" />
+                <input
+                  type="search"
+                  value={memberQuery}
+                  onChange={e => setMemberQuery(e.target.value)}
+                  placeholder="Filter by name or @username…"
+                />
+              </label>
+            )}
+            <div className="profile-sheet-body">
+              {listLoading && <div className="search-hint"><Loader2 size={15} className="search-spin"/>Loading…</div>}
+              {!listLoading && filteredMembers.length === 0 && (
+                <div className="search-hint">
+                  {memberList.rows.length > 0
+                    ? 'No matching people.'
+                    : memberList.mode === 'mutuals'
+                      ? 'No accounts you both follow yet — mutual connections appear here.'
+                      : 'Nobody here yet — follows appear as members follow each other.'}
+                </div>
+              )}
+              {filteredMembers.map(person => (
+                <div key={person.id} className="search-row">
+                  <button
+                    type="button"
+                    className="search-row-link"
+                    onClick={() => { setMemberList({ mode: null, rows: [] }); onOpenMention(person.id) }}
+                    aria-label={`Open ${person.displayName}'s profile`}
+                  >
+                    <span className="avatar small">
+                      <AvatarImage src={person.avatarUrl} fallback={initialsFor(person.displayName, person.username ?? '')} />
+                    </span>
+                    <span className="search-row-copy">
+                      <b>
+                        {person.displayName}
+                        {person.isVerified && <BadgeCheck size={13} className="verified-tick" aria-label="Verified" />}
+                      </b>
+                      <small>{person.username ? `@${person.username}` : ''}{person.collegeShort ? ` · ${person.collegeShort}` : ''}{person.isPrivate ? ' · private' : ''}</small>
+                    </span>
+                  </button>
+                  {person.id !== myUserId && (
+                    <button
+                      type="button"
+                      className="search-message"
+                      onClick={() => { setMemberList({ mode: null, rows: [] }); onMessagePerson(person.id) }}
+                    >
+                      <MessageCircle size={13}/> Message
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {avatarLightboxOpen && (
+        <div
+          className="overlay profile-avatar-overlay"
+          onClick={e => { if (e.target === e.currentTarget) setAvatarLightboxOpen(false) }}
+        >
+          <div className="profile-avatar-lightbox" role="dialog" aria-modal="true" aria-label={`${display}'s profile photo`}>
+            <button
+              type="button"
+              className="icon-button profile-lightbox-close"
+              aria-label="Close photo"
+              onClick={() => setAvatarLightboxOpen(false)}
+            >
+              <X size={20} />
+            </button>
+            <div className="profile-lightbox-ring">
+              <AvatarImage
+                src={profile.avatar_url}
+                fallback={initialsFor(display, profile.username ?? '')}
+                alt={`${display}'s profile photo`}
+                loading="eager"
+              />
+            </div>
+            <div className="profile-lightbox-meta">
+              <b>{display}</b>
+              {hasUsername && <span>@{profile.username}</span>}
+            </div>
+            {isSelf && (
+              <button
+                type="button"
+                className="profile-lightbox-cta"
+                onClick={() => {
+                  setAvatarLightboxOpen(false)
+                  setSettingsInitialView('account')
+                  setSettingsOpen(true)
+                }}
+              >
+                <Camera size={15} /> {profile.avatar_url ? 'Update profile photo' : 'Add profile photo'}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
     </section>
   )
 }
@@ -610,7 +797,7 @@ function ProfileSkeleton() {
         <span className="skeleton-fill skeleton-avatar"/>
         <span className="skeleton-fill skeleton-name"/>
       </div>
-      <div className="profile-grid">
+      <div className="profile-grid is-posts">
         {Array.from({ length: 6 }, (_, i) => <div key={i} className="profile-grid-item skeleton-tile"><span className="skeleton-fill"/></div>)}
       </div>
     </>
@@ -631,9 +818,11 @@ function ProfileGridTile({ post, onOpen, kindLabel }: {
   useEffect(() => { retriedRef.current = false }, [post.id])
   const media = signed.ready ? (signed.urls[0] ?? null) : null
   const isVideo = post.kind === 'reel' || (media ? /\.(mp4|webm|mov)(\?|$)/i.test(media) : false)
+  const isMulti = (post.media?.length ?? 0) > 1
   const excerpt = (post.body ?? '').trim()
   return (
     <button
+      type="button"
       className={`profile-grid-item${media ? '' : ' is-text'}${!signed.ready ? ' is-loading' : ''}`}
       onClick={onOpen}
       aria-label={excerpt ? excerpt.slice(0, 70) : 'Open this post'}
@@ -657,6 +846,7 @@ function ProfileGridTile({ post, onOpen, kindLabel }: {
                     />)
               : <img src={media} alt="" loading="lazy" decoding="async" onError={e => { e.currentTarget.style.display = 'none' }}/>}
             {isVideo && <span className="grid-play" aria-hidden="true"><Play size={15} fill="currentColor"/></span>}
+            {!isVideo && isMulti && <span className="grid-multi" aria-hidden="true"><Layers size={13}/></span>}
             <span className="tile-foot">
               <span>{post.time}</span>
               {(post.likes > 0 || post.comments > 0) && (
