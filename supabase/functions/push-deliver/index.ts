@@ -38,6 +38,7 @@
 
 import { createClient } from 'npm:@supabase/supabase-js@2'
 import webpush from 'npm:web-push@3.6.7'
+import { FcmClient, encodeBase64UrlBytes as base64url } from '../_shared/fcm.ts'
 
 // Delivery bearer: prefer our own secret (set via `supabase secrets set
 // CAMPUS_DELIVERY_TOKEN=<service_role key>`) so callers authenticate against a
@@ -53,31 +54,11 @@ const VAPID_SUBJECT = Deno.env.get('VAPID_SUBJECT') ?? 'mailto:campus@noreply.ex
 
 /* FCM HTTP v1 (native Android/iOS tokens). The service-account JSON never
    leaves the server side; the OAuth access token is minted per hour. */
-type ServiceAccount = { project_id: string; client_email: string; private_key: string }
-let fcmAccount: ServiceAccount | null = null
-{
-  const raw = Deno.env.get('FCM_SERVICE_ACCOUNT') ?? ''
-  if (raw) {
-    try {
-      const parsed = JSON.parse(raw) as ServiceAccount
-      if (parsed.project_id && parsed.client_email && parsed.private_key) {
-        fcmAccount = parsed
-      } else {
-        console.error(
-          '[push-deliver] FCM_SERVICE_ACCOUNT is set but incomplete — need project_id, client_email and private_key. Android delivery is off.',
-        )
-      }
-    } catch (err) {
-      // A pasted secret is the easiest thing to mangle (quotes, a trailing
-      // newline, the file wrapped in prose). Say so instead of failing silently.
-      console.error(
-        '[push-deliver] FCM_SERVICE_ACCOUNT is set but is not valid JSON — Android delivery is off:',
-        err instanceof Error ? err.message : err,
-      )
-    }
-  }
+const fcmClient = new FcmClient((key) => Deno.env.get(key))
+const fcmAccount = fcmClient.account
+if (fcmClient.configError && Deno.env.get('FCM_SERVICE_ACCOUNT')) {
+  console.error('[push-deliver] ' + fcmClient.configError)
 }
-let fcmToken: { value: string; expiresAt: number } | null = null
 
 /* APNs HTTP/2 (native iOS tokens). The .p8 key never leaves the server side;
    the ES256 provider JWT is reused for up to 50 minutes (Apple allows 60). */
@@ -144,49 +125,7 @@ const MAX_ATTEMPTS = 3
 /** Deliver only rows whose scheduled attempt time has arrived. */
 const RETRY_BACKOFF_MINUTES = [1, 5, 30]
 
-/* ---- FCM HTTP v1 (Android) -------------------------------------------- */
-
-function base64url(bytes: Uint8Array): string {
-  let bin = ''
-  for (const b of bytes) bin += String.fromCharCode(b)
-  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
-}
-
-async function fcmAccessToken(): Promise<string> {
-  if (!fcmAccount) throw new Error('FCM not configured')
-  if (fcmToken && fcmToken.expiresAt > Date.now() + 60_000) return fcmToken.value
-  const pem = fcmAccount.private_key
-    .replace('-----BEGIN PRIVATE KEY-----', '')
-    .replace('-----END PRIVATE KEY-----', '')
-    .replace(/\s+/g, '')
-  const der = Uint8Array.from(atob(pem), c => c.charCodeAt(0))
-  const key = await crypto.subtle.importKey(
-    'pkcs8', der,
-    { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
-    false, ['sign'],
-  )
-  const now = Math.floor(Date.now() / 1000)
-  const enc = new TextEncoder()
-  const header = base64url(enc.encode(JSON.stringify({ alg: 'RS256', typ: 'JWT' })))
-  const claims = base64url(enc.encode(JSON.stringify({
-    iss: fcmAccount.client_email,
-    scope: 'https://www.googleapis.com/auth/firebase.messaging',
-    aud: 'https://oauth2.googleapis.com/token',
-    iat: now,
-    exp: now + 3600,
-  })))
-  const signature = await crypto.subtle.sign('RSASSA-PKCS1-v1_5', key, enc.encode(`${header}.${claims}`))
-  const assertion = `${header}.${claims}.${base64url(new Uint8Array(signature))}`
-  const res = await fetch('https://oauth2.googleapis.com/token', {
-    method: 'POST',
-    headers: { 'content-type': 'application/x-www-form-urlencoded' },
-    body: `grant_type=${encodeURIComponent('urn:ietf:params:oauth:grant-type:jwt-bearer')}&assertion=${assertion}`,
-  })
-  if (!res.ok) throw new Error(`FCM auth failed: ${res.status}`)
-  const json = await res.json() as { access_token: string; expires_in: number }
-  fcmToken = { value: json.access_token, expiresAt: Date.now() + json.expires_in * 1000 }
-  return fcmToken.value
-}
+/* ---- FCM HTTP v1 (Android via _shared/fcm.ts) --------------------------- */
 
 /** campus:// twin of the hash url — the native notification builder turns
  *  it into the tap/action intent (the app's existing deep-link handler
@@ -200,7 +139,7 @@ function nativeLink(url: string): string {
   return kind ? `campus://${kind}/${m[2]}` : ''
 }
 
-/** Returns false when the token is dead (unregistered/mismatched sender).
+/** Returns 'stale' when the token is dead (unregistered/mismatched sender).
  *
  *  Android receives DATA-ONLY messages on purpose: system-rendered
  *  notification messages cannot carry action buttons (Like/Reply) or a
@@ -208,9 +147,8 @@ function nativeLink(url: string): string {
  *  The app's CampusMessagingService builds the real notification — icon,
  *  accent color, BigText, channels, actions — from this data block. iOS
  *  stays on plain APNs alerts (see sendApns). */
-async function sendFcm(device: DeviceTokenRow, payload: QueueRow['payload']): Promise<'ok' | 'stale' | 'failed'> {
+async function sendFcm(device: DeviceTokenRow, payload: QueueRow['payload'] & Record<string, unknown>): Promise<'ok' | 'stale' | 'failed'> {
   if (!fcmAccount) return 'failed'
-  const accessToken = await fcmAccessToken()
   const tag = String(payload.tag ?? 'campus')
   const data: Record<string, string> = {
     title: String(payload.title ?? 'CAMPUS'),
@@ -228,26 +166,7 @@ async function sendFcm(device: DeviceTokenRow, payload: QueueRow['payload']): Pr
   if (payload.sender_name) data.sender_name = String(payload.sender_name)
   if (payload.post_id) data.post_id = String(payload.post_id)
   if (payload.comment_id) data.comment_id = String(payload.comment_id)
-  const res = await fetch(`https://fcm.googleapis.com/v1/projects/${fcmAccount.project_id}/messages:send`, {
-    method: 'POST',
-    headers: { authorization: `Bearer ${accessToken}`, 'content-type': 'application/json' },
-    body: JSON.stringify({
-      message: {
-        token: device.token,
-        data,
-        android: { priority: 'high' },
-      },
-    }),
-  })
-  if (res.ok) return 'ok'
-  if (res.status === 401) { fcmToken = null; return 'failed' }
-  if (res.status === 404) return 'stale'
-  if (res.status === 400) {
-    const json = await res.json().catch(() => null) as { error?: { status?: string; details?: { errorCode?: string }[] } } | null
-    const code = json?.error?.details?.find(d => d.errorCode)?.errorCode ?? json?.error?.status ?? ''
-    if (code === 'UNREGISTERED' || code === 'SENDER_ID_MISMATCH' || code === 'THIRD_PARTY_AUTH_ERROR') return 'stale'
-  }
-  return 'failed'
+  return fcmClient.sendDataMessage({ token: device.token, data })
 }
 
 /* ---- APNs HTTP/2 (iOS) ------------------------------------------------ */

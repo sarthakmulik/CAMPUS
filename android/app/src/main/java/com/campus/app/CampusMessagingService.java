@@ -69,7 +69,38 @@ public class CampusMessagingService extends MessagingService {
     public void onMessageReceived(@NonNull RemoteMessage remoteMessage) {
         super.onMessageReceived(remoteMessage);
         Map<String, String> data = remoteMessage.getData();
-        if (data.isEmpty() || appVisible) return;
+        if (data.isEmpty()) return;
+
+        String signalType = orEmpty(data.get("type"));
+        if ("call_ended".equals(signalType) || "call_accepted_elsewhere".equals(signalType)) {
+            String endedCallId = orEmpty(data.get("call_id"));
+            CampusCallRingManager.stopAll(this, endedCallId);
+            if (!endedCallId.isEmpty() && CampusCallPlugin.hasLiveWebView()) {
+                CampusCallPlugin.dispatchOrQueueAction("ended", endedCallId);
+            }
+            return;
+        }
+        if ("incoming_call".equals(signalType)) {
+            String callId = orEmpty(data.get("call_id"));
+            String expiresAt = orEmpty(data.get("expires_at"));
+            if (!expiresAt.isEmpty() && parseWhen(expiresAt) <= System.currentTimeMillis()) {
+                return;
+            }
+            if (appVisible) {
+                // App is open in foreground: deliver directly to JS CallProvider
+                if (!callId.isEmpty()) {
+                    CampusCallPlugin.dispatchOrQueueAction("incoming", callId);
+                }
+                return;
+            }
+            String callerName = orEmpty(data.get("caller_name"));
+            String groupTitle = orEmpty(data.get("group_title"));
+            boolean isGroup = "group".equals(orEmpty(data.get("call_type")));
+            CampusCallRingManager.showIncomingCallNotification(this, callId, callerName, groupTitle, isGroup);
+            return;
+        }
+
+        if (appVisible) return;
         postNotification(data);
     }
 
@@ -328,6 +359,7 @@ public class CampusMessagingService extends MessagingService {
                 "Follows, likes, comments, mentions and campus activity");
         makeChannelStatic(nm, CHANNEL_MESSAGES, "Messages",
                 "Direct and community chat messages");
+        CampusCallRingManager.ensureIncomingChannel(ctx);
     }
 
     private static void makeChannelStatic(NotificationManager nm, String id, String name, String description) {

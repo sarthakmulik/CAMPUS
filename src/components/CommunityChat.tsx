@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import {
   ArrowDown, ArrowLeft, CornerUpLeft, FileText, Image as ImageIcon, MessageSquare, Pencil,
-  Plus, Reply, Search, Send, SmilePlus, Trash2, X,
+  Pin, Plus, Reply, Search, Send, SmilePlus, Trash2, X,
 } from 'lucide-react'
 import * as db from '../lib/db'
 import * as cm from '../lib/communities'
@@ -23,6 +24,9 @@ type Props = {
   isModerator: boolean
   notify: (message: string) => void
   onOpenMention: (profileId: string) => void
+  /** Pass 2: portal host in the community detail identity strip where the
+      chat search + pinned-message tools live (null while another tab is up). */
+  toolsHost?: HTMLElement | null
 }
 
 const REACTIONS = ['👍', '❤️', '😂', '🎉', '🙏', '🔥', '👀', '💯']
@@ -60,7 +64,7 @@ function tombstonePatch(message: ChatMessage, at: string, removerId: string | nu
   return entity
 }
 
-export default function CommunityChat({ communityId, identity, isModerator, notify, onOpenMention }: Props) {
+export default function CommunityChat({ communityId, identity, isModerator, notify, onOpenMention, toolsHost = null }: Props) {
   const [conversationId, setConversationId] = useState<string | null>(null)
   const convIdRef = useRef<string | null>(null)
   convIdRef.current = conversationId
@@ -106,6 +110,7 @@ export default function CommunityChat({ communityId, identity, isModerator, noti
   const [searchError, setSearchError] = useState<string | null>(null)
 
   const [pins, setPins] = useState<ChatMessage[]>([])
+  const [pinsOpen, setPinsOpen] = useState(false)
   const [highlightId, setHighlightId] = useState<string | null>(null)
   const [atBottom, setAtBottom] = useState(true)
   const [newBelow, setNewBelow] = useState(0)
@@ -136,6 +141,7 @@ export default function CommunityChat({ communityId, identity, isModerator, noti
 
   useEffect(() => { atBottomRef.current = atBottom }, [atBottom])
   useEffect(() => { threadRootRef.current = threadRoot?.id ?? null }, [threadRoot])
+  useEffect(() => { if (!toolsHost) setPinsOpen(false) }, [toolsHost])
 
   /* ---------------------------------------------------------------- */
   /* opening the channel + loading history + pins                     */
@@ -724,6 +730,7 @@ export default function CommunityChat({ communityId, identity, isModerator, noti
   const openThread = useCallback(async (message: ChatMessage) => {
     const targetConv = convIdRef.current
     setMenuFor(null)
+    setPinsOpen(false)
     setThreadRoot(message)
     setThreadLoading(true)
     setThreadMsgs([])
@@ -773,11 +780,11 @@ export default function CommunityChat({ communityId, identity, isModerator, noti
   /* ---------------------------------------------------------------- */
 
   useMenuDismiss(
-    Boolean(menuFor || pickerFor || mentionQuery),
-    () => { setMenuFor(null); setPickerFor(null) },
+    Boolean(menuFor || pickerFor || mentionQuery || pinsOpen),
+    () => { setMenuFor(null); setPickerFor(null); setPinsOpen(false) },
     () => [],
     {
-      inside: target => Boolean(target.closest('.chat-msg-menu, .cc-reaction-picker, .cc-mentions, .chat-input-row, .cc-actions')),
+      inside: target => Boolean(target.closest('.chat-msg-menu, .cc-reaction-picker, .cc-mentions, .chat-input-row, .cc-actions, .cc-tools, .cc-pins-pop')),
       onDismissed: target => {
         // clicking elsewhere in the thread list also clears the pending mention
         if (mentionQuery && target.closest('.chat-bubble-row')) setMentionQuery(null)
@@ -1158,31 +1165,41 @@ export default function CommunityChat({ communityId, identity, isModerator, noti
     )
   }
 
-  return (
-    <section className="community-chat cc-root" aria-label="Community chat" data-no-page-swipe="true">
-      <header className="cc-head">
-        <button className="cc-head-btn" aria-label="Search this community chat"
-          aria-expanded={searchOpen}
-          onClick={() => { setSearchOpen(v => !v); setMenuFor(null); setPickerFor(null) }}>
-          <Search size={15}/> <span>Search</span>
-        </button>
-        {threadRoot && (
-          <button className="cc-head-btn" onClick={closeThread}>
-            <MessageSquare size={15}/> <span>In thread</span>
+  const chatTools = threadRoot ? null : (
+    <div className="cc-tools">
+      <button type="button" className={`cc-tool-btn${searchOpen ? ' on' : ''}`}
+        aria-label="Search this community chat" aria-expanded={searchOpen} title="Search this chat"
+        onClick={() => { setSearchOpen(v => !v); setPinsOpen(false); setMenuFor(null); setPickerFor(null) }}>
+        <Search size={16}/>
+      </button>
+      {pins.length > 0 && (
+        <div className="cc-pins-wrap">
+          <button type="button" className={`cc-tool-btn${pinsOpen ? ' on' : ''}`}
+            aria-label={`Pinned messages (${pins.length})`} aria-expanded={pinsOpen} aria-haspopup="menu"
+            title={`Pinned: ${pins[0].senderName} - ${pins[0].body ? pins[0].body.slice(0, 90) : '(attachment)'}`}
+            onClick={() => { setPinsOpen(v => !v); setMenuFor(null); setPickerFor(null) }}>
+            <Pin size={15}/><span className="cc-tool-count">{pins.length}</span>
           </button>
-        )}
-      </header>
-
-      {pins.length > 0 && !threadRoot && (
-        <div className="cc-pins">
-          <MessageSquare size={13}/>
-          <button className="cc-pin" onClick={() => void jumpToMessage(pins[0].id)}>
-            <b>{pins[0].senderName}</b>
-            <i>{pins[0].body ? pins[0].body.slice(0, 90) : '(attachment)'}</i>
-          </button>
-          {pins.length > 1 && <span className="cc-pin-count">{pins.length} pinned</span>}
+          {pinsOpen && (
+            <div className="cc-pins-pop" role="menu" aria-label="Pinned messages">
+              <b className="cc-pins-title"><Pin size={12}/> Pinned in this chat</b>
+              {pins.map(pin => (
+                <button key={pin.id} type="button" role="menuitem" className="cc-pin"
+                  onClick={() => { setPinsOpen(false); void jumpToMessage(pin.id) }}>
+                  <b>{pin.senderName}</b>
+                  <i>{pin.body ? pin.body.slice(0, 110) : '(attachment)'}</i>
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       )}
+    </div>
+  )
+
+  return (
+    <section className="community-chat cc-root" aria-label="Community chat" data-no-page-swipe="true">
+      {toolsHost && chatTools ? createPortal(chatTools, toolsHost) : null}
 
       {searchOpen && !threadRoot && (
         <div className="cc-search" role="search">
@@ -1191,7 +1208,7 @@ export default function CommunityChat({ communityId, identity, isModerator, noti
               placeholder="#tag" aria-label="Filter by hashtag"/>
             <input value={searchInput} onChange={event => setSearchInput(event.target.value.slice(0, 60))}
               placeholder="Words or a person's name" aria-label="Search this chat"/>
-            <button className="cc-head-btn" aria-label="Close search"
+            <button type="button" className="cc-search-close" aria-label="Close search"
               onClick={() => { setSearchOpen(false); setSearchInput(''); setSearchTag(''); setSearchResults([]) }}>
               <X size={15}/>
             </button>

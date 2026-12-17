@@ -35,6 +35,7 @@ import { parseSkHashLaunch, readPendingSkLaunch, savePendingSkLaunch } from './f
 import type { SkLaunchIntent } from './features/skribbl/types'
 import { parseImpHashLaunch, readPendingImpLaunch, savePendingImpLaunch } from './features/imposter/api/impLaunchStorage'
 import type { ImpLaunchIntent } from './features/imposter/types'
+import { CallProvider } from './features/calling/CallContext'
 import * as db from './lib/db'
 import { uploadPostMedia, type StorageProvider } from './services/mediaUploadService'
 import WelcomeScreen from './components/WelcomeScreen'
@@ -3769,6 +3770,14 @@ function CAMPUSApp() {
     />
   ) : null
   return (
+    <CallProvider
+      userId={user?.id ?? null}
+      userName={identity.name}
+      userAvatarUrl={profile?.avatar_url ?? null}
+      configured={configured}
+      isMember={status === 'member'}
+      notify={notify}
+    >
     <div
       className={`app-shell${dmThread && isMobileViewport() ? ' nav-hidden' : ''}${chromePersistent ? ' chrome-keep' : ''}${gameFullscreen ? ' game-fullscreen' : ''}`}
       ref={el => { shellRef.current = el }}
@@ -4700,6 +4709,7 @@ function CAMPUSApp() {
 
       {modals}
     </div>
+    </CallProvider>
   )
 }
 

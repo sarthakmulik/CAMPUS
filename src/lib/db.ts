@@ -2044,7 +2044,7 @@ export type ChatAttachment = {
 }
 
 /** The kind of CAMPUS content a message can REFERENCE (never duplicate). */
-export type ChatSharedKind = 'reel' | 'post' | 'profile' | 'listing' | 'event' | 'td_invite'
+export type ChatSharedKind = 'reel' | 'post' | 'profile' | 'listing' | 'event' | 'td_invite' | 'call_log'
 
 export type ChatMessage = {
   id: string
@@ -2660,7 +2660,9 @@ export async function sendChatMessage(
   const preview = message.sharedKind
     ? (message.sharedKind === 'td_invite'
         ? 'Sent a Truth or Dare invite'
-        : `Sent a ${message.sharedKind}`)
+        : message.sharedKind === 'call_log'
+          ? (message.body?.trim() || 'Video call')
+          : `Sent a ${message.sharedKind}`)
     : message.attachments.length > 0 && !message.body
       ? ((message.attachments[0].viewOnce || message.attachments[0].view_once)
         ? 'Sent a view-once photo'

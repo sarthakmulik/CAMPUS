@@ -21,6 +21,7 @@ import './styles.search.css'
 // Native-inset bridge: --safe-inset-* = max(env(), native measurement) for
 // every rule below that reads safe-area spacing (Android env() can lie).
 import './styles.safe-insets.css'
+import './styles.calling.css'
 
 // Native app feel: inside the Capacitor WebView, long-press must not start
 // text selection or the copy callout — selecting paragraphs like a website

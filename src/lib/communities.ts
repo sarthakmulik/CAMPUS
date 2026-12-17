@@ -604,9 +604,12 @@ export async function joinCommunity(clubId: string): Promise<'joined' | 'request
   const { data, error } = await supabase.rpc('join_club', { p_club: clubId })
   if (error) throw new Error(friendlyMessage(error))
   // Every cached browse list carries a membership flag — drop them all so the
-  // next visit shows the new state instead of a stale Join button.
-  void clientCache.invalidatePrefix('communities:', getCacheScope())
-  void clientCache.invalidatePrefix('events:', getCacheScope())
+  // next visit shows the new state instead of a stale Join button. Await the
+  // durable-store scrub so the immediate refresh cannot read the old row back.
+  await Promise.all([
+    clientCache.invalidatePrefix('communities:', getCacheScope()),
+    clientCache.invalidatePrefix('events:', getCacheScope()),
+  ])
   return (data as string) === 'requested' ? 'requested' : 'joined'
 }
 
@@ -614,15 +617,20 @@ export async function leaveCommunity(clubId: string): Promise<void> {
   if (!supabase) throw new Error('CAMPUS is not connected.')
   const { error } = await supabase.rpc('leave_club', { p_club: clubId })
   if (error) throw new Error(friendlyMessage(error))
-  void clientCache.invalidatePrefix('communities:', getCacheScope())
-  void clientCache.invalidatePrefix('events:', getCacheScope())
+  await Promise.all([
+    clientCache.invalidatePrefix('communities:', getCacheScope()),
+    clientCache.invalidatePrefix('events:', getCacheScope()),
+  ])
 }
 
 export async function cancelJoinRequest(clubId: string): Promise<void> {
   if (!supabase) throw new Error('CAMPUS is not connected.')
   const { error } = await supabase.rpc('cancel_join_request', { p_club: clubId })
   if (error) throw new Error(friendlyMessage(error))
-  void clientCache.invalidatePrefix('communities:', getCacheScope())
+  await Promise.all([
+    clientCache.invalidatePrefix('communities:', getCacheScope()),
+    clientCache.invalidatePrefix('events:', getCacheScope()),
+  ])
 }
 
 export type OnboardingClubMembershipStatus = 'active' | 'pending'
@@ -762,6 +770,12 @@ export async function respondInvite(inviteId: string, accept: boolean): Promise<
   if (!supabase) throw new Error('CAMPUS is not connected.')
   const { data, error } = await supabase.rpc('respond_invite', { p_invite: inviteId, p_accept: accept })
   if (error) throw new Error(friendlyMessage(error))
+  // Accepting grants membership, which changes browse-card status; await the
+  // scrub so the discovery refresh never reads a stale pre-invite list.
+  await Promise.all([
+    clientCache.invalidatePrefix('communities:', getCacheScope()),
+    clientCache.invalidatePrefix('events:', getCacheScope()),
+  ])
   return (data as string) === 'accepted' ? 'accepted' : 'declined'
 }
 

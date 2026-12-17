@@ -1,5 +1,7 @@
 import { PushNotifications } from '@capacitor/push-notifications'
 import { saveDeviceToken, removeDeviceToken } from '../lib/db'
+import { upsertCallDeviceStatus } from '../features/calling/api/callApi'
+import { getOrCreateCallingDeviceId } from '../features/calling/types'
 import { getNativeDeviceSummary } from './appUpdater'
 import { isNativeApp, nativePlatform } from './platform'
 import {
@@ -82,6 +84,17 @@ export async function nativePushPermission(): Promise<'granted' | 'denied' | 'pr
   return result.receive === 'granted' ? 'granted' : result.receive === 'denied' ? 'denied' : 'prompt'
 }
 
+function syncCallingDevice(token: string) {
+  return upsertCallDeviceStatus({
+    deviceId: getOrCreateCallingDeviceId(),
+    platform: nativePlatform === 'ios' ? 'ios' : 'android',
+    token,
+    permissionStatus: 'granted',
+    userAgent: getNativeDeviceSummary(),
+    supportsCalls: true,
+  }).catch(() => undefined)
+}
+
 /** Install once: token delivery, tap routing, Android channel. */
 export function initNativePush(): void {
   if (!isNativeApp || listenersReadyPromise) return
@@ -105,7 +118,10 @@ export function initNativePush(): void {
           token,
           nativePlatform === 'ios' ? 'ios' : 'android',
           getNativeDeviceSummary(),
-        ).then(() => notifyStateChange()).catch(() => {})
+        )
+          .then(() => syncCallingDevice(token))
+          .then(() => notifyStateChange())
+          .catch(() => {})
       }
       pendingRegistration?.(token)
       pendingRegistration = null
@@ -191,6 +207,7 @@ export async function enableNativePush(): Promise<NativePushStatus> {
       nativePlatform === 'ios' ? 'ios' : 'android',
       getNativeDeviceSummary(),
     )
+    void syncCallingDevice(registeredToken)
     writeFlag(ACTIVE_FLAG, '1')
     resetPushPromptSchedule()
     notifyStateChange()
@@ -243,6 +260,7 @@ export async function reconcileNativePush(): Promise<boolean> {
       nativePlatform === 'ios' ? 'ios' : 'android',
       getNativeDeviceSummary(),
     )
+    void syncCallingDevice(token)
     writeFlag(ACTIVE_FLAG, '1')
     resetPushPromptSchedule()
     notifyStateChange()

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
-  ArrowLeft, BadgeCheck, Bookmark, BookmarkCheck, Building2, CalendarDays, Check, Clock,
+  ArrowLeft, BadgeCheck, Bookmark, BookmarkCheck, CalendarDays, Check, Clock,
   Copy, Download, EyeOff, FileText, Flag, Globe2, Link as LinkIcon, Loader2,
   Lock, MessageCircle, MoreHorizontal, Pencil, Pin, Plus, Search,
   Send, Settings, Share2, Trash2, UserPlus, Users, X,
@@ -56,10 +56,18 @@ export default function CommunityDetail({
   // while other tabs are up - drafts, scroll position and realtime history
   // survive tab switches without refetching
   const [visitedChat, setVisitedChat] = useState(false)
+  // Pass 2: Community Chat folds its search + pinned-message tools into the
+  // persistent identity strip through this host node (portal), so the chat
+  // panel no longer stacks a third chrome bar under the tabs.
+  const [chatHost, setChatHost] = useState<HTMLDivElement | null>(null)
+  const attachChatHost = useCallback((node: HTMLDivElement | null) => setChatHost(node), [])
+  const [reportOpen, setReportOpen] = useState(false)
   // 0051: the media bucket is private - resolve the hero art through the
   // signed layer (hooks stay above the early-return panel states)
   const coverMedia = useSignedMediaUrl(detail?.cover_image_url)
   const logoMedia = useSignedMediaUrl(detail?.logo_url)
+  const coverUrl = coverMedia.ready && coverMedia.url ? coverMedia.url : null
+  const logoUrl = logoMedia.ready && logoMedia.url ? logoMedia.url : null
 
   /* ---- membership-aware navigation --------------------------------------- */
   /** history keeps the tab so device Back walks it; parent reports/restores */
@@ -173,128 +181,159 @@ export default function CommunityDetail({
   }
   if (!detail) return null
 
+  const pendingVisitor = detail.my_status === 'pending'
+  const VisitorIcon = pendingVisitor ? Clock : detail.privacy === 'public' ? Globe2 : Lock
+  const visitorNote = detail.archived
+    ? null
+    : pendingVisitor
+      ? 'Your request is with the moderators. Once approved, the feed, chat, resources and events unlock here.'
+      : detail.privacy === 'public'
+        ? 'You are previewing a public community. Join to post, chat, and open members-only resources and events.'
+        : 'You are previewing a private community. Request to join and a moderator will review it; only members see the feed, chat, resources and events.'
+
   return (
-    <div className={`community-detail${tab === 'Chat' ? ' chat-open' : ''}`}>
-      <DetailTopBar onBack={onBack} title={detail.name} privacy={detail.privacy} />
-
-      {/* Layout A — the full overview exists ONLY on the About tab. Content
-          tabs start straight at the tab bar so the timeline/list owns the
-          whole viewport (component level, not CSS hiding). */}
-      {tab === 'About' && (
-        <header className="community-hero about-hero">
-          <div className="community-hero-cover">
-            {coverMedia.ready && coverMedia.url
-              ? <img src={coverMedia.url} alt="" />
-              : <span className="community-hero-cover-fallback"/>}
-          </div>
-          <div className="community-hero-bar">
-            <span className="avatar community-hero-avatar">
-              {logoMedia.ready && logoMedia.url ? <img src={logoMedia.url} alt=""/> : initialsFor(detail.name, detail.slug)}
-            </span>
-            <div className="community-hero-id">
-              <h1>
-                {detail.name}
-                {detail.archived && <span className="community-archived-chip">Archived</span>}
-              </h1>
-              <p className="community-hero-sub">
-                {detail.scope === 'college'
-                  ? <><Building2 size={13}/>{detail.college_name ?? 'College community'}</>
-                  : <><Globe2 size={13}/>Global community</>}
-                <i>·</i>{detail.category}
-                <i>·</i>{detail.privacy === 'public' ? 'Public' : detail.privacy === 'private' ? 'Private' : 'Hidden'}
-              </p>
-            </div>
-            <span className="community-hero-count"><Users size={14}/>{detail.member_count}</span>
-          </div>
-          <CommunityActions
-            detail={detail}
-            identity={identity}
-            isOwner={isOwner}
-            requireAuth={requireAuth}
-            notify={notify}
-            onChanged={() => void loadDetail()}
-          />
-        </header>
-      )}
-
-      <nav className="community-tabs detail-tabs" data-no-page-swipe="true" aria-label="Community sections">
-        {visibleTabs.map(item => (
-          <button key={item} className={item === tab ? 'on' : ''} onClick={() => { setTab(item); if (item === 'Chat') setVisitedChat(true) }}>{item}</button>
-        ))}
-      </nav>
-
-      {detail.archived && (
-        <div className="community-archived-banner">
-          This community was archived by its owner. It stays read-only: nothing new can be posted, and joining is closed.
-        </div>
-      )}
-
-      {tab === 'Feed' && (
-        <CommunityFeedPanel
+    <>
+      <div className={`community-detail${isMember && tab === 'Chat' ? ' chat-open' : ''}`}>
+        <CommunityStrip
           detail={detail}
-          identity={identity}
-          isModerator={isModerator}
-          notify={notify}
-          requireAuth={requireAuth}
-          onOpenMention={onOpenMention}
-        />
-      )}
-      {(tab === 'Chat' || visitedChat) && (
-        <div className={`cc-holder ${tab === 'Chat' ? '' : 'hidden'}`}>
-          {detail.archived ? (
-            <div className="empty-state"><MessageCircle size={28}/><b>Chat is closed</b><span>This community is archived. History stays but nothing new can be sent.</span></div>
-          ) : (
-            <CommunityChat
-              communityId={detail.id}
-              identity={identity}
-              isModerator={isModerator}
-              notify={notify}
-              onOpenMention={onOpenMention}
-            />
-          )}
-        </div>
-      )}
-      {tab === 'Resources' && (
-        <ResourcesPanel
-          communityId={detail.id}
-          identity={identity}
+          onBack={onBack}
+          logoUrl={logoUrl}
           isMember={isMember}
-          isModerator={isModerator}
+          identity={identity}
           requireAuth={requireAuth}
-          notify={notify}
-        />
-      )}
-      {tab === 'Events' && (
-        <EventsPanel
-          communityId={detail.id}
-          identity={identity}
-          isMember={isMember}
-          isModerator={isModerator}
-          requireAuth={requireAuth}
-          notify={notify}
-        />
-      )}
-      {tab === 'Members' && (
-        <MembersPanel
-          detail={detail}
-          identity={identity}
-          isModerator={isModerator}
-          isOwner={isOwner}
-          notify={notify}
-          onOpenMention={onOpenMention}
-        />
-      )}
-      {tab === 'About' && (
-        <AboutPanel
-          detail={detail}
-          identity={identity}
-          isModerator={isModerator}
-          isOwner={isOwner}
           notify={notify}
           onChanged={() => void loadDetail()}
+          attachChatHost={isMember ? attachChatHost : undefined}
+          onReport={() => setReportOpen(true)}
+        />
+
+        {isMember ? (
+          <>
+            {/* Layout A - the persistent identity strip carries the community
+                name/avatar/role/privacy/count and its actions. The About tab
+                owns the full overview without repeating that identity. */}
+            <nav className="community-tabs detail-tabs" data-no-page-swipe="true" aria-label="Community sections">
+              {visibleTabs.map(item => (
+                <button
+                  key={item}
+                  className={item === tab ? 'on' : ''}
+                  aria-current={item === tab ? 'true' : undefined}
+                  onClick={() => { setTab(item); if (item === 'Chat') setVisitedChat(true) }}
+                >{item}</button>
+              ))}
+            </nav>
+
+            {detail.archived && (
+              <div className="community-archived-banner">
+                This community was archived by its owner. It stays read-only: nothing new can be posted, and joining is closed.
+              </div>
+            )}
+
+            {tab === 'Feed' && (
+              <CommunityFeedPanel
+                detail={detail}
+                identity={identity}
+                isModerator={isModerator}
+                notify={notify}
+                requireAuth={requireAuth}
+                onOpenMention={onOpenMention}
+              />
+            )}
+            {(tab === 'Chat' || visitedChat) && (
+              <div className={`cc-holder ${tab === 'Chat' ? '' : 'hidden'}`}>
+                {detail.archived ? (
+                  <div className="empty-state"><MessageCircle size={28}/><b>Chat is closed</b><span>This community is archived. History stays but nothing new can be sent.</span></div>
+                ) : (
+                  <CommunityChat
+                    communityId={detail.id}
+                    identity={identity}
+                    isModerator={isModerator}
+                    notify={notify}
+                    onOpenMention={onOpenMention}
+                    toolsHost={tab === 'Chat' ? chatHost : null}
+                  />
+                )}
+              </div>
+            )}
+            {tab === 'Resources' && (
+              <ResourcesPanel
+                communityId={detail.id}
+                identity={identity}
+                isMember={isMember}
+                isModerator={isModerator}
+                requireAuth={requireAuth}
+                notify={notify}
+              />
+            )}
+            {tab === 'Events' && (
+              <EventsPanel
+                communityId={detail.id}
+                identity={identity}
+                isMember={isMember}
+                isModerator={isModerator}
+                requireAuth={requireAuth}
+                notify={notify}
+              />
+            )}
+            {tab === 'Members' && (
+              <MembersPanel
+                detail={detail}
+                identity={identity}
+                isModerator={isModerator}
+                isOwner={isOwner}
+                notify={notify}
+                onOpenMention={onOpenMention}
+              />
+            )}
+            {tab === 'About' && (
+              <AboutPanel
+                detail={detail}
+                identity={identity}
+                coverUrl={coverUrl}
+                isModerator={isModerator}
+                isOwner={isOwner}
+                notify={notify}
+                onChanged={() => void loadDetail()}
+              />
+            )}
+          </>
+        ) : (
+          /* Visitor preview: no single-item tab bar, no member-only panels.
+             The strip carries Join/Request to join + Share; the preview below
+             shows only the community's public-facing About facts and rules. */
+          <div className="visitor-preview">
+            {detail.archived && (
+              <div className="community-archived-banner">
+                This community was archived by its owner. It stays read-only: nothing new can be posted, and joining is closed.
+              </div>
+            )}
+            {visitorNote && (
+              <div className="visitor-note" role="note">
+                <VisitorIcon size={15}/>
+                <p>{visitorNote}</p>
+              </div>
+            )}
+            <AboutPanel
+              detail={detail}
+              identity={identity}
+              coverUrl={coverUrl}
+              isModerator={isModerator}
+              isOwner={isOwner}
+              notify={notify}
+              onChanged={() => void loadDetail()}
+            />
+          </div>
+        )}
+      </div>
+      {reportOpen && (
+        <CommunityReportDialog
+          communityId={detail.id}
+          communityName={detail.name}
+          onClose={() => setReportOpen(false)}
+          onDone={message => { setReportOpen(false); notify(message) }}
         />
       )}
-    </div>
+    </>
   )
 }
 
@@ -314,19 +353,107 @@ function DetailTopBar({ onBack, title, privacy }: { onBack: () => void; title: s
   )
 }
 
-function CommunityActions({ detail, identity, isOwner, notify, requireAuth, onChanged }: {
+function CommunityStrip({ detail, onBack, logoUrl, isMember, identity, requireAuth, notify, onChanged, attachChatHost, onReport }: {
   detail: cm.CommunityDetail
+  onBack: () => void
+  logoUrl: string | null
+  isMember: boolean
   identity: Identity | null
+  requireAuth: (reason: string, returnTo?: string) => boolean
+  notify: (message: string) => void
+  onChanged: () => void
+  attachChatHost?: (node: HTMLDivElement | null) => void
+  onReport: () => void
+}) {
+  const [shareOpen, setShareOpen] = useState(false)
+  const [copyClicked, setCopyClicked] = useState(false)
+  const [joinBusy, setJoinBusy] = useState(false)
+  const pending = detail.my_status === 'pending'
+  const roleLabel = ['owner', 'admin'].includes(detail.my_role ?? '') ? 'Owner' : detail.my_role === 'moderator' ? 'Moderator' : 'Member'
+  const roleTone = roleLabel === 'Owner' ? 'owner' : roleLabel === 'Moderator' ? 'moderator' : 'member'
+  const canShare = isMember || detail.privacy !== 'hidden'
+  const canJoin = !isMember && !pending && detail.my_status !== 'banned' && !detail.archived
+  const communitySlugUrl = cm.buildCommunityShareUrl(detail.slug, publicWebOrigin(), window.location.pathname)
+
+  const copyLink = async () => {
+    const failure = await db.copyToClipboard(communitySlugUrl)
+    if (failure) notify(failure)
+    else { notify('Community link copied.'); setCopyClicked(true); window.setTimeout(() => setCopyClicked(false), 1600) }
+  }
+
+  const join = async () => {
+    if (!identity) {
+      requireAuth('Sign in to join communities.', 'Communities')
+      return
+    }
+    setJoinBusy(true)
+    try {
+      const result = await cm.joinCommunity(detail.id)
+      if (result === 'requested') notify('Request sent \u2014 a moderator will review it.')
+      onChanged()
+    } catch (err) {
+      notify(friendlyMessage(err))
+    } finally {
+      setJoinBusy(false)
+    }
+  }
+
+  return (
+    <div className="detail-topbar community-strip">
+      <button className="icon-button" onClick={onBack} aria-label="Back to communities"><ArrowLeft size={20}/></button>
+      <span className="avatar community-strip-avatar" aria-hidden="true">
+        {logoUrl ? <img src={logoUrl} alt=""/> : initialsFor(detail.name, detail.slug)}
+      </span>
+      <div className="detail-topbar-title community-strip-id">
+        <b>{detail.name}</b>
+        <span className="community-strip-sub">
+          {detail.archived && <span className="community-strip-badge">Archived</span>}
+          {detail.my_status === 'active' && <span className={`community-strip-badge ${roleTone}`}><Check size={10}/>{roleLabel}</span>}
+          {pending && <span className="community-strip-badge warn"><Clock size={10}/>Requested</span>}
+          {(detail.privacy === 'private' || detail.privacy === 'hidden') && (
+            <span className="community-strip-meta">
+              {detail.privacy === 'private' ? <Lock size={11}/> : <EyeOff size={11}/>}
+              {detail.privacy === 'private' ? 'Private' : 'Hidden'}
+            </span>
+          )}
+          <span className="community-strip-meta" aria-label={`${detail.member_count} members`} title={`${detail.member_count} members`}><Users size={11}/>{detail.member_count}</span>
+        </span>
+      </div>
+      <div className="community-strip-actions">
+        {isMember && <div className="community-strip-tools" ref={attachChatHost}/>}
+        {canShare && (
+          <>
+            <button type="button" className="icon-button community-strip-share" aria-label="Share community" title="Share community"
+              aria-expanded={shareOpen} onClick={() => setShareOpen(v => !v)}>
+              <Share2 size={16}/>
+            </button>
+            {shareOpen && (
+              <div className="share-strip">
+                <button type="button" onClick={() => void copyLink()}>{copyClicked ? <Check size={14}/> : <Copy size={14}/>} Copy link</button>
+                <button type="button" onClick={() => { setShareOpen(false); onReport() }}><Flag size={14}/> Report community</button>
+              </div>
+            )}
+          </>
+        )}
+        {canJoin && (
+          <button type="button" className="primary-button community-strip-join" disabled={joinBusy} onClick={() => void join()}>
+            {joinBusy ? <Loader2 size={14} className="spin"/> : <UserPlus size={14}/>}
+            {detail.privacy === 'private' ? 'Request to join' : 'Join'}
+          </button>
+        )}
+      </div>
+    </div>
+  )
+}
+
+function CommunityActions({ detail, isOwner, notify, onChanged }: {
+  detail: cm.CommunityDetail
   isOwner: boolean
   notify: (message: string) => void
-  requireAuth: (reason: string, returnTo?: string) => boolean
   onChanged: () => void
 }) {
   const [busy, setBusy] = useState(false)
   const [confirming, setConfirming] = useState<'leave' | 'archive' | null>(null)
-  const [shareOpen, setShareOpen] = useState(false)
-  const [reportOpen, setReportOpen] = useState(false)
-  const [copyClicked, setCopyClicked] = useState(false)
 
   const act = async (fn: () => Promise<unknown>, success = '') => {
     setBusy(true)
@@ -342,22 +469,16 @@ function CommunityActions({ detail, identity, isOwner, notify, requireAuth, onCh
     }
   }
 
-  const communitySlugUrl = cm.buildCommunityShareUrl(detail.slug, publicWebOrigin(), window.location.pathname)
-
-  const copyLink = async () => {
-    const failure = await db.copyToClipboard(communitySlugUrl)
-    if (failure) notify(failure)
-    else { notify('Community link copied.'); setCopyClicked(true); window.setTimeout(() => setCopyClicked(false), 1600) }
-  }
-
   const member = detail.my_status === 'active'
   const pending = detail.my_status === 'pending'
+  const show = member || pending || detail.my_status === 'banned' || isOwner
+  if (!show) return null
 
   return (
     <div className="community-actions">
       {member && (
         <>
-          <span className="community-joined-chip"><Check size={12}/> Member{['owner', 'admin'].includes(detail.my_role ?? '') ? ' · Owner' : detail.my_role === 'moderator' ? ' · Moderator' : ''}</span>
+          <span className="community-joined-chip"><Check size={12}/> Member{['owner', 'admin'].includes(detail.my_role ?? '') ? ' \u00b7 Owner' : detail.my_role === 'moderator' ? ' \u00b7 Moderator' : ''}</span>
           {!['owner', 'admin'].includes(detail.my_role ?? '') && (
             confirming === 'leave'
               ? <span className="confirm-strip">
@@ -376,42 +497,11 @@ function CommunityActions({ detail, identity, isOwner, notify, requireAuth, onCh
               <button className="danger-mini" disabled={busy} onClick={() => void act(() => cm.cancelJoinRequest(detail.id), 'Request cancelled.')}>Yes, cancel</button>
               <button className="ghost-mini" onClick={() => setConfirming(null)}>No</button>
             </span>
-          : <button className="ghost-action" onClick={() => setConfirming('leave')}><Clock size={15}/> Request sent — cancel</button>
-      )}
-      {!member && !pending && detail.my_status !== 'banned' && !detail.archived && (
-        <button
-          className="primary-button"
-          disabled={busy}
-          onClick={async () => {
-            if (!identity) {
-              requireAuth('Sign in to join communities.', 'Communities')
-              return
-            }
-            await act(async () => {
-              const result = await cm.joinCommunity(detail.id)
-              return result === 'requested' ? notify('Request sent — a moderator will review it.') : null
-            })
-          }}
-        >
-          {detail.privacy === 'private' ? 'Request to join' : 'Join'}
-        </button>
+          : <button className="ghost-action" onClick={() => setConfirming('leave')}><Clock size={15}/> Request sent \u2014 cancel</button>
       )}
       {detail.my_status === 'banned' && (
-        <span className="community-invite-note">Moderators removed you — you cannot rejoin.</span>
+        <span className="community-invite-note">Moderators removed you \u2014 you cannot rejoin.</span>
       )}
-
-      {(member || detail.privacy !== 'hidden') && (
-        <button className="ghost-action" onClick={() => setShareOpen(v => !v)}>
-          <Share2 size={15}/> Share
-        </button>
-      )}
-      {shareOpen && (
-        <div className="share-strip">
-          <button onClick={() => void copyLink()}>{copyClicked ? <Check size={14}/> : <Copy size={14}/>} Copy link</button>
-          <button onClick={() => { setShareOpen(false); setReportOpen(true) }}><Flag size={14}/> Report community</button>
-        </div>
-      )}
-
       {isOwner && !detail.archived && (
         confirming === 'archive'
           ? <span className="confirm-strip">
@@ -423,15 +513,6 @@ function CommunityActions({ detail, identity, isOwner, notify, requireAuth, onCh
       )}
       {isOwner && detail.archived && (
         <button className="ghost-action" disabled={busy} onClick={() => void act(() => cm.archiveCommunity(detail.id, false), 'Community restored.')}>Restore community</button>
-      )}
-
-      {reportOpen && (
-        <CommunityReportDialog
-          communityId={detail.id}
-          communityName={detail.name}
-          onClose={() => setReportOpen(false)}
-          onDone={message => { setReportOpen(false); notify(message) }}
-        />
       )}
     </div>
   )
@@ -450,7 +531,7 @@ function CommunityReportDialog({ communityId, communityName, onClose, onDone }: 
   const [error, setError] = useState<string | null>(null)
 
   return (
-    <div className="overlay" onMouseDown={event => { if (event.target === event.currentTarget) onClose() }}>
+    <div className="overlay report-overlay" onMouseDown={event => { if (event.target === event.currentTarget) onClose() }}>
       <section className="report-dialog" role="dialog" aria-modal="true" aria-label={`Report ${communityName}`}>
         <button className="modal-close icon-button" onClick={onClose} aria-label="Close"><X size={18}/></button>
         <span className="prompt-icon"><Flag size={20}/></span>
@@ -1459,13 +1540,15 @@ function MembersPanel({ detail, identity, isModerator, isOwner, notify, onOpenMe
 /* About panel                                                                 */
 /* -------------------------------------------------------------------------- */
 
-function AboutPanel({ detail, identity, isModerator, isOwner, notify, onChanged }: {
+function AboutPanel({ detail, identity, coverUrl = null, isModerator, isOwner, notify, onChanged, visitor = false }: {
   detail: cm.CommunityDetail
   identity: Identity | null
+  coverUrl?: string | null
   isModerator: boolean
   isOwner: boolean
   notify: (message: string) => void
   onChanged: () => void
+  visitor?: boolean
 }) {
   const [reports, setReports] = useState<cm.CommunityReportRow[] | null>(null)
   const [reportsOpen, setReportsOpen] = useState(false)
@@ -1494,6 +1577,11 @@ function AboutPanel({ detail, identity, isModerator, isOwner, notify, onChanged 
 
   return (
     <section className="community-about">
+      {coverUrl && (
+        <div className="community-hero-cover">
+          <img src={coverUrl} alt="" />
+        </div>
+      )}
       <div className="about-block">
         <h4>About</h4>
         <p>{detail.description || 'This community has no description yet.'}</p>
@@ -1548,9 +1636,9 @@ function AboutPanel({ detail, identity, isModerator, isOwner, notify, onChanged 
         </div>
       )}
 
-      <p className="about-footnote">
+      {!visitor && <p className="about-footnote">
         One honest limitation: threaded "Discussion" posts are served by the community feed for now — this page's feed covers text, images, comments, reactions and pinned announcements.
-      </p>
+      </p>}
 
       {editOpen && canManageEdit && identity && (
         <EditCommunityModal

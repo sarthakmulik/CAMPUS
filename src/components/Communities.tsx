@@ -5,7 +5,9 @@ import {
 } from 'lucide-react'
 import * as db from '../lib/db'
 import * as cm from '../lib/communities'
-import { popSubviewEntry } from '../lib/navHistory'
+import { popSubviewEntry, useOverlayBackGuard } from '../lib/navHistory'
+import { useEscapeKey } from '../lib/menuDismiss'
+import { useBodyScrollLock } from '../lib/scrollLock'
 import CommunityDetail from './CommunityDetail'
 import { initialsFor, friendlyMessage } from '../lib/db'
 import { useSignedMediaUrl } from '../lib/signedMedia'
@@ -27,8 +29,14 @@ type Props = {
   restoreCommunityTab?: string | null
 }
 
-const COMMUNITY_TABS = ['Discover', 'My Communities', 'Global', 'My College', 'Popular', 'New'] as const
-type CommunityTab = typeof COMMUNITY_TABS[number]
+const SCOPE_FILTERS = ['Discover', 'My Communities', 'My College'] as const
+type ScopeFilter = typeof SCOPE_FILTERS[number]
+
+const SORT_MODES = [
+  { value: 'popular', label: 'Popular' },
+  { value: 'new', label: 'New' },
+] as const
+type SortMode = typeof SORT_MODES[number]['value']
 
 const PAGE_SIZE = 24
 
@@ -55,7 +63,8 @@ export default function Communities({
   identity, configured, colleges, myCollegeId, requireAuth, notify,
   onOpenMention, openCommunityId, setOpenCommunityId, onCommunityTabChange, restoreCommunityTab,
 }: Props) {
-  const [tab, setTab] = useState<CommunityTab>('Discover')
+  const [scope, setScope] = useState<ScopeFilter>('Discover')
+  const [sortMode, setSortMode] = useState<SortMode>('popular')
   const [query, setQuery] = useState('')
   const [debouncedQuery, setDebouncedQuery] = useState('')
   const [category, setCategory] = useState('All')
@@ -63,54 +72,82 @@ export default function Communities({
   const [invites, setInvites] = useState<cm.InviteSummary[]>([])
   const [inviteBusy, setInviteBusy] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
+  const [loadingMore, setLoadingMore] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [page, setPage] = useState(0)
   const [createdOpen, setCreatedOpen] = useState(false)
+  const [categoryOverflow, setCategoryOverflow] = useState({ left: false, right: false })
   const debounceRef = useRef<number | null>(null)
+  const requestIdRef = useRef(0)
+  const categoryRowRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
     if (debounceRef.current) window.clearTimeout(debounceRef.current)
     debounceRef.current = window.setTimeout(() => {
       setDebouncedQuery(query)
-      setPage(0)
     }, 350)
     return () => {
       if (debounceRef.current) window.clearTimeout(debounceRef.current)
     }
   }, [query])
 
-  const paramsFor = useCallback((activeTab: CommunityTab, activeQuery: string, activePage: number) => {
+  const updateCategoryOverflow = useCallback(() => {
+    const row = categoryRowRef.current
+    if (!row) return
+    const maxScroll = row.scrollWidth - row.clientWidth
+    const left = row.scrollLeft > 2
+    const right = maxScroll - row.scrollLeft > 2
+    setCategoryOverflow(current => current.left === left && current.right === right ? current : { left, right })
+  }, [])
+
+  useEffect(() => {
+    updateCategoryOverflow()
+    window.addEventListener('resize', updateCategoryOverflow)
+    return () => window.removeEventListener('resize', updateCategoryOverflow)
+  }, [updateCategoryOverflow])
+
+  const paramsFor = useCallback((activeScope: ScopeFilter, activeQuery: string, activePage: number): cm.ListCommunitiesParams => {
     const base: cm.ListCommunitiesParams = {
-      query: activeTab === 'Popular' || activeTab === 'New' ? '' : activeQuery,
+      query: activeQuery.trim(),
       category: category === 'All' ? 'any' : category,
+      sort: sortMode,
       limit: PAGE_SIZE,
       offset: activePage * PAGE_SIZE,
     }
-    if (activeTab === 'My Communities') return { ...base, membership: 'member' as const }
-    if (activeTab === 'Global') return { ...base, scope: 'global' as const }
-    if (activeTab === 'My College') return { ...base, scope: 'college' as const, collegeId: myCollegeId }
-    if (activeTab === 'Popular') return { ...base, sort: 'popular' as const }
-    if (activeTab === 'New') return { ...base, sort: 'new' as const }
-    return { ...base }
-  }, [category, myCollegeId])
+    if (activeScope === 'My Communities') return { ...base, membership: 'member' as const }
+    if (activeScope === 'My College') return { ...base, scope: 'college' as const, collegeId: myCollegeId }
+    return base
+  }, [category, myCollegeId, sortMode])
 
-  const load = useCallback(async (activePage: number, mode: 'replace' | 'append') => {
-    if (!configured) return
-    setLoading(mode === 'replace')
+  const load = useCallback(async (activeScope: ScopeFilter, activePage: number, mode: 'replace' | 'append') => {
+    if (!configured) {
+      setLoading(false)
+      setLoadingMore(false)
+      return
+    }
+    const requestId = ++requestIdRef.current
+    if (mode === 'replace') setLoading(true)
+    else setLoadingMore(true)
     setError(null)
     try {
-      const data = await cm.listCommunities(paramsFor(tab, debouncedQuery, activePage))
+      const data = await cm.listCommunities(paramsFor(activeScope, debouncedQuery, activePage))
+      if (requestId !== requestIdRef.current) return
       setRows(prev => mode === 'append' ? [...prev, ...data] : data)
+      setPage(activePage)
     } catch (err) {
+      if (requestId !== requestIdRef.current) return
       setError(friendlyMessage(err))
     } finally {
-      setLoading(false)
+      if (requestId === requestIdRef.current) {
+        setLoading(false)
+        setLoadingMore(false)
+      }
     }
-  }, [configured, paramsFor, tab, debouncedQuery])
+  }, [configured, paramsFor, debouncedQuery])
 
   useEffect(() => {
-    void load(0, 'replace')
-  }, [load])
+    void load(scope, 0, 'replace')
+  }, [load, scope])
 
   /** Pending invitations for me — refreshed alongside the discovery grid and
    *  after any respond; answers go through respond_invite (definer RPC). */
@@ -145,8 +182,39 @@ export default function Communities({
   }
 
   const refresh = useCallback(() => {
-    void load(0, 'replace')
-  }, [load])
+    setPage(0)
+    void load(scope, 0, 'replace')
+  }, [load, scope])
+
+  const clearSearch = useCallback(() => {
+    if (debounceRef.current) window.clearTimeout(debounceRef.current)
+    setQuery('')
+    setDebouncedQuery('')
+    setPage(0)
+  }, [])
+
+  const selectScope = (next: ScopeFilter) => {
+    if (next === scope) return
+    setScope(next)
+    setPage(0)
+  }
+
+  const selectSort = (next: SortMode) => {
+    if (next === sortMode) return
+    setSortMode(next)
+    setPage(0)
+  }
+
+  const selectCategory = (next: string) => {
+    if (next === category) return
+    setCategory(next)
+    setPage(0)
+  }
+
+  const loadMore = () => {
+    if (loading || loadingMore) return
+    void load(scope, page + 1, 'append')
+  }
 
   const openCommunity = (id: string) => {
     const allowed = requireAuth('Sign in to open community pages.', 'Communities')
@@ -199,12 +267,69 @@ export default function Communities({
     )
   }
 
-  const emptyCopy: { icon: typeof Users; title: string; body: string } =
-    tab === 'My Communities'
-      ? { icon: Users, title: 'No communities yet', body: identity ? 'Join a community from Discover to find your people.' : 'Sign in to start or join communities.' }
-      : tab === 'My College' && !myCollegeId
-        ? { icon: Building2, title: 'Pick your college first', body: 'Add your college on your profile to see communities from your campus.' }
-        : { icon: Search, title: 'No communities found', body: 'Try another search term, tab or category — or start the first one.' }
+  const activeQuery = debouncedQuery.trim()
+  const activeCategory = category !== 'All' ? category : ''
+  const emptyCopy: { icon: typeof Users; title: string; body: string } = (() => {
+    if (scope === 'My College' && !myCollegeId) {
+      return { icon: Building2, title: 'Pick your college first', body: 'Add your college on your profile to see communities from your campus.' }
+    }
+    if (scope === 'My Communities' && !identity) {
+      return { icon: Users, title: 'Sign in to see your communities', body: 'Sign in to start or join communities.' }
+    }
+    const scopeLabel = scope === 'My Communities' ? ' in your communities' : scope === 'My College' ? ' at your college' : ''
+    if (activeQuery) {
+      const where = activeCategory ? ` in ${activeCategory}` : ''
+      return {
+        icon: Search,
+        title: `No communities match “${activeQuery}”`,
+        body: `Nothing found${where}${scopeLabel}. Try another search or clear it to see more.`,
+      }
+    }
+    if (activeCategory) {
+      if (scope === 'My Communities') {
+        return {
+          icon: Search,
+          title: `No ${activeCategory} communities joined yet`,
+          body: `You haven't joined any ${activeCategory} communities. Try another category or explore Discover.`,
+        }
+      }
+      if (scope === 'My College') {
+        return {
+          icon: Search,
+          title: `No ${activeCategory} communities at your college`,
+          body: 'Try another category to see what’s active on your campus.',
+        }
+      }
+      return {
+        icon: Search,
+        title: `No communities in ${activeCategory} yet`,
+        body: 'Try another category or clear it to see all communities.',
+      }
+    }
+    if (scope === 'My Communities') {
+      return identity
+        ? { icon: Users, title: 'No communities yet', body: 'Join a community from Discover to find your people.' }
+        : { icon: Users, title: 'Sign in to see your communities', body: 'Sign in to start or join communities.' }
+    }
+    if (scope === 'My College') {
+      return { icon: Building2, title: 'No communities at your college yet', body: 'Start one for your campus or explore communities in Discover.' }
+    }
+    return { icon: Search, title: 'No communities found', body: 'Try another search or filter — or start the first one.' }
+  })()
+  const emptyActionLabel = activeQuery && activeCategory
+    ? 'Clear search and category'
+    : activeQuery
+      ? 'Clear search'
+      : activeCategory
+        ? 'Clear category'
+        : ''
+  const clearEmptyFilters = () => {
+    if (activeQuery) clearSearch()
+    if (activeCategory) {
+      setCategory('All')
+      setPage(0)
+    }
+  }
 
   return (
     <div className="communities-page">
@@ -213,93 +338,139 @@ export default function Communities({
           <h1 className="page-title">Communities</h1>
           <p className="page-subtitle">Spaces for your interests, branches, batches and dorm life — global or on your campus.</p>
         </div>
-        <button className="primary-button" onClick={() => { if (!requireAuth('Sign in to create a community.', 'Communities')) return; setCreatedOpen(true) }}>
-          <Plus size={18}/> Create community
+        <button
+          type="button"
+          className="primary-button communities-create-button"
+          onClick={() => { if (!requireAuth('Sign in to create a community.', 'Communities')) return; setCreatedOpen(true) }}
+        >
+          <Plus size={17}/> Create community
         </button>
       </header>
 
-      <div className="community-searchbar">
-        <Search size={18}/>
-        <input
-          value={query}
-          onChange={event => setQuery(event.target.value)}
-          placeholder="Search communities by name or description"
-          aria-label="Search communities"
-        />
-        {query && <button className="icon-button" onClick={() => setQuery('')} aria-label="Clear search"><X size={16}/></button>}
-      </div>
-
       {invites.length > 0 && (
-        <div className="invite-strip" role="region" aria-label="Community invitations">
+        <section className="invite-strip" aria-label="Community invitations">
           {invites.map(invite => (
             <div key={invite.invite_id} className="invite-strip-row">
-              <span className="invite-icon"><UserPlus size={16}/></span>
+              <span className="invite-icon" aria-hidden="true"><UserPlus size={15}/></span>
               <span className="invite-copy">
-                <b>{invite.club_name}</b> invited you
-                {invite.invited_by_username && (
-                  <span className="muted-inline"> by @{invite.invited_by_username}</span>
-                )}
-                {invite.club_privacy === 'hidden' && (
-                  <span className="muted-inline"> — {invite.club_name} stays hidden until you accept</span>
+                <span className="invite-copy-main"><b>{invite.club_name}</b> invited you</span>
+                {(invite.invited_by_username || invite.club_privacy === 'hidden') && (
+                  <span className="invite-sub">
+                    {invite.invited_by_username ? `by @${invite.invited_by_username}` : ''}
+                    {invite.invited_by_username && invite.club_privacy === 'hidden' ? ' · ' : ''}
+                    {invite.club_privacy === 'hidden' ? 'Hidden until you accept' : ''}
+                  </span>
                 )}
               </span>
               <span className="invite-actions">
                 <button
-                  className="primary-button small"
+                  type="button"
+                  className="primary-button invite-accept"
                   disabled={inviteBusy === invite.invite_id}
                   onClick={() => void respondToInvite(invite, true)}
                 >Join</button>
                 <button
-                  className="secondary-button"
+                  type="button"
+                  className="secondary-button invite-decline"
                   disabled={inviteBusy === invite.invite_id}
                   onClick={() => void respondToInvite(invite, false)}
                 >Decline</button>
               </span>
             </div>
           ))}
-        </div>
+        </section>
       )}
 
-      <nav className="community-tabs" data-no-page-swipe="true" aria-label="Community discovery tabs">
-        {COMMUNITY_TABS.map(item => (
-          <button
-            key={item}
-            className={item === tab ? 'on' : ''}
-            onClick={() => { setTab(item); setPage(0) }}
-          >
-            {item}
-          </button>
-        ))}
-      </nav>
+      <div className="community-controls">
+        <div className="community-scope" role="group" aria-label="Community discovery scope">
+          {SCOPE_FILTERS.map(item => (
+            <button
+              key={item}
+              type="button"
+              aria-pressed={item === scope}
+              onClick={() => selectScope(item)}
+            >{item}</button>
+          ))}
+        </div>
 
-      <div className="community-category-row" data-no-page-swipe="true">
-        {['All', ...cm.COMMUNITY_CATEGORIES].map(item => (
-          <button
-            key={item}
-            className={`community-chip${item === category ? ' on' : ''}`}
-            onClick={() => { setCategory(item); setPage(0) }}
-          >
-            {item}
-          </button>
-        ))}
+        <div className="community-searchbar">
+          <Search size={17}/>
+          <input
+            value={query}
+            onChange={event => setQuery(event.target.value)}
+            placeholder="Search communities"
+            aria-label="Search communities"
+          />
+          {query && (
+            <button type="button" className="icon-button" onClick={clearSearch} aria-label="Clear search">
+              <X size={16}/>
+            </button>
+          )}
+        </div>
+
+        <div className="community-sort" role="group" aria-label="Sort communities">
+          {SORT_MODES.map(item => (
+            <button
+              key={item.value}
+              type="button"
+              aria-pressed={item.value === sortMode}
+              onClick={() => selectSort(item.value)}
+            >{item.label}</button>
+          ))}
+        </div>
+      </div>
+
+      <div className={`community-category-shell${categoryOverflow.left ? ' can-left' : ''}${categoryOverflow.right ? ' can-right' : ''}`}>
+        <div
+          className="community-category-row"
+          ref={categoryRowRef}
+          onScroll={updateCategoryOverflow}
+          data-no-page-swipe="true"
+          role="group"
+          aria-label="Filter communities by category"
+        >
+          {['All', ...cm.COMMUNITY_CATEGORIES].map(item => (
+            <button
+              key={item}
+              type="button"
+              className={`community-chip${item === category ? ' on' : ''}`}
+              aria-pressed={item === category}
+              onClick={() => selectCategory(item)}
+            >{item}</button>
+          ))}
+        </div>
+        <span className="community-category-fade" aria-hidden="true"><ChevronRight size={14}/></span>
       </div>
 
       {error && (
         <div className="community-error" role="alert">
           <p>{error}</p>
-          <button onClick={refresh}><RefreshCw size={15}/> Try again</button>
+          <button type="button" onClick={refresh}><RefreshCw size={15}/> Try again</button>
         </div>
       )}
 
       {loading && (
         <div className="community-grid" aria-label="Loading communities">
           {Array.from({ length: 6 }).map((_, index) => (
-            <div key={index} className="community-card skeleton-card">
-              <div className="community-card-banner skeleton-block"/>
-              <div className="community-card-row"><div className="avatar skeleton-block"/><div className="skeleton-lines"><div className="skeleton-block w60"/><div className="skeleton-block w40"/></div></div>
-              <div className="skeleton-lines">
-                <div className="skeleton-block w90"/>
-                <div className="skeleton-block w70"/>
+            <div key={index} className="community-card skeleton-card" aria-hidden="true">
+              <div className="community-card-banner">
+                <span className="community-card-fallback skeleton-block"/>
+              </div>
+              <div className="community-card-body">
+                <div className="community-card-head">
+                  <span className="avatar community-avatar skeleton-block"/>
+                  <div className="community-card-ident skeleton-lines">
+                    <span className="skeleton-block w60"/>
+                    <span className="skeleton-block w40"/>
+                  </div>
+                </div>
+                <div className="skeleton-lines skeleton-card-desc">
+                  <span className="skeleton-block w90"/>
+                  <span className="skeleton-block w70"/>
+                </div>
+                <div className="community-card-actions">
+                  <span className="skeleton-block skeleton-button"/>
+                </div>
               </div>
             </div>
           ))}
@@ -311,6 +482,11 @@ export default function Communities({
           <emptyCopy.icon size={30}/>
           <b>{emptyCopy.title}</b>
           <span>{emptyCopy.body}</span>
+          {emptyActionLabel && (
+            <button type="button" className="secondary-button empty-state-action" onClick={clearEmptyFilters}>
+              {emptyActionLabel}
+            </button>
+          )}
         </div>
       )}
 
@@ -329,9 +505,9 @@ export default function Communities({
           </div>
           {rows.length >= (page + 1) * PAGE_SIZE && (
             <div className="community-more">
-              <button onClick={() => { const next = page + 1; setPage(next); void load(next, 'append') }}>
-                {loading ? <Loader2 size={16} className="spin"/> : null}
-                Load more communities
+              <button type="button" onClick={loadMore} disabled={loadingMore}>
+                {loadingMore ? <Loader2 size={16} className="spin"/> : null}
+                {loadingMore ? 'Loading…' : 'Load more communities'}
               </button>
             </div>
           )}
@@ -368,73 +544,110 @@ function CommunityCard({ row, onOpen, onJoin, onCancel }: {
   const member = row.my_status === 'active'
   const pending = row.my_status === 'pending'
   const banned = row.my_status === 'banned'
+  const canOpen = !banned && (member || row.privacy !== 'hidden')
   const initials = initialsFor(row.name, row.slug)
   // presentation-resolved sources (0051): the media bucket is private
   const coverMedia = useSignedMediaUrl(row.cover_image_url)
   const logoMedia = useSignedMediaUrl(row.logo_url)
+  const description = row.description?.trim()
 
   return (
-    <article className="community-card">
-      <button className="community-card-banner" onClick={member ? onOpen : undefined} tabIndex={member ? 0 : -1} aria-label={`Open ${row.name}`}>
+    <article className={`community-card${canOpen ? ' is-openable' : ''}`}>
+      <div className="community-card-banner">
         {coverMedia.ready && coverMedia.url
           ? <img src={coverMedia.url} alt="" loading="lazy"/>
-          : <span className="community-card-banner-fallback" style={{ background: bannerGradient(row.slug) }}/>}
-      </button>
-      <div className="community-card-row">
-        <span className="avatar community-avatar">{logoMedia.ready && logoMedia.url
-          ? <img src={logoMedia.url} alt="" loading="lazy"/>
-          : initials}</span>
-        <button className="community-card-title" onClick={() => { if (!banned && (member || row.privacy !== 'hidden')) onOpen() }}>
-          <b>{row.name}</b>
-          <span className="community-card-scope">
-            {row.scope === 'college'
-              ? <><Building2 size={12}/>{row.college_short_name ?? 'College'}</>
-              : row.scope === 'group'
-                ? <><Network size={12}/>Institution group</>
-                : row.scope === 'department'
-                  ? <><GraduationCap size={12}/>Department</>
-                  : <><Globe2 size={12}/>Global</>}
+          : <span className={`community-card-fallback ${bannerTone(row.slug)}`} aria-hidden="true"/>}
+      </div>
+      <div className="community-card-body">
+        <div className="community-card-head">
+          <span className="avatar community-avatar">
+            {logoMedia.ready && logoMedia.url
+              ? <img src={logoMedia.url} alt="" loading="lazy"/>
+              : initials}
           </span>
-        </button>
-        {member && <span className="community-joined-chip"><Check size={12}/> Member</span>}
-        {pending && <span className="community-pending-chip"><Clock size={12}/> Requested</span>}
-        {banned && <span className="community-banned-chip">Removed</span>}
-      </div>
-      {row.privacy !== 'public' && (
-        <div className="community-privacy-note">
-          {row.privacy === 'private'
-            ? <><Lock size={12}/> Private — content visible to members only</>
-            : <><EyeOff size={12}/> Hidden — listed for members only</>}
+          <div className="community-card-ident">
+            <div className="community-card-title-row">
+              {canOpen ? (
+                <button
+                  type="button"
+                  className="community-card-title"
+                  onClick={onOpen}
+                  aria-label={`Open ${row.name}`}
+                >{row.name}</button>
+              ) : (
+                <span className="community-card-title">{row.name}</span>
+              )}
+              {member && <span className="community-joined-chip"><Check size={11}/> Member</span>}
+              {pending && <span className="community-pending-chip"><Clock size={11}/> Requested</span>}
+              {banned && <span className="community-banned-chip">Removed</span>}
+            </div>
+            <div className="community-card-sub">
+              <span className="community-card-scope">
+                {row.scope === 'college'
+                  ? <><Building2 size={11}/>{row.college_short_name ?? row.college_name ?? 'College'}</>
+                  : row.scope === 'group'
+                    ? <><Network size={11}/>Institution group</>
+                    : row.scope === 'department'
+                      ? <><GraduationCap size={11}/>Department</>
+                      : <><Globe2 size={11}/>Global</>}
+              </span>
+              {row.privacy === 'private' && (
+                <span className="community-card-privacy private"><Lock size={10}/> Private</span>
+              )}
+              {row.privacy === 'hidden' && (
+                <span className="community-card-privacy hidden"><EyeOff size={10}/> Hidden</span>
+              )}
+            </div>
+          </div>
         </div>
-      )}
-      <p className="community-card-desc">{row.description || 'No description yet.'}</p>
-      <div className="community-card-meta">
-        {row.category && <span className="community-card-category">{row.category}</span>}
-        <span className="community-card-members"><Users size={13}/> {row.member_count} member{row.member_count === 1 ? '' : 's'}</span>
-        <span className="community-card-age">{memberSinceLabel(row.created_at)}</span>
-      </div>
-      <div className="community-card-actions">
-        {member && <button className="primary-button" onClick={onOpen}>Open community <ChevronRight size={15}/></button>}
-        {pending && <button className="ghost-action" onClick={onCancel}>Cancel request</button>}
-        {!member && !pending && !banned && row.privacy === 'public' && (
-          <button className="primary-button" onClick={onJoin}>{row.scope === 'college' ? 'Join' : 'Join'}</button>
-        )}
-        {!member && !pending && !banned && row.privacy === 'private' && (
-          <button className="primary-button" onClick={onJoin}><UserPlus size={15}/> Request to join</button>
-        )}
-        {!member && !pending && !banned && row.privacy === 'hidden' && (
-          <span className="community-invite-note">Invitation only — ask a member to invite you.</span>
-        )}
-        {banned && <span className="community-invite-note">Moderators removed you from this community.</span>}
+
+        <p className={`community-card-desc${description ? '' : ' is-empty'}`}>
+          {description || 'No description yet.'}
+        </p>
+
+        <div className="community-card-meta">
+          {row.category && <span className="community-card-category">{row.category}</span>}
+          <span className="community-card-members">
+            <Users size={12}/> {row.member_count} member{row.member_count === 1 ? '' : 's'}
+          </span>
+          <span className="community-card-age">{memberSinceLabel(row.created_at)}</span>
+        </div>
+
+        <div className="community-card-actions">
+          {member && (
+            <span className="community-card-open-cue" aria-hidden="true">
+              Open community <ChevronRight size={14}/>
+            </span>
+          )}
+          {pending && (
+            <button type="button" className="ghost-action" onClick={onCancel}>
+              Cancel request
+            </button>
+          )}
+          {!member && !pending && !banned && row.privacy === 'public' && (
+            <button type="button" className="primary-button" onClick={onJoin}>Join</button>
+          )}
+          {!member && !pending && !banned && row.privacy === 'private' && (
+            <button type="button" className="primary-button" onClick={onJoin}>
+              <UserPlus size={13}/> Request
+            </button>
+          )}
+          {!member && !pending && !banned && row.privacy === 'hidden' && (
+            <span className="community-card-note">Invite only — ask a member</span>
+          )}
+          {banned && (
+            <span className="community-card-note">Moderators removed you from this community.</span>
+          )}
+        </div>
       </div>
     </article>
   )
 }
 
-function bannerGradient(seed: string): string {
+function bannerTone(seed: string): string {
   let hash = 0
-  for (const char of seed) hash = (hash * 31 + char.charCodeAt(0)) % 360
-  return `linear-gradient(135deg, hsl(${hash} 70% 62%), hsl(${(hash + 48) % 360} 70% 52%))`
+  for (const char of seed) hash = (hash * 31 + char.charCodeAt(0)) % 997
+  return `tone-${hash % 3}`
 }
 
 /* -------------------------------------------------------------------------- */
@@ -469,8 +682,50 @@ function CreateCommunityModal({ identity, colleges, myCollegeId, onClose, onCrea
   const [error, setError] = useState<string | null>(null)
   const logoInputRef = useRef<HTMLInputElement>(null)
   const coverInputRef = useRef<HTMLInputElement>(null)
+  const bodyRef = useRef<HTMLDivElement>(null)
+  const [discardOpen, setDiscardOpen] = useState(false)
+
+  // The sheet owns its own scroll; lock the page behind it while mounted
+  // (same convention as the create-event / create-listing wizards).
+  useBodyScrollLock()
 
   const effectiveSlug = slugTouched ? slugify(slug) : slugify(name)
+
+  // Anything the student would lose if the sheet closed right now. The step
+  // number alone is not a draft — only entered values or uploaded art count.
+  const hasDraft = name.trim() !== '' || slug.trim() !== '' || description.trim() !== '' ||
+    rules.trim() !== '' || category !== 'Other' || scope !== null || privacy !== null ||
+    (Boolean(myCollegeId) && collegeId !== myCollegeId) ||
+    Boolean(logoUrl) || Boolean(coverUrl) || logoBusy || coverBusy
+
+  /** Runs for ×, backdrop, Escape and Android Back. Returns false when the
+   *  sheet stays mounted (Busy lock / confirmation) so navHistory keeps the
+   *  overlay's Back guard in place. */
+  const requestClose = (): boolean => {
+    if (busy) return false
+    if (discardOpen) { setDiscardOpen(false); return false }
+    if (hasDraft) { setDiscardOpen(true); return false }
+    onClose()
+    return true
+  }
+
+  useOverlayBackGuard(true, requestClose)
+  useEscapeKey(true, requestClose)
+
+  const showError = (message: string) => {
+    setError(message)
+    if (bodyRef.current) bodyRef.current.scrollTop = 0
+  }
+
+  // keep the wizard body at its top when moving between steps or when an
+  // error (rendered at the top of the scroll body) appears
+  useEffect(() => {
+    if (bodyRef.current) bodyRef.current.scrollTop = 0
+  }, [step])
+
+  useEffect(() => {
+    if (error && bodyRef.current) bodyRef.current.scrollTop = 0
+  }, [error])
 
   // 0064: the department scope is anchored on the caller's OWN department —
   // the server re-derives it and refuses anyone who is not in one.
@@ -507,12 +762,12 @@ function CreateCommunityModal({ identity, colleges, myCollegeId, onClose, onCrea
 
   const next = () => {
     const problem = step === 0 ? null : localError()
-    if (step > 0 && problem) { setError(problem); return }
+    if (step > 0 && problem) { showError(problem); return }
     // a step's required choice must exist before you can leave that step —
     // otherwise the gap only surfaces at submit, after the review said "Global"
-    if (step === 0 && !name.trim()) { setError('Give the community a name.'); return }
-    if (step === 1 && !scope) { setError('Choose the community scope.'); return }
-    if (step === 2 && !privacy) { setError('Choose the community privacy.'); return }
+    if (step === 0 && !name.trim()) { showError('Give the community a name.'); return }
+    if (step === 1 && !scope) { showError('Choose the community scope.'); return }
+    if (step === 2 && !privacy) { showError('Choose the community privacy.'); return }
     setError(null)
     setStep(current => Math.min(current + 1, WIZARD_STEPS.length - 1))
   }
@@ -552,9 +807,9 @@ function CreateCommunityModal({ identity, colleges, myCollegeId, onClose, onCrea
   const submit = async () => {
     if (!identity) return
     const problem = localError()
-    if (problem) { setError(problem); return }
-    if (!scope) { setError('Choose the community scope.'); return }
-    if (!privacy) { setError('Choose the community privacy.'); return }
+    if (problem) { showError(problem); return }
+    if (!scope) { showError('Choose the community scope.'); return }
+    if (!privacy) { showError('Choose the community privacy.'); return }
     setBusy(true)
     setError(null)
     try {
@@ -580,33 +835,47 @@ function CreateCommunityModal({ identity, colleges, myCollegeId, onClose, onCrea
   }
 
   return (
-    <div className="overlay" role="presentation" onClick={onClose}>
-      <div
+    <div
+      className="overlay community-create-overlay"
+      role="presentation"
+      onMouseDown={event => { if (event.target === event.currentTarget) requestClose() }}
+    >
+      <section
         className="community-create-modal"
         role="dialog"
         aria-modal="true"
         aria-label="Create a community"
-        onClick={event => event.stopPropagation()}
       >
         <header className="community-create-head">
-          <div>
-            <h2>Create a community</h2>
-            <ol className="community-wizard-steps" aria-label="Steps">
-              {WIZARD_STEPS.map((label, index) => (
-                <li key={label} className={index === step ? 'on' : ''}>
-                  <span className="wizard-dot">{index < step ? <Check size={12}/> : index + 1}</span>
-                  {label}
-                </li>
-              ))}
-            </ol>
+          <div className="community-create-head-row">
+            <div>
+              <h2>Create a community</h2>
+              <p className="community-create-sub" aria-live="polite">
+                Step {step + 1} of {WIZARD_STEPS.length} · {WIZARD_STEPS[step]}
+              </p>
+            </div>
+            <button
+              type="button"
+              className="icon-button"
+              onClick={requestClose}
+              disabled={busy}
+              aria-label="Close create community"
+            >
+              <X size={18}/>
+            </button>
           </div>
-          <button className="icon-button" onClick={onClose} aria-label="Close"><X size={18}/></button>
+          <div className="wizard-track community-create-track" aria-hidden>
+            {WIZARD_STEPS.map((label, index) => (
+              <span key={label} className={index <= step ? 'on' : ''}/>
+            ))}
+          </div>
         </header>
 
-        {error && <div className="form-error" role="alert">{error}</div>}
+        <div className="community-create-body" ref={bodyRef}>
+          {error && <div className="form-error" role="alert">{error}</div>}
 
-        {step === 0 && (
-          <div className="community-create-body">
+          {step === 0 && (
+            <>
             <div className="community-create-images">
               <button className="community-avatar-picker" onClick={() => logoInputRef.current?.click()} disabled={logoBusy}>
                 {logoBusy ? <Loader2 size={16} className="spin"/> : logoUrl ? <img src={logoUrl} alt=""/> : <Plus size={18}/>}
@@ -647,11 +916,11 @@ function CreateCommunityModal({ identity, colleges, myCollegeId, onClose, onCrea
                 <button key={item} className={`community-chip${item === category ? ' on' : ''}`} onClick={() => setCategory(item)}>{item}</button>
               ))}
             </div>
-          </div>
-        )}
+            </>
+          )}
 
         {step === 1 && (
-          <div className="community-create-body">
+          <>
             <button className={`scope-choice${scope === 'global' ? ' on' : ''}`} onClick={() => setScope('global')}>
               <Globe2 size={22}/>
               <div>
@@ -695,11 +964,11 @@ function CreateCommunityModal({ identity, colleges, myCollegeId, onClose, onCrea
                   : 'Add your department on your profile first — department communities belong to a declared department.'}</p>
               </div>
             </button>
-          </div>
-        )}
+            </>
+          )}
 
         {step === 2 && (
-          <div className="community-create-body">
+          <>
             <button className={`privacy-choice${privacy === 'public' ? ' on' : ''}`} onClick={() => setPrivacy('public')}>
               <Globe size={20}/>
               <div><b>Public</b><p>Anyone can find it and read its feed; membership is open (college communities still check your declared college).</p></div>
@@ -712,11 +981,11 @@ function CreateCommunityModal({ identity, colleges, myCollegeId, onClose, onCrea
               <EyeOff size={20}/>
               <div><b>Hidden</b><p>Invisible outside the community. Only members — and people holding a link — can reach it; joining is by invitation only.</p></div>
             </button>
-          </div>
-        )}
+            </>
+          )}
 
         {step === 3 && (
-          <div className="community-create-body">
+          <>
             <label>
               Community rules <span className="optional-mark">(optional)</span>
               <textarea
@@ -737,19 +1006,71 @@ function CreateCommunityModal({ identity, colleges, myCollegeId, onClose, onCrea
               : scope === 'global' ? 'Global' : 'Not chosen yet'}</dd></div>
               <div><dt>Privacy</dt><dd className="capitalize">{privacy ?? 'Not chosen yet'}</dd></div>
             </dl>
-          </div>
-        )}
+            </>
+          )}
+        </div>
 
-        <footer className="community-create-foot">
-          {step > 0 && <button className="ghost-action" onClick={() => { setStep(step - 1); setError(null) }}>Back</button>}
-          <span className="wizard-flex"/>
-          {step < WIZARD_STEPS.length - 1
-            ? <button className="primary-button" onClick={next}>Continue <ChevronRight size={15}/></button>
-            : <button className="primary-button" onClick={() => void submit()} disabled={busy}>
-                {busy ? <><Loader2 size={16} className="spin"/> Creating…</> : <><Sparkles size={16}/> Create community</>}
-              </button>}
+        <footer className={`community-create-foot${discardOpen ? ' confirming' : ''}`}>
+          {discardOpen ? (
+            <>
+              <span className="community-discard-copy" role="status">Discard this draft?</span>
+              <span className="wizard-flex"/>
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={() => setDiscardOpen(false)}
+                disabled={busy}
+              >
+                Keep editing
+              </button>
+              <button
+                type="button"
+                className="danger-button"
+                onClick={onClose}
+                disabled={busy}
+              >
+                Discard
+              </button>
+            </>
+          ) : (
+            <>
+              {step > 0
+                ? (
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={() => { setStep(step - 1); setError(null) }}
+                    disabled={busy}
+                  >
+                    Back
+                  </button>
+                )
+                : (
+                  <button type="button" className="secondary-button" onClick={requestClose} disabled={busy}>
+                    Cancel
+                  </button>
+                )}
+              <span className="wizard-flex"/>
+              {step < WIZARD_STEPS.length - 1
+                ? (
+                  <button type="button" className="primary-button" onClick={next} disabled={busy}>
+                    Continue <ChevronRight size={15}/>
+                  </button>
+                )
+                : (
+                  <button
+                    type="button"
+                    className="primary-button"
+                    onClick={() => void submit()}
+                    disabled={busy || logoBusy || coverBusy}
+                  >
+                    {busy ? <><Loader2 size={16} className="spin"/> Creating…</> : <><Sparkles size={16}/> Create community</>}
+                  </button>
+                )}
+            </>
+          )}
         </footer>
-      </div>
+      </section>
     </div>
   )
 }

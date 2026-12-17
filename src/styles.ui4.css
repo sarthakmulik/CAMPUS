@@ -486,7 +486,7 @@ textarea:disabled {
   .chat-compose { box-shadow: 0 -1px 0 #ffffff12 inset, 0 -10px 30px #00000052 }
   /* dark pairing for the M5 hex restores: headers merge into the panel,
      inputs keep the dimmed inset the dark rooms already used */
-  .cc-head, .cc-thread-head, .chat-thread-head { background: var(--surface) }
+  .cc-thread-head, .chat-thread-head { background: var(--surface) }
   .chat-input-row, .chat-toolbar-row { background: var(--surface) }
   .chat-input-row input, .chat-toolbar-row input { background: var(--soft) }
   .chats-global-search, .chats-filter-input, .chats-hint, .chat-day-start { background: var(--soft) }
@@ -667,17 +667,35 @@ textarea:disabled {
       feedback. Given the float language the app already uses (--elev tokens) and the
       M7 press scale family, plus the existing hover kept.                            */
 @media (max-width: 650px) {
+  /* Pass 2: single owner for sticky detail chrome (previously split between
+     an amber block in onboarding and this block). The identity strip is
+     glass chrome inside the page scroller; the tab row sits flush beneath it
+     at --detail-strip-h as opaque paper (no blur). */
+  .community-detail { --detail-strip-h: 52px; padding-top: 0; }
   .detail-topbar {
+    position: sticky;
+    top: 0;
+    z-index: 30;
+    flex: none;
+    height: var(--detail-strip-h);
+    min-height: var(--detail-strip-h);
+    margin: 0 -13px;
+    padding: 0 13px;
     background: var(--surface-glass);
     -webkit-backdrop-filter: saturate(160%) blur(16px);
     backdrop-filter: saturate(160%) blur(16px);
     box-shadow: 0 1px 0 rgba(255, 255, 255, 0.3) inset, 0 6px 18px rgba(46, 53, 93, 0.12);
   }
   .community-detail > .community-tabs.detail-tabs {
+    position: sticky;
+    top: var(--detail-strip-h);
+    z-index: 29;
+    flex: none;
+    margin: 0 -13px 10px;
+    padding: 0 13px;
     background: var(--surface);
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
-    top: 57px;
   }
   .community-tabs button { min-height: 44px }
   .detail-topbar .icon-button { width: 44px; height: 44px }
@@ -10147,4 +10165,28 @@ html.campus-reduce-motion *::after {
     min-height: 44px;
     min-width: 44px;
   }
+}
+
+/* ============================================================================
+   PASS 3 — COMMUNITIES DISCOVERY POLISH
+   Scope filters + sort + category row, compact cards with one card-open hit
+   area and one explicit membership action. Scoped to the Communities landing
+   page so shared primitives used by Events/Bookmarks/detail stay untouched.
+   ========================================================================== */
+.communities-page .community-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 246px;
+  transition: box-shadow var(--motion-fast) ease, border-color var(--motion-fast) ease, transform var(--motion-fast) var(--ease-out);
+}
+.communities-page .community-card:active { transform: none; }
+.communities-page .community-card.is-openable:active { transform: scale(.992); }
+.communities-page .community-card:not(.is-openable):hover {
+  border-color: var(--line);
+  box-shadow: var(--elev-1);
+}
+@media (max-width: 650px) {
+  .communities-page .communities-head { flex-direction: row; align-items: center; }
+  .communities-page .community-card { contain-intrinsic-size: auto 230px; }
+  .communities-page .community-controls .community-sort { padding: 2px; }
+  .communities-page .community-controls .community-sort button { min-height: 38px; }
 }

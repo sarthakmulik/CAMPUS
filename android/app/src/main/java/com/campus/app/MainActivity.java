@@ -142,7 +142,9 @@ public class MainActivity extends BridgeActivity {
         CampusUpdateBridge.prepareOtaBeforeBoot(this);
         registerPlugin(CampusCameraPlugin.class);
         registerPlugin(CampusUpdaterPlugin.class);
+        registerPlugin(CampusCallPlugin.class);
         super.onCreate(savedInstanceState);
+        CampusCallPlugin.captureCallIntent(getIntent());
         Bridge bridge = getBridge();
         if (bridge != null) {
             WebView web = bridge.getWebView();
@@ -1094,6 +1096,7 @@ public class MainActivity extends BridgeActivity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         dismissSourceNotification(intent);
+        CampusCallPlugin.captureCallIntent(intent);
     }
 
     private void dismissSourceNotification(Intent intent) {

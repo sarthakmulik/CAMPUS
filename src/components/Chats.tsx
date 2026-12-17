@@ -5,7 +5,7 @@ import {
   ArrowLeft, BadgeCheck, Ban, Bell, BellOff, Camera, Check, ChevronDown, ChevronLeft, ChevronUp, ChevronsDown,
   CornerUpLeft, Download, Eye, EyeOff, FileText, Flag, Heart, Lock, LogOut,
   MessageCircle, Mic, MoreHorizontal, Palette, Paperclip, Pause, Pencil, Pin, Play, Plus, Search, Send,
-  Square, Trash2, UserRound, Users, X,
+  Square, Trash2, UserRound, Users, Video, X,
 } from 'lucide-react'
 import { Keyboard } from '@capacitor/keyboard'
 import * as db from '../lib/db'
@@ -38,6 +38,9 @@ import {
   type ChatWallpaperId,
 } from '../lib/chatCustomPrefs'
 import { subscribeChatTdInviteUpdates } from '../features/truth-or-dare/api/tdRealtime'
+import { useOptionalCall } from '../features/calling/CallContext'
+import { fetchActiveCallForConversation } from '../features/calling/api/callApi'
+import type { CallSnapshot } from '../features/calling/types'
 import {
   buildHighlightedExcerpt,
   computeContextMenuPosition,
@@ -2453,9 +2456,16 @@ export default function Chats({
     }
   }, [openId, patchConversationState, showThreadNotice])
 
+  const callCtx = useOptionalCall()
+  const startCallRef = useRef<(() => void) | null>(null)
+
   /* shared-card navigation: real deep links already exist in the app shell */
   const openSharedCard = useCallback((message: ChatMessage) => {
     if (!message.sharedKind || !message.sharedId) return
+    if (message.sharedKind === 'call_log') {
+      startCallRef.current?.()
+      return
+    }
     if (message.sharedKind === 'profile') {
       if (onOpenProfile) onOpenProfile(message.sharedId)
       return
@@ -2560,6 +2570,30 @@ export default function Chats({
   const lastMineMessage = [...messages].reverse().find(m => m.senderId === identity?.id && !m.deletedAt)
 
   const isGroup = active?.kind === 'group'
+  const [liveThreadCall, setLiveThreadCall] = useState<CallSnapshot | null>(null)
+  useEffect(() => {
+    if (!configured || !openId || !isGroup || openStatus !== 'accepted') {
+      setLiveThreadCall(null)
+      return
+    }
+    let cancelled = false
+    void fetchActiveCallForConversation(openId).then(snap => {
+      if (!cancelled) setLiveThreadCall(snap)
+    }).catch(() => undefined)
+    return () => { cancelled = true }
+  }, [callCtx?.state.activeCall?.id, callCtx?.state.phase, configured, isGroup, openId, openStatus])
+
+  const triggerVideoCall = useCallback(() => {
+    if (!openId || !callCtx || openStatus !== 'accepted') return
+    tapHaptic(10)
+    void callCtx.startOrJoinCall({
+      conversationId: openId,
+      conversationKind: isGroup ? 'group' : 'dm',
+      cameraEnabled: true,
+      notify: msg => setThreadError(msg),
+    })
+  }, [callCtx, isGroup, openId, openStatus])
+  startCallRef.current = triggerVideoCall
   useEffect(() => {
     if (detailsOpen && openId && isGroup) void loadMembers(openId)
   }, [detailsOpen, openId, isGroup, loadMembers])
@@ -3034,6 +3068,19 @@ export default function Chats({
                   </button>
                 )
               })()}
+              {openStatus === 'accepted' && callCtx && (
+                <button
+                  type="button"
+                  className={`icon-button chat-call-trigger${(callCtx.state.activeCall?.conversation_id === openId || liveThreadCall) ? ' is-live' : ''}`}
+                  aria-label={isGroup ? 'Start or join group video call' : `Video call ${displayPeerName}`}
+                  onClick={triggerVideoCall}
+                >
+                  <Video size={17} />
+                  {(callCtx.state.activeCall?.conversation_id === openId || liveThreadCall) && (
+                    <span className="chat-call-live-dot" aria-hidden="true" />
+                  )}
+                </button>
+              )}
               <button
                 className="icon-button"
                 aria-label={searchOpen ? 'Close search' : 'Search this chat'}
@@ -3189,6 +3236,23 @@ export default function Chats({
                     </button>
                   )
                 })}
+              </div>
+            )}
+
+            {isGroup && openStatus === 'accepted' && liveThreadCall && callCtx?.state.activeCall?.id !== liveThreadCall.call.id && (
+              <div className="chat-ongoing-call-banner" role="region" aria-label="Ongoing group call">
+                <div className="chat-ongoing-call-copy">
+                  <span className="chat-ongoing-call-pulse" aria-hidden="true" />
+                  <div>
+                    <b>Group video call in progress</b>
+                    <small>
+                      {liveThreadCall.participants.filter(p => p.invitation_status === 'accepted' && !p.left_at).length} active · Tap to join
+                    </small>
+                  </div>
+                </div>
+                <button type="button" className="chat-ongoing-call-join" onClick={triggerVideoCall}>
+                  Join
+                </button>
               </div>
             )}
 
@@ -4349,7 +4413,9 @@ function lastPreviewFor(message: ChatMessage): string {
   if (message.sharedKind) {
     return message.sharedKind === 'td_invite'
       ? 'Sent a Truth or Dare invite'
-      : `Sent a ${message.sharedKind}`
+      : message.sharedKind === 'call_log'
+        ? (message.body?.trim() || 'Video call')
+        : `Sent a ${message.sharedKind}`
   }
   const att0 = message.attachments[0]
   const mime = att0?.mime ?? ''
@@ -4749,7 +4815,7 @@ function BubbleRow({
 
             {files.map(att => <ChatFileRow key={att.path} attachment={att} />)}
 
-            {message.body?.trim() && <p>{message.body}</p>}
+            {message.body?.trim() && message.sharedKind !== 'call_log' && <p>{message.body}</p>}
             <small>{relativeTime(message.createdAt)}{message.editedAt ? ' · edited' : ''}</small>
           </div>
         )}

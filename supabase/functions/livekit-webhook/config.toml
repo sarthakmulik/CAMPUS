@@ -1,0 +1,3 @@
+# LiveKit webhooks authenticate via LiveKit's signed HS256 JWT + body SHA-256
+# header, verified inside handler.ts — never with a Supabase user JWT.
+verify_jwt = false

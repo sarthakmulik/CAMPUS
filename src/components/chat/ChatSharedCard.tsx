@@ -1,13 +1,11 @@
-import { Clock, Play, Sparkles } from 'lucide-react'
+import { Clock, PhoneMissed, PhoneOff, Play, Sparkles, Video } from 'lucide-react'
 import type { ChatMessage } from '../../lib/db'
 
 /**
  * A shared-content message: renders a REFERENCE to existing CAMPUS content
- * (reel / post / profile / listing / event / td_invite) that the message row carries
- * as {kind, id}. Nothing is duplicated — the card shows the live, server-
- * resolved preview and hands navigation back to the caller. Styled like a
- * normal message bubble, not a product tile: thumbnail + one caption line +
- * attribution, no interface chrome.
+ * (reel / post / profile / listing / event / td_invite / call_log) that the
+ * message row carries as {kind, id}. Nothing is duplicated — the card shows the
+ * live, server-resolved preview and hands navigation/callback back to the caller.
  */
 const KIND_WORD: Record<string, string> = {
   reel: 'reel',
@@ -16,6 +14,7 @@ const KIND_WORD: Record<string, string> = {
   listing: 'listing',
   event: 'event',
   td_invite: 'Truth or Dare invite',
+  call_log: 'video call',
 }
 
 export default function ChatSharedCard({
@@ -27,6 +26,29 @@ export default function ChatSharedCard({
 }) {
   const kind = message.sharedKind
   if (!kind) return null
+
+  if (kind === 'call_log') {
+    const label = message.body?.trim() || message.sharedTitle?.trim() || 'Video call'
+    const lower = label.toLowerCase()
+    const isMissed = lower.includes('missed')
+    const isDeclinedOrCancelled = lower.includes('declined') || lower.includes('cancelled') || lower.includes('unavailable') || lower.includes('busy')
+    return (
+      <button
+        type="button"
+        className={`dm-share-card dm-call-log-card${isMissed ? ' is-missed' : isDeclinedOrCancelled ? ' is-declined' : ''}`}
+        onClick={() => onOpen?.(message)}
+        aria-label={`${label}. Tap to call back`}
+      >
+        <span className="dm-call-log-icon" aria-hidden="true">
+          {isMissed ? <PhoneMissed size={17} /> : isDeclinedOrCancelled ? <PhoneOff size={17} /> : <Video size={17} />}
+        </span>
+        <span className="dm-share-copy">
+          <b>{label}</b>
+          <small className="dm-share-sub">Tap to call back</small>
+        </span>
+      </button>
+    )
+  }
 
   if (!message.sharedAvailable) {
     if (kind === 'td_invite') {
@@ -42,7 +64,7 @@ export default function ChatSharedCard({
     }
     return (
       <div className="dm-share-card unavailable" role="note">
-        <b>This {KIND_WORD[kind]} is no longer available</b>
+        <b>This {KIND_WORD[kind] ?? 'item'} is no longer available</b>
         <small>It may have been deleted, unpublished or is restricted.</small>
       </div>
     )
@@ -98,7 +120,7 @@ export default function ChatSharedCard({
         <small className="dm-share-sub">
           {(kind === 'reel' || kind === 'post')
             ? (message.sharedAuthor ? `by ${message.sharedAuthor}` : message.sharedSubtitle ?? KIND_WORD[kind])
-            : (message.sharedSubtitle ?? KIND_WORD[kind])}
+            : message.sharedSubtitle ?? KIND_WORD[kind]}
         </small>
       </span>
     </button>
