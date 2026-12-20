@@ -6,16 +6,26 @@
 export const APP_PREFS_STORAGE_KEY = 'campus.app.preferences.v1'
 const APP_PREFS_EVENT = 'campus:app-prefs-changed'
 
+export type CallVideoQualityPref = 'low' | 'standard' | 'high'
+
 export type AppPreferences = {
   hapticsEnabled: boolean
   dataSaver: boolean
   reduceMotion: boolean
+  callDefaultCamera: boolean
+  callDefaultMuted: boolean
+  callAutoPip: boolean
+  callVideoQuality: CallVideoQualityPref
 }
 
 export const DEFAULT_APP_PREFERENCES: AppPreferences = {
   hapticsEnabled: true,
   dataSaver: false,
   reduceMotion: false,
+  callDefaultCamera: true,
+  callDefaultMuted: false,
+  callAutoPip: true,
+  callVideoQuality: 'standard',
 }
 
 function defaultStorage(): Storage | null {
@@ -27,10 +37,17 @@ function defaultStorage(): Storage | null {
 }
 
 export function normalizeAppPreferences(raw: Partial<AppPreferences> | null | undefined): AppPreferences {
+  const q = raw?.callVideoQuality
+  const callVideoQuality: CallVideoQualityPref =
+    q === 'low' || q === 'standard' || q === 'high' ? q : DEFAULT_APP_PREFERENCES.callVideoQuality
   return {
     hapticsEnabled: typeof raw?.hapticsEnabled === 'boolean' ? raw.hapticsEnabled : DEFAULT_APP_PREFERENCES.hapticsEnabled,
     dataSaver: typeof raw?.dataSaver === 'boolean' ? raw.dataSaver : DEFAULT_APP_PREFERENCES.dataSaver,
     reduceMotion: typeof raw?.reduceMotion === 'boolean' ? raw.reduceMotion : DEFAULT_APP_PREFERENCES.reduceMotion,
+    callDefaultCamera: typeof raw?.callDefaultCamera === 'boolean' ? raw.callDefaultCamera : DEFAULT_APP_PREFERENCES.callDefaultCamera,
+    callDefaultMuted: typeof raw?.callDefaultMuted === 'boolean' ? raw.callDefaultMuted : DEFAULT_APP_PREFERENCES.callDefaultMuted,
+    callAutoPip: typeof raw?.callAutoPip === 'boolean' ? raw.callAutoPip : DEFAULT_APP_PREFERENCES.callAutoPip,
+    callVideoQuality,
   }
 }
 

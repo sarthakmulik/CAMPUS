@@ -12,16 +12,22 @@ import React, {
 import { isNativeApp, nativePlatform } from '../../platform/platform'
 import {
   type NativeAudioRoute,
+  confirmNativePendingCallHandled,
   dismissIncomingNativeNotification,
   ensureNativeCallPermissions,
   getAvailableNativeAudioRoutes,
   hasNativeCallingBridge,
   setNativeAudioRoute,
   setNativeLockScreenWake,
+  setNativePipEnabled,
   startNativeCallService,
   stopNativeCallService,
+  subscribeNativeAudioRouteChanges,
   subscribeNativeCallActions,
+  subscribeNativePipModeChanges,
+  updateNativeCallNotification,
 } from '../../platform/nativeCalling'
+import { readAppPreferences, subscribeAppPreferences } from '../../lib/appPreferences'
 import {
   fetchCallSnapshot,
   requestLiveKitToken,
@@ -65,6 +71,7 @@ export type CallContextValue = {
   state: CallSessionState
   audioRoute: NativeAudioRoute
   canSwitchAudioRoute: boolean
+  isInPip: boolean
   startOrJoinCall: (opts: StartCallOptions) => Promise<void>
   acceptIncomingCall: (callId?: string, opts?: { cameraEnabled?: boolean }) => Promise<void>
   declineIncomingCall: (callId?: string) => Promise<void>
@@ -114,6 +121,7 @@ export function CallProvider({
 }: CallProviderProps) {
   const [state, setState] = useState<CallSessionState>(() => createInitialCallState())
   const [audioRoute, setAudioRoute] = useState<NativeAudioRoute>('speaker')
+  const [isInPip, setIsInPip] = useState(false)
   const stateRef = useRef(state)
   stateRef.current = state
 
@@ -122,6 +130,8 @@ export function CallProvider({
   const engineUnsubRef = useRef<(() => void) | null>(null)
   const connectingCallIdRef = useRef<string | null>(null)
   const connectedRoomCallIdRef = useRef<string | null>(null)
+  const acceptingCallIdRef = useRef<string | null>(null)
+  const verifiedPermCallIdRef = useRef<string | null>(null)
   const endDismissTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const markedRingingRef = useRef<Set<string>>(new Set())
 
@@ -228,7 +238,7 @@ export function CallProvider({
     connectingCallIdRef.current = callId
     try {
       let desiredCamera = cameraEnabled
-      if (hasNativeCallingBridge()) {
+      if (hasNativeCallingBridge() && verifiedPermCallIdRef.current !== callId) {
         const perms = await ensureNativeCallPermissions()
         if (!perms.microphone) {
           throw new Error('Microphone permission is required for CAMPUS calling.')
@@ -237,6 +247,7 @@ export function CallProvider({
           desiredCamera = false
           notify?.('Camera permission denied — continuing with voice only.')
         }
+        verifiedPermCallIdRef.current = callId
       }
 
       const [engine, tok] = await Promise.all([
@@ -249,20 +260,24 @@ export function CallProvider({
         connectingCallIdRef.current = null
         return
       }
+      const myPart = snapshot.participants.find((p) => p.user_id === userId)
+      const wantCam = desiredCamera ?? (myPart?.is_camera_enabled ?? true)
+      const wantMic = !(myPart?.is_muted ?? false)
       void startNativeCallService({
         callId,
         label: snapshot.conversationTitle || 'CAMPUS video call active',
-        audioRoute: desiredCamera ? 'speaker' : 'earpiece',
+        audioRoute: wantCam ? 'speaker' : 'earpiece',
+        isMuted: !wantMic,
+        isVideo: wantCam,
       })
       void setNativeLockScreenWake(true)
-      const myPart = snapshot.participants.find((p) => p.user_id === userId)
-      const wantCam = desiredCamera ?? (myPart?.is_camera_enabled ?? true)
       await engine.connect(tok.url, tok.token, {
         cameraEnabled: wantCam,
-        micEnabled: !(myPart?.is_muted ?? false),
+        micEnabled: wantMic,
       })
       connectedRoomCallIdRef.current = callId
       connectingCallIdRef.current = null
+      void confirmNativePendingCallHandled(callId)
       void rpcSyncParticipantState({ callId, mediaStatus: 'connected' }).catch(() => undefined)
     } catch (err) {
       connectingCallIdRef.current = null
@@ -437,23 +452,33 @@ export function CallProvider({
   const acceptIncomingCall = useCallback(async (callId?: string, opts?: { cameraEnabled?: boolean }) => {
     const targetId = callId ?? stateRef.current.incomingCall?.call.id ?? stateRef.current.activeCall?.id
     if (!targetId || !userId) return
+    if (acceptingCallIdRef.current === targetId || connectedRoomCallIdRef.current === targetId) return
+    acceptingCallIdRef.current = targetId
     const devId = stateRef.current.localDeviceId
-    let cameraEnabled = opts?.cameraEnabled ?? true
+    const prefs = readAppPreferences()
+    let cameraEnabled = opts?.cameraEnabled ?? prefs.callDefaultCamera
     void dismissIncomingNativeNotification(targetId)
 
-    if (hasNativeCallingBridge()) {
-      const perms = await ensureNativeCallPermissions()
-      if (!perms.microphone) {
-        notify?.('Microphone permission is required to answer calls.')
-        return
-      }
-      if (cameraEnabled && !perms.camera) {
-        cameraEnabled = false
-        notify?.('Camera permission denied — answering with audio only.')
-      }
-    }
+    // Instant visual feedback while permissions + RPC complete
+    setState((prev) => (prev.activeCall?.id === targetId
+      ? { ...prev, phase: 'connecting_media', uiMode: 'fullscreen', errorMessage: null }
+      : { ...prev, uiMode: 'fullscreen', errorMessage: null }))
 
     try {
+      if (hasNativeCallingBridge() && verifiedPermCallIdRef.current !== targetId) {
+        const perms = await ensureNativeCallPermissions()
+        if (!perms.microphone) {
+          notify?.('Microphone permission is required to answer calls.')
+          void confirmNativePendingCallHandled(targetId)
+          return
+        }
+        if (cameraEnabled && !perms.camera) {
+          cameraEnabled = false
+          notify?.('Camera permission denied — answering with audio only.')
+        }
+        verifiedPermCallIdRef.current = targetId
+      }
+
       const res = await rpcAcceptCall({
         callId: targetId,
         deviceId: devId,
@@ -467,6 +492,7 @@ export function CallProvider({
               ? 'Group call is full.'
               : 'Call is no longer available.'
         notify?.(reasonMsg)
+        void confirmNativePendingCallHandled(targetId)
         const snap = await fetchCallSnapshot(targetId)
         if (snap) applyAuthoritativeSnapshot(snap)
         else resetToIdle()
@@ -475,11 +501,20 @@ export function CallProvider({
 
       void sendCallSignal({ action: 'accepted_elsewhere', callId: targetId, deviceId: devId })
       const snap = await fetchCallSnapshot(targetId)
-      if (snap) applyAuthoritativeSnapshot(snap)
+      if (snap) {
+        applyAuthoritativeSnapshot(snap)
+      } else {
+        void confirmNativePendingCallHandled(targetId)
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to accept call.'
       notify?.(msg)
+      void confirmNativePendingCallHandled(targetId)
       resetToIdle()
+    } finally {
+      if (acceptingCallIdRef.current === targetId) {
+        acceptingCallIdRef.current = null
+      }
     }
   }, [applyAuthoritativeSnapshot, notify, resetToIdle, userId])
 
@@ -613,16 +648,26 @@ export function CallProvider({
   const applySnapRef = useRef(applyAuthoritativeSnapshot)
   applySnapRef.current = applyAuthoritativeSnapshot
 
+  const toggleMuteRef = useRef(toggleMute)
+  toggleMuteRef.current = toggleMute
+
   useEffect(() => {
     if (!configured || !isMember || !userId) return
     return subscribeNativeCallActions((evt) => {
       if (evt.action === 'accept') {
-        void acceptRef.current(evt.callId, { cameraEnabled: true })
+        void acceptRef.current(evt.callId)
       } else if (evt.action === 'decline') {
+        void confirmNativePendingCallHandled(evt.callId)
         void declineRef.current(evt.callId)
       } else if (evt.action === 'hangup') {
+        void confirmNativePendingCallHandled(evt.callId)
         void hangupRef.current()
+      } else if (evt.action === 'toggle_mute') {
+        void toggleMuteRef.current()
       } else if (evt.action === 'incoming' || evt.action === 'open' || evt.action === 'ended') {
+        if (evt.action === 'ended') {
+          void confirmNativePendingCallHandled(evt.callId)
+        }
         void fetchCallSnapshot(evt.callId).then((snap) => {
           if (snap) applySnapRef.current(snap)
         })
@@ -633,10 +678,43 @@ export function CallProvider({
     })
   }, [configured, isMember, userId])
 
+  // Sync native audioRouteChanged, PiP mode, and ongoing-call notification state
+  useEffect(() => {
+    const unsubRoute = subscribeNativeAudioRouteChanges((route) => {
+      setAudioRoute(route)
+    })
+    const unsubPip = subscribeNativePipModeChanges((inPip) => {
+      setIsInPip(inPip)
+    })
+    const applyPrefs = (p: ReturnType<typeof readAppPreferences>) => {
+      void setNativePipEnabled(p.callAutoPip)
+    }
+    applyPrefs(readAppPreferences())
+    const unsubPrefs = subscribeAppPreferences(applyPrefs)
+    return () => {
+      unsubRoute()
+      unsubPip()
+      unsubPrefs()
+    }
+  }, [])
+
+  useEffect(() => {
+    const call = state.activeCall
+    if (!call || state.phase === 'idle' || state.phase === 'ended' || state.phase === 'incoming_ringing') return
+    void updateNativeCallNotification({
+      callId: call.id,
+      label: state.conversationTitle || (call.call_type === 'group' ? 'Group Call' : 'CAMPUS Call'),
+      audioRoute,
+      isMuted: !state.media.localAudioEnabled,
+      isVideo: state.media.localVideoEnabled,
+    })
+  }, [audioRoute, state.activeCall, state.conversationTitle, state.media.localAudioEnabled, state.media.localVideoEnabled, state.phase])
+
   const value = useMemo<CallContextValue>(() => ({
     state,
     audioRoute,
     canSwitchAudioRoute: hasNativeCallingBridge(),
+    isInPip,
     startOrJoinCall,
     acceptIncomingCall,
     declineIncomingCall,
@@ -661,6 +739,7 @@ export function CallProvider({
     expandCall,
     flipCamera,
     hangupCall,
+    isInPip,
     minimizeCall,
     removeParticipant,
     startOrJoinCall,

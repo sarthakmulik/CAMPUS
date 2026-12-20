@@ -101,6 +101,11 @@ public final class CampusCallRingManager {
         return callId.equals(activeCallId);
     }
 
+    public static synchronized boolean isCallTerminal(String callId) {
+        if (callId == null || callId.isEmpty()) return true;
+        return TERMINAL_CALLS.contains(callId);
+    }
+
     public static synchronized Bitmap getCachedAvatar(String callId) {
         if (callId != null && callId.equals(activeCallId)) {
             return activeAvatarBitmap;

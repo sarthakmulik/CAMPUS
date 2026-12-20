@@ -2,10 +2,14 @@ package com.campus.app;
 
 import android.Manifest;
 import android.annotation.SuppressLint;
+import android.app.PictureInPictureParams;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.content.res.Configuration;
 import android.hardware.Sensor;
 import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
@@ -86,6 +90,7 @@ public class MainActivity extends BridgeActivity {
     private CampusGpsBridge gpsBridge = null;
     private CampusVideoCacheManager videoCacheManager = null;
     private CampusUpdateBridge updateBridge = null;
+    private BroadcastReceiver userUnlockReceiver = null;
 
     /**
      * Attaches every @JavascriptInterface bridge idempotently.
@@ -177,6 +182,48 @@ public class MainActivity extends BridgeActivity {
         }
         enableHighRefreshRate();
         dismissSourceNotification(getIntent());
+        registerUserUnlockReceiver();
+    }
+
+    private void registerUserUnlockReceiver() {
+        if (userUnlockReceiver != null) return;
+        userUnlockReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                if (intent == null || !Intent.ACTION_USER_PRESENT.equals(intent.getAction())) return;
+                CampusCallPlugin.flushPersistedPendingIfAny(getApplicationContext());
+            }
+        };
+        try {
+            IntentFilter filter = new IntentFilter(Intent.ACTION_USER_PRESENT);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(userUnlockReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                registerReceiver(userUnlockReceiver, filter);
+            }
+        } catch (Exception ignored) {
+            userUnlockReceiver = null;
+        }
+    }
+
+    @Override
+    protected void onUserLeaveHint() {
+        super.onUserLeaveHint();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && CampusCallPlugin.shouldEnterPipOnLeave()) {
+            try {
+                PictureInPictureParams params = CampusCallPlugin.buildPipParams(this);
+                if (params != null) {
+                    enterPictureInPictureMode(params);
+                }
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    @Override
+    public void onPictureInPictureModeChanged(boolean isInPictureInPictureMode, Configuration newConfig) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig);
+        CampusCallPlugin.notifyPipModeChanged(isInPictureInPictureMode);
     }
 
     public static final String AUTH_PREFS = "campus_native_auth";
@@ -1037,6 +1084,7 @@ public class MainActivity extends BridgeActivity {
         super.onResume();
         enableHighRefreshRate();
         CampusMessagingService.setAppVisible(true);
+        CampusCallPlugin.flushPersistedPendingIfAny(getApplicationContext());
         if (motionBridge != null) motionBridge.resumeIfNeeded();
         if (gpsBridge != null) gpsBridge.resumeIfNeeded();
         if (updateBridge != null) updateBridge.onResume();
@@ -1080,6 +1128,13 @@ public class MainActivity extends BridgeActivity {
         if (updateBridge != null) {
             updateBridge.shutdown();
             updateBridge = null;
+        }
+        if (userUnlockReceiver != null) {
+            try {
+                unregisterReceiver(userUnlockReceiver);
+            } catch (Exception ignored) {
+            }
+            userUnlockReceiver = null;
         }
         CampusLocationForegroundService.stopForMatch(this);
         if (decorView != null && insetsLayoutListener != null) {

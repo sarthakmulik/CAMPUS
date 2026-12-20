@@ -803,6 +803,37 @@
   background: #10b981;
 }
 
+.campus-call-mini-dock {
+  touch-action: none;
+  will-change: transform;
+}
+
+.campus-call-mini-dot.is-connected {
+  background: #10b981;
+}
+
+.campus-call-mini-dot.is-reconnecting {
+  background: #f59e0b;
+}
+
+/* Native Android Picture-in-Picture full-bleed layout */
+.campus-call-pip-stage {
+  position: fixed;
+  inset: 0;
+  z-index: 12000;
+  background: #090814;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.campus-call-pip-stage > .campus-call-tile {
+  width: 100%;
+  height: 100%;
+  border-radius: 0;
+}
+
 /* Chats thread integration: header trigger, ongoing banner & call_log card */
 .chat-call-trigger {
   position: relative;

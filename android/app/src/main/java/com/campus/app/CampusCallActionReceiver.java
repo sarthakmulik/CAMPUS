@@ -29,6 +29,8 @@ public class CampusCallActionReceiver extends BroadcastReceiver {
     public static final String ACTION_CALL_ANSWER = "com.campus.app.ACTION_CALL_ANSWER";
     public static final String ACTION_CALL_DECLINE = "com.campus.app.ACTION_CALL_DECLINE";
     public static final String ACTION_CALL_HANGUP = "com.campus.app.ACTION_CALL_HANGUP";
+    public static final String ACTION_CALL_TOGGLE_MUTE = "com.campus.app.ACTION_CALL_TOGGLE_MUTE";
+    public static final String ACTION_CALL_TOGGLE_SPEAKER = "com.campus.app.ACTION_CALL_TOGGLE_SPEAKER";
 
     private static final int CONNECT_TIMEOUT_MS = 4500;
     private static final int READ_TIMEOUT_MS = 4500;
@@ -87,6 +89,26 @@ public class CampusCallActionReceiver extends BroadcastReceiver {
                     pending.finish();
                 }
             });
+            return;
+        }
+
+        if (ACTION_CALL_TOGGLE_MUTE.equals(action)) {
+            boolean nextMuted = !CampusCallPlugin.isActiveCallMuted();
+            CampusCallPlugin.setMutedFromNative(nextMuted);
+            if (CampusCallForegroundService.isRunning()) {
+                CampusCallForegroundService.updateState(
+                        appCtx, callId, "", nextMuted, true, CampusCallPlugin.getCurrentAudioRoute());
+            }
+            CampusCallPlugin.dispatchOrQueueAction("toggle_mute", callId);
+            return;
+        }
+
+        if (ACTION_CALL_TOGGLE_SPEAKER.equals(action)) {
+            String nextRoute = CampusCallPlugin.toggleSpeakerEarpieceStatic(appCtx);
+            if (CampusCallForegroundService.isRunning()) {
+                CampusCallForegroundService.updateState(
+                        appCtx, callId, "", CampusCallPlugin.isActiveCallMuted(), true, nextRoute);
+            }
             return;
         }
 

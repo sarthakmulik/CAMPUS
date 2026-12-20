@@ -4,7 +4,7 @@ import { isNativeApp } from './platform'
 export type NativeAudioRoute = 'speaker' | 'earpiece' | 'bluetooth'
 
 export type NativeCallActionEvent = {
-  action: 'incoming' | 'accept' | 'decline' | 'hangup' | 'open' | 'ended'
+  action: 'incoming' | 'accept' | 'decline' | 'hangup' | 'open' | 'ended' | 'toggle_mute'
   callId: string
 }
 
@@ -21,7 +21,21 @@ export type NativeCallNotificationStatus = NativeCallPermissionsResult & {
 }
 
 interface CampusCallPluginInterface {
-  startForegroundService(options: { callId: string; label?: string; audioRoute?: NativeAudioRoute }): Promise<void>
+  startForegroundService(options: {
+    callId: string
+    label?: string
+    audioRoute?: NativeAudioRoute
+    isMuted?: boolean
+    isVideo?: boolean
+  }): Promise<void>
+  updateOngoingNotification(options: {
+    callId: string
+    label?: string
+    audioRoute?: NativeAudioRoute
+    isMuted?: boolean
+    isVideo?: boolean
+  }): Promise<void>
+  setPipEnabled(options: { enabled: boolean }): Promise<void>
   stopForegroundService(): Promise<void>
   dismissIncomingNotification(options: { callId: string }): Promise<void>
   setLockScreenWake(options: { enabled: boolean }): Promise<void>
@@ -32,9 +46,18 @@ interface CampusCallPluginInterface {
   openFullScreenIntentSettings(): Promise<void>
   openNotificationSettings(): Promise<void>
   consumePendingCallAction(): Promise<{ action?: NativeCallActionEvent['action']; callId?: string }>
+  confirmPendingCallHandled(options: { callId?: string }): Promise<void>
   addListener(
     eventName: 'callAction',
     listenerFunc: (event: NativeCallActionEvent) => void,
+  ): Promise<PluginListenerHandle>
+  addListener(
+    eventName: 'audioRouteChanged',
+    listenerFunc: (event: { route: NativeAudioRoute }) => void,
+  ): Promise<PluginListenerHandle>
+  addListener(
+    eventName: 'pipModeChanged',
+    listenerFunc: (event: { inPip: boolean }) => void,
   ): Promise<PluginListenerHandle>
 }
 
@@ -64,9 +87,80 @@ export async function startNativeCallService(opts: {
   callId: string
   label?: string
   audioRoute?: NativeAudioRoute
+  isMuted?: boolean
+  isVideo?: boolean
 }): Promise<void> {
   if (!hasNativeCallingBridge()) return
   await CampusCall.startForegroundService(opts).catch(() => undefined)
+}
+
+export async function updateNativeCallNotification(opts: {
+  callId: string
+  label?: string
+  audioRoute?: NativeAudioRoute
+  isMuted?: boolean
+  isVideo?: boolean
+}): Promise<void> {
+  if (!hasNativeCallingBridge()) return
+  await CampusCall.updateOngoingNotification(opts).catch(() => undefined)
+}
+
+export async function setNativePipEnabled(enabled: boolean): Promise<void> {
+  if (!hasNativeCallingBridge()) return
+  await CampusCall.setPipEnabled({ enabled }).catch(() => undefined)
+}
+
+export async function confirmNativePendingCallHandled(callId?: string): Promise<void> {
+  if (!hasNativeCallingBridge()) return
+  await CampusCall.confirmPendingCallHandled({ callId }).catch(() => undefined)
+}
+
+export function subscribeNativeAudioRouteChanges(
+  handler: (route: NativeAudioRoute) => void,
+): () => void {
+  if (!hasNativeCallingBridge()) return () => {}
+  let active = true
+  let handle: PluginListenerHandle | null = null
+  void CampusCall.addListener('audioRouteChanged', (evt) => {
+    if (active && evt?.route) handler(evt.route)
+  })
+    .then((h) => {
+      if (!active) void h.remove().catch(() => undefined)
+      else handle = h
+    })
+    .catch(() => undefined)
+  return () => {
+    active = false
+    if (handle) {
+      const target = handle
+      handle = null
+      void target.remove().catch(() => undefined)
+    }
+  }
+}
+
+export function subscribeNativePipModeChanges(
+  handler: (inPip: boolean) => void,
+): () => void {
+  if (!hasNativeCallingBridge()) return () => {}
+  let active = true
+  let handle: PluginListenerHandle | null = null
+  void CampusCall.addListener('pipModeChanged', (evt) => {
+    if (active && typeof evt?.inPip === 'boolean') handler(evt.inPip)
+  })
+    .then((h) => {
+      if (!active) void h.remove().catch(() => undefined)
+      else handle = h
+    })
+    .catch(() => undefined)
+  return () => {
+    active = false
+    if (handle) {
+      const target = handle
+      handle = null
+      void target.remove().catch(() => undefined)
+    }
+  }
 }
 
 export async function stopNativeCallService(): Promise<void> {

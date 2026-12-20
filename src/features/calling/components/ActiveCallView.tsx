@@ -45,6 +45,7 @@ export default function ActiveCallView({
     state,
     audioRoute,
     canSwitchAudioRoute,
+    isInPip,
     hangupCall,
     endCallForEveryone,
     removeParticipant,
@@ -98,6 +99,24 @@ export default function ActiveCallView({
 
   const remoteMediaList = state.media.remoteParticipants
   const primaryRemote = remoteMediaList[0] ?? null
+
+  if (isInPip) {
+    return (
+      <div className="campus-call-pip-stage" aria-label="Picture in picture call">
+        <LiveKitMediaTile
+          name={primaryRemote?.name || peerDisplayName}
+          avatarUrl={peerParticipants[0]?.profile?.avatar_url}
+          initials={initialsFor(primaryRemote?.name || peerDisplayName)}
+          videoTrack={primaryRemote?.videoTrack ?? null}
+          audioTrack={primaryRemote?.audioTrack ?? null}
+          muted={primaryRemote ? !primaryRemote.isMicEnabled : false}
+          cameraOff={primaryRemote ? !primaryRemote.isCameraEnabled : true}
+          isSpeaking={primaryRemote?.isSpeaking ?? false}
+          quality={primaryRemote?.connectionQuality}
+        />
+      </div>
+    )
+  }
   const remoteSnapshotMatch = primaryRemote
     ? peerParticipants.find((p) => p.participant_identity === primaryRemote.identity || p.user_id === primaryRemote.userId)
     : peerParticipants[0]

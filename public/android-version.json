@@ -1,22 +1,23 @@
 {
-  "versionCode": 47,
-  "versionName": "1.0.46",
+  "versionCode": 48,
+  "versionName": "1.0.47",
   "minSupportedVersionCode": 33,
   "apkUrl": "https://github.com/sarthakmulik/CAMPUS/releases/latest/download/CAMPUS.apk",
-  "sha256": "a1e8312d888096f82c10cfbfb13ac416c5a292f2331179d3338be13e78222ad6",
-  "sizeBytes": 10887205,
+  "sha256": "421119b53e8659024a30be86e139fc22c09035193d0daa7fb2c730ea6ac99aec",
+  "sizeBytes": 10891661,
   "ota": {
-    "bundleCode": 47,
-    "bundleVersion": "1.0.46",
-    "minNativeVersionCode": 47,
+    "bundleCode": 48,
+    "bundleVersion": "1.0.47",
+    "minNativeVersionCode": 48,
     "url": "https://github.com/sarthakmulik/CAMPUS/releases/latest/download/campus-web-bundle.zip",
-    "sha256": "6fac2f0a0a39b148ea0996c87d77e11eb002b744e772ba4cb67686106e71b964",
-    "sizeBytes": 2197218
+    "sha256": "11f238f27a0dfaeeebd5c97a8f261b69d740d2dd17068f0516da18c6fe81d2bc",
+    "sizeBytes": 2199358
   },
-  "publishedAt": "2026-12-20T14:18:52.427Z",
+  "publishedAt": "2026-12-20T14:53:34.249Z",
   "notes": [
-    "Fixed blank Android incoming call notifications with native CallStyle, caller avatar, and visible Accept/Decline buttons",
-    "Added dedicated lock-screen IncomingCallActivity with full-screen wake and Accept/Decline controls",
-    "Fixed Android 12+ notification trampoline block on Accept and hardened Android 14+ foreground service handling"
+    "Seamless accepted-call auto-resume after unlocking Android phone",
+    "Persistent ongoing call notification with Mute/Unmute, Speaker/Earpiece & End call controls",
+    "Native Android Picture-in-Picture (PiP) for active video calls & draggable mini-call bar",
+    "Pass 4.6 Android mobile Communities UI polish (Feed, Chat, Header & Tabs)"
   ]
 }

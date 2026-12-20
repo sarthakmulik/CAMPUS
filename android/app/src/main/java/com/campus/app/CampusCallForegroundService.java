@@ -11,6 +11,7 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.graphics.Color;
+import android.net.Uri;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
@@ -24,25 +25,45 @@ import androidx.core.content.ContextCompat;
  * Foreground Service started ONLY while an active CAMPUS voice/video call is
  * connecting or in progress so Android 14+ (API 34+) keeps camera, microphone,
  * and WebRTC networking alive across screen-locks and background navigation.
+ * Supports live in-place updates for Mute/Unmute, Speaker/Earpiece, and status.
  */
 public class CampusCallForegroundService extends Service {
 
+    private static final String TAG = "CampusCallFgs";
+
     public static final String ACTION_START = "com.campus.app.ACTION_START_CALL_FGS";
+    public static final String ACTION_UPDATE = "com.campus.app.ACTION_UPDATE_CALL_FGS";
     public static final String ACTION_STOP = "com.campus.app.ACTION_STOP_CALL_FGS";
     public static final String EXTRA_CALL_ID = "call_id";
     public static final String EXTRA_LABEL = "call_label";
+    public static final String EXTRA_IS_MUTED = "is_muted";
+    public static final String EXTRA_IS_VIDEO = "is_video";
+    public static final String EXTRA_AUDIO_ROUTE = "audio_route";
 
     private static final String CHANNEL_ID = "campus_calls_ongoing";
     private static final int NOTIFICATION_ID = 4092;
     private static volatile boolean running = false;
 
     private PowerManager.WakeLock cpuWakeLock = null;
+    private String lastLabel = "CAMPUS call in progress";
+    private String lastCallId = "";
+    private boolean lastMuted = false;
+    private boolean lastVideo = true;
+    private String lastRoute = "speaker";
+    private long startedAtMs = 0L;
 
     public static boolean isRunning() {
         return running;
     }
 
-    public static void startForCall(Context context, String callId, String label) {
+    public static void startForCall(
+            Context context,
+            String callId,
+            String label,
+            boolean isMuted,
+            boolean isVideo,
+            String audioRoute
+    ) {
         if (context == null) return;
         Intent intent = new Intent(context, CampusCallForegroundService.class);
         intent.setAction(ACTION_START);
@@ -52,12 +73,42 @@ public class CampusCallForegroundService extends Service {
         if (label != null && !label.trim().isEmpty()) {
             intent.putExtra(EXTRA_LABEL, label.trim());
         }
+        intent.putExtra(EXTRA_IS_MUTED, isMuted);
+        intent.putExtra(EXTRA_IS_VIDEO, isVideo);
+        intent.putExtra(EXTRA_AUDIO_ROUTE, audioRoute != null ? audioRoute : "speaker");
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent);
             } else {
                 context.startService(intent);
             }
+        } catch (Exception e) {
+            Log.w(TAG, "Unable to start call FGS: " + e.getMessage());
+        }
+    }
+
+    public static void updateState(
+            Context context,
+            String callId,
+            String label,
+            boolean isMuted,
+            boolean isVideo,
+            String audioRoute
+    ) {
+        if (context == null || !running) return;
+        Intent intent = new Intent(context, CampusCallForegroundService.class);
+        intent.setAction(ACTION_UPDATE);
+        if (callId != null && !callId.trim().isEmpty()) {
+            intent.putExtra(EXTRA_CALL_ID, callId.trim());
+        }
+        if (label != null && !label.trim().isEmpty()) {
+            intent.putExtra(EXTRA_LABEL, label.trim());
+        }
+        intent.putExtra(EXTRA_IS_MUTED, isMuted);
+        intent.putExtra(EXTRA_IS_VIDEO, isVideo);
+        intent.putExtra(EXTRA_AUDIO_ROUTE, audioRoute != null ? audioRoute : "speaker");
+        try {
+            context.startService(intent);
         } catch (Exception ignored) {
         }
     }
@@ -78,71 +129,39 @@ public class CampusCallForegroundService extends Service {
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
             releaseWakeLock();
             running = false;
+            startedAtMs = 0L;
             stopForeground(STOP_FOREGROUND_REMOVE);
             stopSelf();
             return START_NOT_STICKY;
         }
 
         ensureChannel();
-        String callId = intent != null ? intent.getStringExtra(EXTRA_CALL_ID) : null;
-        String label = intent != null ? intent.getStringExtra(EXTRA_LABEL) : null;
-        if (label == null || label.trim().isEmpty()) {
-            label = "CAMPUS video call in progress";
+        if (intent != null) {
+            String cid = intent.getStringExtra(EXTRA_CALL_ID);
+            if (cid != null && !cid.trim().isEmpty()) lastCallId = cid.trim();
+            String lbl = intent.getStringExtra(EXTRA_LABEL);
+            if (lbl != null && !lbl.trim().isEmpty()) lastLabel = lbl.trim();
+            if (intent.hasExtra(EXTRA_IS_MUTED)) lastMuted = intent.getBooleanExtra(EXTRA_IS_MUTED, lastMuted);
+            if (intent.hasExtra(EXTRA_IS_VIDEO)) lastVideo = intent.getBooleanExtra(EXTRA_IS_VIDEO, lastVideo);
+            String rt = intent.getStringExtra(EXTRA_AUDIO_ROUTE);
+            if (rt != null && !rt.trim().isEmpty()) lastRoute = rt.trim();
+        }
+        if (startedAtMs <= 0L) {
+            startedAtMs = System.currentTimeMillis();
         }
 
-        Intent openIntent = new Intent(this, MainActivity.class);
-        openIntent.setAction(CampusCallPlugin.ACTION_CALL_OPEN);
-        openIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-        if (callId != null) openIntent.putExtra("call_id", callId);
-        openIntent.putExtra("call_action", "open");
-        PendingIntent contentIntent = PendingIntent.getActivity(
-                this,
-                NOTIFICATION_ID,
-                openIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        Notification notification = buildOngoingNotification();
 
-        Intent hangupIntent = new Intent(this, CampusCallActionReceiver.class);
-        hangupIntent.setAction(CampusCallActionReceiver.ACTION_CALL_HANGUP);
-        if (callId != null) hangupIntent.putExtra("call_id", callId);
-        PendingIntent hangupPi = PendingIntent.getBroadcast(
-                this,
-                NOTIFICATION_ID + 1,
-                hangupIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-
-        NotificationCompat.Builder nb = new NotificationCompat.Builder(this, CHANNEL_ID)
-                .setSmallIcon(R.drawable.ic_stat_campus)
-                .setColor(Color.parseColor("#6654f5"))
-                .setSubText("CAMPUS")
-                .setContentTitle("CAMPUS Call")
-                .setContentText(label)
-                .setOngoing(true)
-                .setOnlyAlertOnce(true)
-                .setUsesChronometer(true)
-                .setCategory(NotificationCompat.CATEGORY_CALL)
-                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-                .setPriority(NotificationCompat.PRIORITY_LOW)
-                .setContentIntent(contentIntent);
-
-        boolean styled = false;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            try {
-                Person callPerson = new Person.Builder()
-                        .setName(label)
-                        .setImportant(true)
-                        .build();
-                nb.setStyle(NotificationCompat.CallStyle
-                        .forOngoingCall(callPerson, hangupPi)
-                        .setIsVideo(true));
-                styled = true;
-            } catch (Throwable t) {
-                Log.w("CampusCallFgs", "Ongoing CallStyle fallback: " + t.getMessage());
+        if (intent != null && ACTION_UPDATE.equals(intent.getAction()) && running) {
+            NotificationManager nm = getSystemService(NotificationManager.class);
+            if (nm != null) {
+                try {
+                    nm.notify(NOTIFICATION_ID, notification);
+                } catch (SecurityException ignored) {
+                }
             }
+            return START_NOT_STICKY;
         }
-        if (!styled) {
-            nb.addAction(R.drawable.ic_call_decline, "Hang up", hangupPi);
-        }
-        Notification notification = nb.build();
 
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -154,8 +173,7 @@ public class CampusCallForegroundService extends Service {
                     types |= ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA;
                 }
                 if (types == 0) {
-                    // Android 14+ rejects FGS camera|microphone without runtime permission
-                    Log.w("CampusCallFgs", "Skipping call FGS start: no mic/camera permission granted");
+                    Log.w(TAG, "Skipping call FGS start: no mic/camera permission granted");
                     stopSelf();
                     return START_NOT_STICKY;
                 }
@@ -171,18 +189,98 @@ public class CampusCallForegroundService extends Service {
             acquireWakeLock();
             running = true;
         } catch (SecurityException e) {
-            Log.w("CampusCallFgs", "Call FGS SecurityException: " + e.getMessage());
+            Log.w(TAG, "Call FGS SecurityException: " + e.getMessage());
             releaseWakeLock();
             running = false;
             stopSelf();
         } catch (RuntimeException e) {
-            // Includes ForegroundServiceStartNotAllowedException on API 31+
-            Log.w("CampusCallFgs", "Call FGS start not allowed: " + e.getMessage());
+            Log.w(TAG, "Call FGS start not allowed: " + e.getMessage());
             releaseWakeLock();
             running = false;
             stopSelf();
         }
         return START_NOT_STICKY;
+    }
+
+    private Notification buildOngoingNotification() {
+        Intent openIntent = new Intent(this, MainActivity.class);
+        openIntent.setAction(CampusCallPlugin.ACTION_CALL_OPEN);
+        openIntent.setData(Uri.parse("campus-call://" + (lastCallId.isEmpty() ? "active" : lastCallId) + "/open"));
+        openIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        if (!lastCallId.isEmpty()) openIntent.putExtra("call_id", lastCallId);
+        openIntent.putExtra("call_action", "open");
+        PendingIntent contentIntent = PendingIntent.getActivity(
+                this, NOTIFICATION_ID, openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
+        Intent hangupIntent = new Intent(this, CampusCallActionReceiver.class);
+        hangupIntent.setAction(CampusCallActionReceiver.ACTION_CALL_HANGUP);
+        hangupIntent.setData(Uri.parse("campus-call://" + (lastCallId.isEmpty() ? "active" : lastCallId) + "/hangup"));
+        if (!lastCallId.isEmpty()) hangupIntent.putExtra("call_id", lastCallId);
+        PendingIntent hangupPi = PendingIntent.getBroadcast(
+                this, NOTIFICATION_ID + 1, hangupIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
+        Intent muteIntent = new Intent(this, CampusCallActionReceiver.class);
+        muteIntent.setAction(CampusCallActionReceiver.ACTION_CALL_TOGGLE_MUTE);
+        muteIntent.setData(Uri.parse("campus-call://" + (lastCallId.isEmpty() ? "active" : lastCallId) + "/mute"));
+        if (!lastCallId.isEmpty()) muteIntent.putExtra("call_id", lastCallId);
+        PendingIntent mutePi = PendingIntent.getBroadcast(
+                this, NOTIFICATION_ID + 2, muteIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
+        Intent speakerIntent = new Intent(this, CampusCallActionReceiver.class);
+        speakerIntent.setAction(CampusCallActionReceiver.ACTION_CALL_TOGGLE_SPEAKER);
+        speakerIntent.setData(Uri.parse("campus-call://" + (lastCallId.isEmpty() ? "active" : lastCallId) + "/speaker"));
+        if (!lastCallId.isEmpty()) speakerIntent.putExtra("call_id", lastCallId);
+        PendingIntent speakerPi = PendingIntent.getBroadcast(
+                this, NOTIFICATION_ID + 3, speakerIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
+        String routeLabel = "bluetooth".equals(lastRoute) ? "Bluetooth" : ("earpiece".equals(lastRoute) ? "Earpiece" : "Speaker");
+        String statusLine = lastLabel + " • " + (lastMuted ? "Muted" : "Mic on") + " • " + routeLabel;
+
+        NotificationCompat.Builder nb = new NotificationCompat.Builder(this, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_stat_campus)
+                .setColor(Color.parseColor("#6654f5"))
+                .setSubText("CAMPUS")
+                .setContentTitle(lastLabel)
+                .setContentText(statusLine)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setWhen(startedAtMs)
+                .setUsesChronometer(true)
+                .setCategory(NotificationCompat.CATEGORY_CALL)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setContentIntent(contentIntent);
+
+        // Quick controls: Mute/Unmute + Speaker/Earpiece (CallStyle shows End call automatically on API 31+)
+        nb.addAction(
+                lastMuted ? R.drawable.ic_call_mic_off : R.drawable.ic_call_mic,
+                lastMuted ? "Unmute" : "Mute",
+                mutePi);
+        nb.addAction(
+                R.drawable.ic_call_speaker,
+                "speaker".equals(lastRoute) ? "Earpiece" : "Speaker",
+                speakerPi);
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            try {
+                Person callPerson = new Person.Builder()
+                        .setName(lastLabel)
+                        .setImportant(true)
+                        .build();
+                nb.setStyle(NotificationCompat.CallStyle
+                        .forOngoingCall(callPerson, hangupPi)
+                        .setIsVideo(lastVideo));
+                return nb.build();
+            } catch (Throwable t) {
+                Log.w(TAG, "Ongoing CallStyle fallback: " + t.getMessage());
+            }
+        }
+        nb.addAction(R.drawable.ic_call_decline, "End call", hangupPi);
+        return nb.build();
     }
 
     private boolean hasPerm(String permission) {
@@ -233,7 +331,7 @@ public class CampusCallForegroundService extends Service {
                 CHANNEL_ID,
                 "Ongoing Calls",
                 NotificationManager.IMPORTANCE_LOW);
-        channel.setDescription("Keeps voice and video calls running cleanly while multitasking.");
+        channel.setDescription("Keeps voice and video calls running cleanly with quick Mute, Speaker & End controls.");
         channel.setShowBadge(false);
         manager.createNotificationChannel(channel);
     }

@@ -26,6 +26,7 @@ test('appPreferences defaults cleanly and persists partial updates', () => {
 
   const updated = updateAppPreferences({ hapticsEnabled: false, dataSaver: true }, storage)
   assert.deepEqual(updated, {
+    ...DEFAULT_APP_PREFERENCES,
     hapticsEnabled: false,
     dataSaver: true,
     reduceMotion: false,

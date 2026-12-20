@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Maximize2, Mic, MicOff, Phone, PhoneOff } from 'lucide-react'
 import AvatarImage from '../../../components/AvatarImage'
 import { initialsFor } from '../../../lib/db'
@@ -20,6 +20,8 @@ export default function MinimizedCallDock({
 }) {
   const { state, acceptIncomingCall, declineIncomingCall, hangupCall, toggleMute, expandCall } = callCtx
   const [tick, setTick] = useState(() => Date.now())
+  const [offset, setOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 })
+  const dragRef = useRef<{ startX: number; startY: number; origX: number; origY: number; moved: boolean } | null>(null)
 
   useEffect(() => {
     if (state.phase !== 'connected' || !state.connectedSinceMs) return
@@ -48,12 +50,55 @@ export default function MinimizedCallDock({
             ? (state.endedSummary || 'Ended')
             : 'Connecting…'
 
+  const dotClass = state.phase === 'connected'
+    ? ' is-connected'
+    : state.phase === 'reconnecting'
+      ? ' is-reconnecting'
+      : ''
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if ((e.target as HTMLElement).closest('button')) return
+    dragRef.current = {
+      startX: e.clientX,
+      startY: e.clientY,
+      origX: offset.x,
+      origY: offset.y,
+      moved: false,
+    }
+    e.currentTarget.setPointerCapture(e.pointerId)
+  }
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const d = dragRef.current
+    if (!d) return
+    const dx = e.clientX - d.startX
+    const dy = e.clientY - d.startY
+    if (Math.abs(dx) > 4 || Math.abs(dy) > 4) d.moved = true
+    const maxX = Math.max(0, window.innerWidth / 2 - 90)
+    const nextX = Math.max(-maxX, Math.min(maxX, d.origX + dx))
+    const nextY = Math.max(-window.innerHeight + 180, Math.min(60, d.origY + dy))
+    setOffset({ x: nextX, y: nextY })
+  }
+
+  const handlePointerUp = () => {
+    dragRef.current = null
+  }
+
   return (
-    <div className="campus-call-mini-dock" role="region" aria-label="Ongoing call controls">
+    <div
+      className="campus-call-mini-dock"
+      role="region"
+      aria-label="Ongoing call controls"
+      style={offset.x !== 0 || offset.y !== 0 ? { transform: `translate3d(${offset.x}px, ${offset.y}px, 0)` } : undefined}
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={handlePointerUp}
+      onPointerCancel={handlePointerUp}
+    >
       <button type="button" className="campus-call-mini-info" onClick={expandCall}>
         <span className="campus-call-mini-avatar">
           <AvatarImage src={primaryPeer?.avatar_url} fallback={initialsFor(title)} />
-          <i className="campus-call-mini-dot" aria-hidden="true" />
+          <i className={`campus-call-mini-dot${dotClass}`} aria-hidden="true" />
         </span>
         <span className="campus-call-mini-copy">
           <b>{title}</b>

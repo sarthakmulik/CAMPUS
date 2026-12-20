@@ -428,6 +428,7 @@ test('IncomingCallView, ActiveCallView, and MinimizedCallDock render cleanly for
     state: baseState,
     audioRoute: 'speaker',
     canSwitchAudioRoute: false,
+    isInPip: false,
     startOrJoinCall: async () => {},
     acceptIncomingCall: async () => {},
     declineIncomingCall: async () => {},
@@ -488,6 +489,10 @@ test('Android manifest, MainActivity, CampusMessagingService, and nativeCalling 
   assert.ok(ringManager.includes('PendingIntent.getActivity'))
   assert.ok(incomingAct.includes('setShowWhenLocked(true)'))
   assert.ok(incomingAct.includes('setTurnScreenOn(true)'))
+  assert.ok(manifest.includes('android:supportsPictureInPicture="true"'))
+  assert.ok(mainActivity.includes('ACTION_USER_PRESENT'))
+  assert.ok(mainActivity.includes('onUserLeaveHint'))
+  assert.ok(mainActivity.includes('onPictureInPictureModeChanged'))
   assert.ok(nativeBridge.includes("registerPlugin<CampusCallPluginInterface>('CampusCall')"))
   assert.ok(nativeBridge.includes("Capacitor.isPluginAvailable('CampusCall')"))
 })

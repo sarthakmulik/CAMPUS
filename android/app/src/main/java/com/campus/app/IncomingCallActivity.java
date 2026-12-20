@@ -167,12 +167,20 @@ public class IncomingCallActivity extends AppCompatActivity {
     private void handleAccept() {
         if (actionTaken || callId.isEmpty()) return;
         actionTaken = true;
-        CampusCallRingManager.stopAll(getApplicationContext(), callId);
+        final Context appCtx = getApplicationContext();
+        CampusCallRingManager.stopAll(appCtx, callId);
+        // Persist BEFORE dismissing keyguard so unlock / process recreation never loses the accepted call
+        CampusCallPlugin.persistPendingCallAction(appCtx, "accept", callId);
         CampusCallPlugin.dispatchOrQueueAction("accept", callId);
 
         final Runnable launchMain = () -> {
-            Intent open = CampusCallRingManager.buildAcceptActivityIntent(getApplicationContext(), callId);
-            startActivity(open);
+            Intent open = CampusCallRingManager.buildAcceptActivityIntent(appCtx, callId);
+            open.addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+            try {
+                startActivity(open);
+            } catch (Exception e) {
+                Log.w(TAG, "Unable to start MainActivity directly after accept: " + e.getMessage());
+            }
             finish();
         };
 
@@ -187,7 +195,7 @@ public class IncomingCallActivity extends AppCompatActivity {
 
                     @Override
                     public void onDismissCancelled() {
-                        // Still launch MainActivity over lock screen if user cancels unlock
+                        // Still launch MainActivity over lock screen; ACTION_USER_PRESENT backs up unlock
                         launchMain.run();
                     }
 
