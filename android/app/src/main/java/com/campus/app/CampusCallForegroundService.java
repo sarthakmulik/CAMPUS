@@ -14,8 +14,10 @@ import android.graphics.Color;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
+import android.util.Log;
 import androidx.annotation.Nullable;
 import androidx.core.app.NotificationCompat;
+import androidx.core.app.Person;
 import androidx.core.content.ContextCompat;
 
 /**
@@ -108,19 +110,39 @@ public class CampusCallForegroundService extends Service {
                 hangupIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
 
-        Notification notification = new NotificationCompat.Builder(this, CHANNEL_ID)
+        NotificationCompat.Builder nb = new NotificationCompat.Builder(this, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_stat_campus)
                 .setColor(Color.parseColor("#6654f5"))
+                .setSubText("CAMPUS")
                 .setContentTitle("CAMPUS Call")
                 .setContentText(label)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
                 .setUsesChronometer(true)
                 .setCategory(NotificationCompat.CATEGORY_CALL)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                 .setPriority(NotificationCompat.PRIORITY_LOW)
-                .setContentIntent(contentIntent)
-                .addAction(0, "Hang up", hangupPi)
-                .build();
+                .setContentIntent(contentIntent);
+
+        boolean styled = false;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            try {
+                Person callPerson = new Person.Builder()
+                        .setName(label)
+                        .setImportant(true)
+                        .build();
+                nb.setStyle(NotificationCompat.CallStyle
+                        .forOngoingCall(callPerson, hangupPi)
+                        .setIsVideo(true));
+                styled = true;
+            } catch (Throwable t) {
+                Log.w("CampusCallFgs", "Ongoing CallStyle fallback: " + t.getMessage());
+            }
+        }
+        if (!styled) {
+            nb.addAction(R.drawable.ic_call_decline, "Hang up", hangupPi);
+        }
+        Notification notification = nb.build();
 
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -132,7 +154,8 @@ public class CampusCallForegroundService extends Service {
                     types |= ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA;
                 }
                 if (types == 0) {
-                    // Android 14 rejects FGS camera|microphone without runtime permission
+                    // Android 14+ rejects FGS camera|microphone without runtime permission
+                    Log.w("CampusCallFgs", "Skipping call FGS start: no mic/camera permission granted");
                     stopSelf();
                     return START_NOT_STICKY;
                 }
@@ -148,6 +171,13 @@ public class CampusCallForegroundService extends Service {
             acquireWakeLock();
             running = true;
         } catch (SecurityException e) {
+            Log.w("CampusCallFgs", "Call FGS SecurityException: " + e.getMessage());
+            releaseWakeLock();
+            running = false;
+            stopSelf();
+        } catch (RuntimeException e) {
+            // Includes ForegroundServiceStartNotAllowedException on API 31+
+            Log.w("CampusCallFgs", "Call FGS start not allowed: " + e.getMessage());
             releaseWakeLock();
             running = false;
             stopSelf();

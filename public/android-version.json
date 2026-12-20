@@ -1,22 +1,22 @@
 {
-  "versionCode": 46,
-  "versionName": "1.0.45",
+  "versionCode": 47,
+  "versionName": "1.0.46",
   "minSupportedVersionCode": 33,
   "apkUrl": "https://github.com/sarthakmulik/CAMPUS/releases/latest/download/CAMPUS.apk",
-  "sha256": "d41bf75d76e0e87c1bb17a8e6b9cde1007dd53f589ffc09e82803f41488139e1",
-  "sizeBytes": 10873457,
+  "sha256": "a1e8312d888096f82c10cfbfb13ac416c5a292f2331179d3338be13e78222ad6",
+  "sizeBytes": 10887205,
   "ota": {
-    "bundleCode": 46,
-    "bundleVersion": "1.0.45",
-    "minNativeVersionCode": 41,
+    "bundleCode": 47,
+    "bundleVersion": "1.0.46",
+    "minNativeVersionCode": 47,
     "url": "https://github.com/sarthakmulik/CAMPUS/releases/latest/download/campus-web-bundle.zip",
-    "sha256": "1ae858f1f3116412b0e7d0d4e16cfd543cd693891a3586a6756563fd04eae5d4",
-    "sizeBytes": 2189982
+    "sha256": "6fac2f0a0a39b148ea0996c87d77e11eb002b744e772ba4cb67686106e71b964",
+    "sizeBytes": 2197218
   },
-  "publishedAt": "2026-12-17T19:05:55.473Z",
+  "publishedAt": "2026-12-20T14:18:52.427Z",
   "notes": [
-    "Real-time 1:1 and group video calling (LiveKit WebRTC + Android lock-screen notifications)",
-    "Communities detail, chat strip, and branding UI polish",
-    "Silent OTA web calling bundle compatible with existing installed APKs"
+    "Fixed blank Android incoming call notifications with native CallStyle, caller avatar, and visible Accept/Decline buttons",
+    "Added dedicated lock-screen IncomingCallActivity with full-screen wake and Accept/Decline controls",
+    "Fixed Android 12+ notification trampoline block on Accept and hardened Android 14+ foreground service handling"
   ]
 }

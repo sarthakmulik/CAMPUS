@@ -215,6 +215,27 @@ public class CampusCallPlugin extends Plugin {
         call.resolve();
     }
 
+    @PluginMethod
+    public void openNotificationSettings(PluginCall call) {
+        if (getActivity() != null) {
+            try {
+                Intent intent = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                        .putExtra(Settings.EXTRA_APP_PACKAGE, getContext().getPackageName());
+                getActivity().startActivity(intent);
+            } catch (Exception ignored) {
+            }
+        }
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void getCallNotificationStatus(PluginCall call) {
+        JSObject obj = buildPermissionResult();
+        obj.put("incomingChannelImportance", CampusCallRingManager.getIncomingChannelImportance(getContext()));
+        obj.put("sdkInt", Build.VERSION.SDK_INT);
+        call.resolve(obj);
+    }
+
     private JSObject buildPermissionResult() {
         JSObject obj = new JSObject();
         obj.put("microphone", getPermissionState("microphone") == PermissionState.GRANTED);

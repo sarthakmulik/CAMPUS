@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.util.Log;
 import java.io.BufferedReader;
 import java.io.InputStream;
 import java.io.InputStreamReader;
@@ -16,11 +17,14 @@ import java.util.concurrent.Executors;
 import org.json.JSONObject;
 
 /**
- * Handles Android call notification buttons (Answer, Decline, Hang up) cleanly
+ * Handles Android call notification buttons (Decline, Hang up) cleanly
  * both when WebView is live and when the app was backgrounded or killed.
- * Uses goAsync() + MainActivity.AUTH_PREFS with automatic 401 token refresh.
+ * Accept now uses a direct Activity PendingIntent to avoid Android 12+
+ * notification trampoline restrictions.
  */
 public class CampusCallActionReceiver extends BroadcastReceiver {
+
+    private static final String TAG = "CampusCallAction";
 
     public static final String ACTION_CALL_ANSWER = "com.campus.app.ACTION_CALL_ANSWER";
     public static final String ACTION_CALL_DECLINE = "com.campus.app.ACTION_CALL_DECLINE";
@@ -29,6 +33,20 @@ public class CampusCallActionReceiver extends BroadcastReceiver {
     private static final int CONNECT_TIMEOUT_MS = 4500;
     private static final int READ_TIMEOUT_MS = 4500;
     private static final ExecutorService IO = Executors.newCachedThreadPool();
+
+    public static void declineCallAsync(Context appCtx, String callId) {
+        if (appCtx == null || callId == null || !callId.matches("(?i)[0-9a-f-]{32,36}")) return;
+        IO.execute(() -> {
+            try {
+                callBackendRpcWithRefresh(appCtx, "/rest/v1/rpc/rpc_decline_call",
+                        new JSONObject().put("p_call_id", callId).put("p_reason", "declined").toString());
+                callBackendRpcWithRefresh(appCtx, "/functions/v1/call-signal",
+                        new JSONObject().put("action", "end_ring").put("call_id", callId).toString());
+            } catch (Exception e) {
+                Log.w(TAG, "Background decline failed: " + e.getMessage());
+            }
+        });
+    }
 
     @Override
     public void onReceive(Context context, Intent intent) {
@@ -39,20 +57,19 @@ public class CampusCallActionReceiver extends BroadcastReceiver {
         if (callId == null || !callId.matches("(?i)[0-9a-f-]{32,36}")) return;
 
         if (ACTION_CALL_ANSWER.equals(action)) {
+            // Backwards-compatible fallback only; new notifications use direct Activity PendingIntent
             CampusCallRingManager.stopAll(appCtx, callId);
             CampusCallPlugin.dispatchOrQueueAction("accept", callId);
-
-            Intent open = new Intent(appCtx, MainActivity.class);
-            open.setAction(CampusCallPlugin.ACTION_CALL_OPEN);
-            open.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-            open.putExtra("call_id", callId);
-            open.putExtra("call_action", "accept");
-            appCtx.startActivity(open);
+            try {
+                appCtx.startActivity(CampusCallRingManager.buildAcceptActivityIntent(appCtx, callId));
+            } catch (Exception e) {
+                Log.w(TAG, "Fallback broadcast answer startActivity blocked: " + e.getMessage());
+            }
             return;
         }
 
         if (ACTION_CALL_DECLINE.equals(action)) {
-            CampusCallRingManager.stopAll(appCtx, callId);
+            CampusCallRingManager.markCallTerminalAndStop(appCtx, callId);
             if (CampusCallPlugin.hasLiveWebView()) {
                 CampusCallPlugin.dispatchOrQueueAction("decline", callId);
                 return;
@@ -64,7 +81,8 @@ public class CampusCallActionReceiver extends BroadcastReceiver {
                             new JSONObject().put("p_call_id", callId).put("p_reason", "declined").toString());
                     callBackendRpcWithRefresh(appCtx, "/functions/v1/call-signal",
                             new JSONObject().put("action", "end_ring").put("call_id", callId).toString());
-                } catch (Exception ignored) {
+                } catch (Exception e) {
+                    Log.w(TAG, "Background decline failed: " + e.getMessage());
                 } finally {
                     pending.finish();
                 }
@@ -73,7 +91,7 @@ public class CampusCallActionReceiver extends BroadcastReceiver {
         }
 
         if (ACTION_CALL_HANGUP.equals(action)) {
-            CampusCallRingManager.stopAll(appCtx, callId);
+            CampusCallRingManager.markCallTerminalAndStop(appCtx, callId);
             CampusCallForegroundService.stopForCall(appCtx);
             CampusCallPlugin.releaseAudioSession(appCtx);
             if (CampusCallPlugin.hasLiveWebView()) {
@@ -87,7 +105,8 @@ public class CampusCallActionReceiver extends BroadcastReceiver {
                             new JSONObject().put("p_call_id", callId).toString());
                     callBackendRpcWithRefresh(appCtx, "/functions/v1/call-signal",
                             new JSONObject().put("action", "end_ring").put("call_id", callId).toString());
-                } catch (Exception ignored) {
+                } catch (Exception e) {
+                    Log.w(TAG, "Background hangup failed: " + e.getMessage());
                 } finally {
                     pending.finish();
                 }

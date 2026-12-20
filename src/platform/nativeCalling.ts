@@ -15,6 +15,11 @@ export type NativeCallPermissionsResult = {
   fullScreenIntent: boolean
 }
 
+export type NativeCallNotificationStatus = NativeCallPermissionsResult & {
+  incomingChannelImportance: number
+  sdkInt: number
+}
+
 interface CampusCallPluginInterface {
   startForegroundService(options: { callId: string; label?: string; audioRoute?: NativeAudioRoute }): Promise<void>
   stopForegroundService(): Promise<void>
@@ -23,7 +28,9 @@ interface CampusCallPluginInterface {
   setAudioRoute(options: { route: NativeAudioRoute }): Promise<{ route: NativeAudioRoute }>
   getAvailableAudioRoutes(): Promise<{ current: NativeAudioRoute; routes: NativeAudioRoute[] }>
   ensureCallPermissions(): Promise<NativeCallPermissionsResult>
+  getCallNotificationStatus(): Promise<NativeCallNotificationStatus>
   openFullScreenIntentSettings(): Promise<void>
+  openNotificationSettings(): Promise<void>
   consumePendingCallAction(): Promise<{ action?: NativeCallActionEvent['action']; callId?: string }>
   addListener(
     eventName: 'callAction',
@@ -96,9 +103,19 @@ export async function getAvailableNativeAudioRoutes(): Promise<{
   }))
 }
 
+export async function getNativeCallNotificationStatus(): Promise<NativeCallNotificationStatus | null> {
+  if (!hasNativeCallingBridge()) return null
+  return CampusCall.getCallNotificationStatus().catch(() => null)
+}
+
 export async function openFullScreenIntentSettings(): Promise<void> {
   if (!hasNativeCallingBridge()) return
   await CampusCall.openFullScreenIntentSettings().catch(() => undefined)
+}
+
+export async function openNativeNotificationSettings(): Promise<void> {
+  if (!hasNativeCallingBridge()) return
+  await CampusCall.openNotificationSettings().catch(() => undefined)
 }
 
 export function subscribeNativeCallActions(

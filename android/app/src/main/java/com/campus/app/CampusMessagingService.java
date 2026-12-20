@@ -1,5 +1,6 @@
 package com.campus.app;
 
+import android.app.KeyguardManager;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
@@ -8,6 +9,8 @@ import android.content.Intent;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
+import android.os.PowerManager;
+import android.util.Log;
 import androidx.annotation.NonNull;
 import androidx.core.app.NotificationCompat;
 import androidx.core.app.NotificationManagerCompat;
@@ -74,7 +77,7 @@ public class CampusMessagingService extends MessagingService {
         String signalType = orEmpty(data.get("type"));
         if ("call_ended".equals(signalType) || "call_accepted_elsewhere".equals(signalType)) {
             String endedCallId = orEmpty(data.get("call_id"));
-            CampusCallRingManager.stopAll(this, endedCallId);
+            CampusCallRingManager.markCallTerminalAndStop(this, endedCallId);
             if (!endedCallId.isEmpty() && CampusCallPlugin.hasLiveWebView()) {
                 CampusCallPlugin.dispatchOrQueueAction("ended", endedCallId);
             }
@@ -82,21 +85,39 @@ public class CampusMessagingService extends MessagingService {
         }
         if ("incoming_call".equals(signalType)) {
             String callId = orEmpty(data.get("call_id"));
+            if (callId.isEmpty()) {
+                Log.w("CampusCallFcm", "Ignoring incoming_call FCM without call_id");
+                return;
+            }
             String expiresAt = orEmpty(data.get("expires_at"));
-            if (!expiresAt.isEmpty() && parseWhen(expiresAt) <= System.currentTimeMillis()) {
+            long expiresAtMs = expiresAt.isEmpty() ? 0L : parseWhen(expiresAt);
+            if (expiresAtMs > 0L && expiresAtMs <= System.currentTimeMillis()) {
+                Log.i("CampusCallFcm", "Ignoring expired incoming_call callId=" + callId);
+                CampusCallRingManager.markCallTerminalAndStop(this, callId);
                 return;
             }
-            if (appVisible) {
-                // App is open in foreground: deliver directly to JS CallProvider
-                if (!callId.isEmpty()) {
-                    CampusCallPlugin.dispatchOrQueueAction("incoming", callId);
-                }
+
+            boolean isLockedOrScreenOff = isDeviceLockedOrScreenOff();
+            if (appVisible && !isLockedOrScreenOff) {
+                // App is actively on screen and unlocked: deliver directly to JS CallProvider
+                CampusCallPlugin.dispatchOrQueueAction("incoming", callId);
                 return;
             }
+
+            String callerId = orEmpty(data.get("caller_id"));
             String callerName = orEmpty(data.get("caller_name"));
+            String callerAvatar = orEmpty(data.get("caller_avatar"));
             String groupTitle = orEmpty(data.get("group_title"));
             boolean isGroup = "group".equals(orEmpty(data.get("call_type")));
-            CampusCallRingManager.showIncomingCallNotification(this, callId, callerName, groupTitle, isGroup);
+            int stateVersion = -1;
+            try {
+                String sv = orEmpty(data.get("state_version"));
+                if (!sv.isEmpty()) stateVersion = Integer.parseInt(sv);
+            } catch (NumberFormatException ignored) {
+            }
+
+            CampusCallRingManager.showIncomingCallNotification(
+                    this, callId, callerId, callerName, callerAvatar, groupTitle, isGroup, stateVersion, expiresAtMs);
             return;
         }
 
@@ -382,6 +403,21 @@ public class CampusMessagingService extends MessagingService {
 
     private static boolean isUuid(String value) {
         return value != null && value.matches("(?i)[0-9a-f-]{32,36}");
+    }
+
+    private boolean isDeviceLockedOrScreenOff() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm != null && !pm.isInteractive()) {
+                return true;
+            }
+            KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
+            if (km != null && km.isKeyguardLocked()) {
+                return true;
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
     }
 
     private static String orEmpty(String value) {

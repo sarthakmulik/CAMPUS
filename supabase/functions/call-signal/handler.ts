@@ -186,6 +186,7 @@ export function createCallSignalHandler(deps: CallSignalHandlerDeps) {
           call_id: call.id,
           conversation_id: call.conversation_id,
           call_type: call.call_type,
+          room: call.room_name,
           state_version: String(call.state_version),
           caller_id: call.initiator_id,
           caller_name: callerName,

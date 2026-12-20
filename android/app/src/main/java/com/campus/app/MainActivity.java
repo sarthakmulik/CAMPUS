@@ -144,6 +144,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(CampusUpdaterPlugin.class);
         registerPlugin(CampusCallPlugin.class);
         super.onCreate(savedInstanceState);
+        applyCallWakeIfNeeded(getIntent());
         CampusCallPlugin.captureCallIntent(getIntent());
         Bridge bridge = getBridge();
         if (bridge != null) {
@@ -1095,8 +1096,23 @@ public class MainActivity extends BridgeActivity {
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        setIntent(intent);
+        applyCallWakeIfNeeded(intent);
         dismissSourceNotification(intent);
         CampusCallPlugin.captureCallIntent(intent);
+    }
+
+    private void applyCallWakeIfNeeded(Intent intent) {
+        if (intent == null) return;
+        if (!CampusCallPlugin.ACTION_CALL_OPEN.equals(intent.getAction())) return;
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                setShowWhenLocked(true);
+                setTurnScreenOn(true);
+            }
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        } catch (Exception ignored) {
+        }
     }
 
     private void dismissSourceNotification(Intent intent) {
