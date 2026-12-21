@@ -405,7 +405,7 @@ export default function CreateEventWizard({
                 <span>Category *</span>
                 <div className="community-category-row wrap-chips">
                   {ev.EVENT_CATEGORIES.map(item => (
-                    <button key={item} className={`community-chip${item === state.category ? ' on' : ''}`} onClick={() => set('category', item)}>
+                    <button key={item} aria-pressed={item === state.category} className={`community-chip${item === state.category ? ' on' : ''}`} onClick={() => set('category', item)}>
                       {item}
                     </button>
                   ))}

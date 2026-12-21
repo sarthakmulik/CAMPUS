@@ -10,14 +10,18 @@ import { renderToStaticMarkup as renderHtml } from 'react-dom/server.browser'
 ;(globalThis as { React?: unknown }).React = React
 
 import EditCommunityModal from '../components/EditCommunityModal'
+import * as db from './db'
+import * as clientCache from './cache'
 import {
   buildCommunityShareUrl,
   buildUpdateClubRpcParams,
   canOpenCommunityEditor,
   clearPendingResourceCleanup,
+  communitiesListKey,
   createCommunityEditCoordinator,
   createOnboardingMembershipController,
   createResourceLifecycleHandlers,
+  dropCommunityCache,
   emitCommunityMutated,
   extractSupabaseStorageTarget,
   getPendingResourceCleanups,
@@ -29,10 +33,25 @@ import {
   onCommunityMutated,
   parseCommunityRules,
   patchClubDirectoryRow,
+  peekCommunityChatId,
+  peekCommunityDetail,
+  peekCommunityEvents,
+  peekCommunityFeed,
+  peekCommunityMembers,
+  peekCommunityResources,
+  readCommunityChatId,
+  readCommunityDetail,
+  readCommunityFeed,
   recordPendingResourceCleanup,
   resourceUploadProblem,
   serializeCommunityRules,
   validateCommunityImageFile,
+  writeCommunityChatId,
+  writeCommunityDetail,
+  writeCommunityEvents,
+  writeCommunityFeed,
+  writeCommunityMembers,
+  writeCommunityResources,
   type CommunityDetail,
   type CommunityReportRow,
 } from './communities'
@@ -1331,4 +1350,126 @@ test('24. Phase 8B onboarding controller & UI routes join/leave/cancel/restore v
   const notificationCenterTsx = readText(path.resolve(process.cwd(), 'src/components/NotificationCenter.tsx'))
   assert.match(notificationCenterTsx, /fetchRelation\(id\)/)
   assert.match(notificationCenterTsx, /relations\[index\]\?\.sharedClubs \?\? 0/)
+})
+
+test('24. Communities layered cache matches Chats (sync peek, durable read, capped slices, drop cleanup & wiring)', async () => {
+  await clientCache.clearAll()
+
+  const clubId = 'club-cache-test'
+  const detailSample = {
+    ...BASE_DETAIL,
+    id: clubId,
+    name: 'Cache Test Circle',
+  }
+  writeCommunityDetail(clubId, detailSample)
+  assert.equal(peekCommunityDetail(clubId)?.name, 'Cache Test Circle')
+  assert.equal((await readCommunityDetail(clubId))?.id, clubId)
+
+  // Feed cache enforces COMMUNITY_FEED_MAX_ROWS (30) cap
+  const feedRows = Array.from({ length: 36 }, (_, idx) => ({
+    id: `post-${idx}`,
+    body: `Post ${idx}`,
+    kind: 'post',
+    media_urls: null,
+    is_anonymous: false,
+    created_at: `2026-12-${String((idx % 28) + 1).padStart(2, '0')}T10:00:00.000Z`,
+    edited_at: null,
+    author_id: 'u1',
+    author_display_name: 'Student',
+    author_username: 'student',
+    author_avatar_url: null,
+    author_is_verified: false,
+    college_id: null,
+    college_short_name: null,
+    like_count: 0,
+    comment_count: 0,
+    liked_by_me: false,
+    is_pinned: false,
+  }))
+  writeCommunityFeed(clubId, feedRows)
+  assert.equal(peekCommunityFeed(clubId)?.length, 30)
+  assert.equal((await readCommunityFeed(clubId)).length, 30)
+
+  // Chat ID + pins cache enables 0ms frame paint before open_club_chat resolves
+  writeCommunityChatId(clubId, 'conv-cache-1')
+  assert.equal(peekCommunityChatId(clubId), 'conv-cache-1')
+  assert.equal(await readCommunityChatId(clubId), 'conv-cache-1')
+
+  const pinMsg: db.ChatMessage = {
+    id: 'msg-pin-1',
+    conversationId: 'conv-cache-1',
+    senderId: 'u1',
+    senderUsername: 'student',
+    senderName: 'Student',
+    senderAvatarUrl: null,
+    body: 'Pinned announcement',
+    createdAt: '2026-12-21T10:00:00.000Z',
+    editedAt: null,
+    deletedAt: null,
+    deletedBy: null,
+    parentMessageId: null,
+    parentAuthorName: null,
+    parentExcerpt: null,
+    attachments: [],
+    reactions: {},
+    pinnedAt: '2026-12-21T10:01:00.000Z',
+    replyCount: 0,
+    sharedKind: null,
+    sharedId: null,
+    sharedTitle: null,
+    sharedSubtitle: null,
+    sharedAuthor: null,
+    sharedImage: null,
+    sharedSlug: null,
+    sharedAvailable: false,
+    isSystem: false,
+    seenAt: null,
+    seenCount: 0,
+  }
+  db.writeChatPins('conv-cache-1', [pinMsg])
+  assert.equal(db.peekChatPins('conv-cache-1')?.[0]?.id, 'msg-pin-1')
+  assert.equal((await db.readChatPins('conv-cache-1'))[0]?.body, 'Pinned announcement')
+  db.dropChatThreadCache('conv-cache-1')
+  assert.equal(db.peekChatPins('conv-cache-1'), null)
+
+  writeCommunityResources(clubId, [])
+  writeCommunityEvents(clubId, [])
+  writeCommunityMembers(clubId, [])
+  assert.deepEqual(peekCommunityResources(clubId), [])
+  assert.deepEqual(peekCommunityEvents(clubId), [])
+  assert.deepEqual(peekCommunityMembers(clubId), [])
+
+  // Dropping community cache scrubs every slice cleanly
+  await dropCommunityCache(clubId)
+  assert.equal(peekCommunityDetail(clubId), null)
+  assert.equal(peekCommunityFeed(clubId), null)
+  assert.equal(peekCommunityChatId(clubId), null)
+  assert.equal(peekCommunityResources(clubId), null)
+  assert.equal(peekCommunityEvents(clubId), null)
+  assert.equal(peekCommunityMembers(clubId), null)
+
+  // Deterministic browse list key matches across query parameter combinations
+  assert.equal(
+    communitiesListKey({ sort: 'popular', limit: 24, offset: 0 }),
+    communitiesListKey({ query: '', scope: 'any', category: 'any', collegeId: null, membership: 'any', sort: 'popular', limit: 24, offset: 0 }),
+  )
+
+  // Component & boot warmup wiring checks
+  const communitiesTsx = readText(COMMUNITIES_TSX_PATH)
+  const detailTsx = readText(DETAIL_TSX_PATH)
+  const chatTsx = readText(path.resolve(process.cwd(), 'src/components/CommunityChat.tsx'))
+  const appTsx = readText(path.resolve(process.cwd(), 'src/App.tsx'))
+  assert.match(communitiesTsx, /cm\.peekCommunitiesList\(/)
+  assert.match(communitiesTsx, /cm\.readCommunitiesList\(/)
+  assert.match(communitiesTsx, /cm\.subscribeCommunitiesList\(/)
+  assert.match(detailTsx, /cm\.peekCommunityDetail\(communityId\)/)
+  assert.match(detailTsx, /cm\.peekCommunityFeed\(detail\.id\)/)
+  assert.match(detailTsx, /cm\.peekCommunityResources\(communityId\)/)
+  assert.match(detailTsx, /cm\.peekCommunityEvents\(communityId\)/)
+  assert.match(detailTsx, /cm\.peekCommunityMembers\(detail\.id\)/)
+  assert.match(detailTsx, /cm\.warmCommunityChat\(/)
+  assert.match(chatTsx, /cm\.peekCommunityChatId\(communityId\)/)
+  assert.match(chatTsx, /cm\.readCommunityChatId\(communityId\)/)
+  assert.match(chatTsx, /db\.peekChatPins\(/)
+  assert.match(appTsx, /warmCommunitiesForMember\(/)
 })

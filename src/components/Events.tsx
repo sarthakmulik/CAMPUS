@@ -360,14 +360,19 @@ export default function Events({
       <div className="events-viewrow">
         <nav className="community-tabs event-tabs" data-no-page-swipe="true" aria-label="Event discovery tabs">
           {EVENT_TABS.map(item => (
-            <button key={item} className={item === tab ? 'on' : ''} onClick={() => { setTab(item); setPage(0) }}>
+            <button
+              key={item}
+              className={item === tab ? 'on' : ''}
+              aria-current={item === tab ? 'true' : undefined}
+              onClick={() => { setTab(item); setPage(0) }}
+            >
               {item}
             </button>
           ))}
         </nav>
         <div className="events-viewtoggle" role="group" aria-label="View mode">
-          <button className={view === 'list' ? 'on' : ''} onClick={() => setView('list')} aria-label="List view"><ListIcon size={15}/></button>
-          <button className={view === 'calendar' ? 'on' : ''} onClick={() => setView('calendar')} aria-label="Calendar view"><CalendarDays size={15}/></button>
+          <button className={view === 'list' ? 'on' : ''} aria-pressed={view === 'list'} onClick={() => setView('list')} aria-label="List view"><ListIcon size={15}/></button>
+          <button className={view === 'calendar' ? 'on' : ''} aria-pressed={view === 'calendar'} onClick={() => setView('calendar')} aria-label="Calendar view"><CalendarDays size={15}/></button>
         </div>
       </div>
 
@@ -389,7 +394,7 @@ export default function Events({
 
       <div className="community-category-row" data-no-page-swipe="true">
          {['All', ...ev.EVENT_CATEGORIES].map(item => (
-          <button key={item} className={`community-chip${item === category ? ' on' : ''}`} onClick={() => { setCategory(item); setPage(0) }}>
+          <button key={item} className={`community-chip${item === category ? ' on' : ''}`} aria-pressed={item === category} onClick={() => { setCategory(item); setPage(0) }}>
             {item}
           </button>
         ))}

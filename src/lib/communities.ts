@@ -1,6 +1,15 @@
 import { supabase } from './supabase'
-import { friendlyMessage, getCacheScope } from './db'
+import {
+  chatAttachmentUrls,
+  fetchChatPins,
+  fetchChatThreadPage,
+  friendlyMessage,
+  getCacheScope,
+  writeChatPins,
+} from './db'
 import * as clientCache from './cache'
+import { prefetchPublicImages } from './mediaCache'
+import { prefetchSignedMedia } from './signedMedia'
 
 /**
  * Typed data access for Communities (migration 0016).
@@ -198,6 +207,192 @@ export interface CommunityEventRow {
   cancelled: boolean
 }
 
+const COMMUNITY_DETAIL_INDEX = 'campus.community.threads.v1'
+const COMMUNITY_DETAIL_KEEP = 30
+const COMMUNITY_FEED_MAX_ROWS = 30
+
+type CommunityIndexEntry = { id: string; t: number }
+
+export function communitiesListKey(params: ListCommunitiesParams = {}): string {
+  return `communities:${JSON.stringify({
+    q: params.query ?? '',
+    scope: params.scope ?? 'any',
+    category: params.category ?? 'any',
+    college: params.collegeId ?? null,
+    membership: params.membership ?? 'any',
+    sort: params.sort ?? 'popular',
+    limit: params.limit ?? 24,
+    offset: params.offset ?? 0,
+  })}`
+}
+
+function communitySliceKey(slice: 'detail' | 'feed' | 'chatId' | 'resources' | 'events' | 'members', clubId: string): string {
+  return `community:${slice}:${clubId}`
+}
+
+function touchCommunityIndex(clubId: string): void {
+  if (!clubId || typeof localStorage === 'undefined') return
+  try {
+    const raw = localStorage.getItem(COMMUNITY_DETAIL_INDEX)
+    const list = raw ? (JSON.parse(raw) as CommunityIndexEntry[]) : []
+    const next = [{ id: clubId, t: Date.now() }, ...list.filter(entry => entry.id !== clubId)]
+    for (const stale of next.slice(COMMUNITY_DETAIL_KEEP)) {
+      void dropCommunityCache(stale.id)
+    }
+    localStorage.setItem(COMMUNITY_DETAIL_INDEX, JSON.stringify(next.slice(0, COMMUNITY_DETAIL_KEEP)))
+  } catch { /* best-effort quota hygiene */ }
+}
+
+/** Drop every cached slice for a club (used on leave, ban, or LRU eviction). */
+export async function dropCommunityCache(clubId: string): Promise<void> {
+  if (!clubId) return
+  const scope = getCacheScope()
+  await Promise.all([
+    clientCache.drop(communitySliceKey('detail', clubId), scope),
+    clientCache.drop(communitySliceKey('feed', clubId), scope),
+    clientCache.drop(communitySliceKey('chatId', clubId), scope),
+    clientCache.drop(communitySliceKey('resources', clubId), scope),
+    clientCache.drop(communitySliceKey('events', clubId), scope),
+    clientCache.drop(communitySliceKey('members', clubId), scope),
+  ])
+  if (typeof localStorage !== 'undefined') {
+    try {
+      const raw = localStorage.getItem(COMMUNITY_DETAIL_INDEX)
+      if (raw) {
+        const filtered = (JSON.parse(raw) as CommunityIndexEntry[]).filter(entry => entry.id !== clubId)
+        localStorage.setItem(COMMUNITY_DETAIL_INDEX, JSON.stringify(filtered))
+      }
+    } catch { /* ignore */ }
+  }
+}
+
+export function peekCommunitiesList(params: ListCommunitiesParams = {}): CommunitySummary[] | null {
+  return clientCache.peek<CommunitySummary[]>(communitiesListKey(params), getCacheScope())?.value ?? null
+}
+
+export async function readCommunitiesList(params: ListCommunitiesParams = {}): Promise<CommunitySummary[]> {
+  const hit = await clientCache.get<CommunitySummary[]>(communitiesListKey(params), getCacheScope())
+  return hit?.value ?? []
+}
+
+export function subscribeCommunitiesList(
+  params: ListCommunitiesParams,
+  cb: (rows: CommunitySummary[]) => void,
+): () => void {
+  return clientCache.subscribe<CommunitySummary[]>(communitiesListKey(params), cb, getCacheScope())
+}
+
+export function peekMyInvites(): InviteSummary[] | null {
+  return clientCache.peek<InviteSummary[]>('communities:invites', getCacheScope())?.value ?? null
+}
+
+export async function readMyInvites(): Promise<InviteSummary[]> {
+  const hit = await clientCache.get<InviteSummary[]>('communities:invites', getCacheScope())
+  return hit?.value ?? []
+}
+
+export function peekCommunityDetail(clubId: string): CommunityDetail | null {
+  if (!clubId) return null
+  return clientCache.peek<CommunityDetail>(communitySliceKey('detail', clubId), getCacheScope())?.value ?? null
+}
+
+export async function readCommunityDetail(clubId: string): Promise<CommunityDetail | null> {
+  if (!clubId) return null
+  const hit = await clientCache.get<CommunityDetail>(communitySliceKey('detail', clubId), getCacheScope())
+  return hit?.value ?? null
+}
+
+export function writeCommunityDetail(clubId: string, detail: CommunityDetail): void {
+  if (!clubId) return
+  void clientCache.set(communitySliceKey('detail', clubId), detail, getCacheScope())
+  touchCommunityIndex(clubId)
+}
+
+export function peekCommunityFeed(clubId: string): CommunityFeedRow[] | null {
+  if (!clubId) return null
+  return clientCache.peek<CommunityFeedRow[]>(communitySliceKey('feed', clubId), getCacheScope())?.value ?? null
+}
+
+export async function readCommunityFeed(clubId: string): Promise<CommunityFeedRow[]> {
+  if (!clubId) return []
+  const hit = await clientCache.get<CommunityFeedRow[]>(communitySliceKey('feed', clubId), getCacheScope())
+  return hit?.value ?? []
+}
+
+export function writeCommunityFeed(clubId: string, rows: CommunityFeedRow[]): void {
+  if (!clubId) return
+  void clientCache.set(communitySliceKey('feed', clubId), rows.slice(0, COMMUNITY_FEED_MAX_ROWS), getCacheScope())
+  touchCommunityIndex(clubId)
+}
+
+export function peekCommunityChatId(clubId: string): string | null {
+  if (!clubId) return null
+  return clientCache.peek<string>(communitySliceKey('chatId', clubId), getCacheScope())?.value ?? null
+}
+
+export async function readCommunityChatId(clubId: string): Promise<string | null> {
+  if (!clubId) return null
+  const hit = await clientCache.get<string>(communitySliceKey('chatId', clubId), getCacheScope())
+  return hit?.value ?? null
+}
+
+export function writeCommunityChatId(clubId: string, conversationId: string): void {
+  if (!clubId || !conversationId) return
+  void clientCache.set(communitySliceKey('chatId', clubId), conversationId, getCacheScope())
+  touchCommunityIndex(clubId)
+}
+
+export function peekCommunityResources(clubId: string): ResourceRow[] | null {
+  if (!clubId) return null
+  return clientCache.peek<ResourceRow[]>(communitySliceKey('resources', clubId), getCacheScope())?.value ?? null
+}
+
+export async function readCommunityResources(clubId: string): Promise<ResourceRow[]> {
+  if (!clubId) return []
+  const hit = await clientCache.get<ResourceRow[]>(communitySliceKey('resources', clubId), getCacheScope())
+  return hit?.value ?? []
+}
+
+export function writeCommunityResources(clubId: string, rows: ResourceRow[]): void {
+  if (!clubId) return
+  void clientCache.set(communitySliceKey('resources', clubId), rows, getCacheScope())
+  touchCommunityIndex(clubId)
+}
+
+export function peekCommunityEvents(clubId: string): CommunityEventRow[] | null {
+  if (!clubId) return null
+  return clientCache.peek<CommunityEventRow[]>(communitySliceKey('events', clubId), getCacheScope())?.value ?? null
+}
+
+export async function readCommunityEvents(clubId: string): Promise<CommunityEventRow[]> {
+  if (!clubId) return []
+  const hit = await clientCache.get<CommunityEventRow[]>(communitySliceKey('events', clubId), getCacheScope())
+  return hit?.value ?? []
+}
+
+export function writeCommunityEvents(clubId: string, rows: CommunityEventRow[]): void {
+  if (!clubId) return
+  void clientCache.set(communitySliceKey('events', clubId), rows, getCacheScope())
+  touchCommunityIndex(clubId)
+}
+
+export function peekCommunityMembers(clubId: string): CommunityMemberRow[] | null {
+  if (!clubId) return null
+  return clientCache.peek<CommunityMemberRow[]>(communitySliceKey('members', clubId), getCacheScope())?.value ?? null
+}
+
+export async function readCommunityMembers(clubId: string): Promise<CommunityMemberRow[]> {
+  if (!clubId) return []
+  const hit = await clientCache.get<CommunityMemberRow[]>(communitySliceKey('members', clubId), getCacheScope())
+  return hit?.value ?? []
+}
+
+export function writeCommunityMembers(clubId: string, rows: CommunityMemberRow[]): void {
+  if (!clubId) return
+  void clientCache.set(communitySliceKey('members', clubId), rows, getCacheScope())
+  touchCommunityIndex(clubId)
+}
+
 export interface ListCommunitiesParams {
   query?: string
   scope?: 'any' | CommunityScope
@@ -212,16 +407,7 @@ export interface ListCommunitiesParams {
 export async function listCommunities(params: ListCommunitiesParams = {}): Promise<CommunitySummary[]> {
   // Browsing lists change slowly and carry per-viewer membership flags, so the
   // cache is short-lived and scoped to the signed-in account.
-  const key = `communities:${JSON.stringify({
-    q: params.query ?? '',
-    scope: params.scope ?? 'any',
-    category: params.category ?? 'any',
-    college: params.collegeId ?? null,
-    membership: params.membership ?? 'any',
-    sort: params.sort ?? 'popular',
-    limit: params.limit ?? 24,
-    offset: params.offset ?? 0,
-  })}`
+  const key = communitiesListKey(params)
   return clientCache.cached(key, async () => {
     if (!supabase) throw new Error('CAMPUS is not connected.')
     const { data, error } = await supabase.rpc('list_clubs', {
@@ -247,7 +433,13 @@ export async function communityDetail(clubId: string): Promise<CommunityDetail |
   const { data, error } = await supabase.rpc('club_detail', { p_club: clubId })
   if (error) throw new Error(friendlyMessage(error))
   const rows = (Array.isArray(data) ? data : [data]) as CommunityDetail[]
-  return rows[0] ?? null
+  const row = rows[0] ?? null
+  if (!row || row.my_status === 'banned' || (row.privacy === 'hidden' && row.my_status !== 'active')) {
+    void dropCommunityCache(clubId)
+  } else {
+    writeCommunityDetail(clubId, row)
+  }
+  return row
 }
 
 /** Share links use #c/<slug>: resolve the slug to a community id.
@@ -402,6 +594,7 @@ export async function updateCommunity(input: UpdateCommunityInput): Promise<void
   if (error) throw new Error(friendlyMessage(error))
   void clientCache.invalidatePrefix('communities:', getCacheScope())
   void clientCache.invalidatePrefix('events:', getCacheScope())
+  void clientCache.drop(communitySliceKey('detail', input.clubId), getCacheScope())
   await clientCache.drop('dir:clubs')
   emitCommunityMutated({
     clubId: input.clubId,
@@ -620,6 +813,7 @@ export async function leaveCommunity(clubId: string): Promise<void> {
   await Promise.all([
     clientCache.invalidatePrefix('communities:', getCacheScope()),
     clientCache.invalidatePrefix('events:', getCacheScope()),
+    dropCommunityCache(clubId),
   ])
 }
 
@@ -763,7 +957,9 @@ export async function fetchMyInvites(): Promise<InviteSummary[]> {
   if (!supabase) return []
   const { data, error } = await supabase.rpc('list_my_club_invites')
   if (error) throw new Error(friendlyMessage(error))
-  return (data ?? []) as InviteSummary[]
+  const rows = (data ?? []) as InviteSummary[]
+  void clientCache.set('communities:invites', rows, getCacheScope())
+  return rows
 }
 
 export async function respondInvite(inviteId: string, accept: boolean): Promise<'accepted' | 'declined'> {
@@ -783,6 +979,7 @@ export async function setMemberRole(clubId: string, userId: string, role: 'membe
   if (!supabase) throw new Error('CAMPUS is not connected.')
   const { error } = await supabase.rpc('set_member_role', { p_club: clubId, p_user: userId, p_role: role })
   if (error) throw new Error(friendlyMessage(error))
+  void clientCache.drop(communitySliceKey('members', clubId), getCacheScope())
 }
 
 /** Ban keeps a row so the person cannot re-request membership themselves. */
@@ -790,24 +987,31 @@ export async function removeMember(clubId: string, userId: string, ban: boolean)
   if (!supabase) throw new Error('CAMPUS is not connected.')
   const { error } = await supabase.rpc('remove_member', { p_club: clubId, p_user: userId, p_ban: ban })
   if (error) throw new Error(friendlyMessage(error))
+  void clientCache.drop(communitySliceKey('members', clubId), getCacheScope())
+  void clientCache.drop(communitySliceKey('detail', clubId), getCacheScope())
 }
 
 export async function transferOwnership(clubId: string, userId: string): Promise<void> {
   if (!supabase) throw new Error('CAMPUS is not connected.')
   const { error } = await supabase.rpc('transfer_ownership', { p_club: clubId, p_user: userId })
   if (error) throw new Error(friendlyMessage(error))
+  void clientCache.drop(communitySliceKey('members', clubId), getCacheScope())
+  void clientCache.drop(communitySliceKey('detail', clubId), getCacheScope())
 }
 
 export async function archiveCommunity(clubId: string, archive: boolean): Promise<void> {
   if (!supabase) throw new Error('CAMPUS is not connected.')
   const { error } = await supabase.rpc('archive_club', { p_club: clubId, p_archive: archive })
   if (error) throw new Error(friendlyMessage(error))
+  void clientCache.drop(communitySliceKey('detail', clubId), getCacheScope())
+  void clientCache.invalidatePrefix('communities:', getCacheScope())
 }
 
 export async function setPostPin(clubId: string, postId: string, pinned: boolean): Promise<void> {
   if (!supabase) throw new Error('CAMPUS is not connected.')
   const { error } = await supabase.rpc('set_club_post_pin', { p_club: clubId, p_post: postId, p_pinned: pinned })
   if (error) throw new Error(friendlyMessage(error))
+  void clientCache.drop(communitySliceKey('feed', clubId), getCacheScope())
 }
 
 export interface CommunityFeedParams {
@@ -824,7 +1028,9 @@ export async function fetchCommunityFeed(params: CommunityFeedParams): Promise<C
     p_offset: params.offset ?? 0,
   })
   if (error) throw new Error(friendlyMessage(error))
-  return (data ?? []) as CommunityFeedRow[]
+  const rows = (data ?? []) as CommunityFeedRow[]
+  if ((params.offset ?? 0) === 0) writeCommunityFeed(params.clubId, rows)
+  return rows
 }
 
 export async function fetchCommunityMembers(
@@ -841,7 +1047,9 @@ export async function fetchCommunityMembers(
     p_offset: offset,
   })
   if (error) throw new Error(friendlyMessage(error))
-  return (data ?? []) as CommunityMemberRow[]
+  const rows = (data ?? []) as CommunityMemberRow[]
+  if (!query.trim() && offset === 0) writeCommunityMembers(clubId, rows)
+  return rows
 }
 
 export async function fetchJoinRequests(clubId: string): Promise<JoinRequestRow[]> {
@@ -856,8 +1064,96 @@ export async function fetchJoinRequests(clubId: string): Promise<JoinRequestRow[
 export async function openCommunityChat(clubId: string): Promise<string> {
   if (!supabase) throw new Error('CAMPUS is not connected.')
   const { data, error } = await supabase.rpc('open_club_chat', { p_club: clubId })
-  if (error) throw new Error(friendlyMessage(error))
-  return data as string
+  if (error) {
+    if (/not a member|banned|denied|permission|forbidden/i.test(String((error as { message?: string }).message ?? ''))) {
+      void clientCache.drop(communitySliceKey('chatId', clubId), getCacheScope())
+    }
+    throw new Error(friendlyMessage(error))
+  }
+  const convId = data as string
+  if (convId) writeCommunityChatId(clubId, convId)
+  return convId
+}
+
+/** Warm branding images (icons + covers) for visible community cards onto device disk cache. */
+export function warmCommunityLogos(rows: Array<Pick<CommunitySummary, 'logo_url' | 'cover_image_url'>>, limit = 8): void {
+  if (typeof window === 'undefined' || !rows.length) return
+  const sources: string[] = []
+  for (const row of rows.slice(0, limit)) {
+    if (row.logo_url) sources.push(row.logo_url)
+    if (row.cover_image_url) sources.push(row.cover_image_url)
+  }
+  if (!sources.length) return
+  prefetchPublicImages(sources, 12)
+  prefetchSignedMedia(sources, 12)
+}
+
+/** Best-effort warm of a single community's chat ID, recent messages, pins, and recent media. */
+export async function warmCommunityChat(clubId: string): Promise<void> {
+  if (!clubId || !supabase) return
+  try {
+    const convId = peekCommunityChatId(clubId)
+      ?? (await readCommunityChatId(clubId))
+      ?? (await openCommunityChat(clubId))
+    if (!convId) return
+    const [rows, pins] = await Promise.all([
+      fetchChatThreadPage(convId).catch(() => []),
+      fetchChatPins(convId).catch(() => null),
+    ])
+    if (pins) writeChatPins(convId, pins)
+    const recentPaths: string[] = []
+    for (let i = rows.length - 1; i >= 0 && recentPaths.length < 6; i -= 1) {
+      const m = rows[i]
+      if (m.deletedAt) continue
+      for (const att of m.attachments) {
+        if (att.path && (att.mime.startsWith('image/') || att.mime.startsWith('audio/'))) {
+          recentPaths.push(att.path)
+        }
+      }
+    }
+    if (recentPaths.length > 0) {
+      void chatAttachmentUrls(recentPaths).catch(() => undefined)
+    }
+  } catch { /* warmup never surfaces errors */ }
+}
+
+/**
+ * Off-boot warmer called once after sign-in (alongside normal Chats warmup in App.tsx)
+ * so Android cold starts paint Communities lists, joined community feeds, and
+ * community chats synchronously from memory / IndexedDB.
+ */
+export async function warmCommunitiesForMember(myCollegeId: string | null): Promise<void> {
+  if (!supabase) return
+  try {
+    const jobs: Array<Promise<unknown>> = [
+      listCommunities({ membership: 'member', sort: 'popular', limit: 24, offset: 0 })
+        .then(async joined => {
+          warmCommunityLogos(joined, 6)
+          const sorted = [...joined]
+            .filter(c => c.my_status === 'active')
+            .sort((a, b) => (b.recent_post_at ?? b.created_at).localeCompare(a.recent_post_at ?? a.created_at))
+            .slice(0, 3)
+          await Promise.all(sorted.map(async club => {
+            await Promise.all([
+              communityDetail(club.id).catch(() => null),
+              fetchCommunityFeed({ clubId: club.id, limit: 20 })
+                .then(posts => {
+                  const mediaSources = posts.slice(0, 4).flatMap(p => p.media_urls ?? []).slice(0, 6)
+                  if (mediaSources.length > 0) prefetchSignedMedia(mediaSources, 6)
+                })
+                .catch(() => []),
+              warmCommunityChat(club.id),
+            ])
+          }))
+        }),
+      listCommunities({ sort: 'popular', limit: 24, offset: 0 }).then(rows => warmCommunityLogos(rows, 6)),
+      fetchMyInvites(),
+    ]
+    if (myCollegeId) {
+      jobs.push(listCommunities({ scope: 'college', collegeId: myCollegeId, sort: 'popular', limit: 24, offset: 0 }))
+    }
+    await Promise.allSettled(jobs)
+  } catch { /* warmup is strictly best-effort */ }
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1151,7 +1447,9 @@ export async function fetchCommunityResources(clubId: string): Promise<ResourceR
   if (!supabase) throw new Error('CAMPUS is not connected.')
   const { data, error } = await supabase.rpc('list_club_resources', { p_club: clubId })
   if (error) throw new Error(friendlyMessage(error))
-  return (data ?? []) as ResourceRow[]
+  const rows = (data ?? []) as ResourceRow[]
+  writeCommunityResources(clubId, rows)
+  return rows
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1199,7 +1497,9 @@ export async function fetchCommunityEvents(clubId: string): Promise<CommunityEve
   if (!supabase) throw new Error('CAMPUS is not connected.')
   const { data, error } = await supabase.rpc('list_club_events', { p_club: clubId })
   if (error) throw new Error(friendlyMessage(error))
-  return (data ?? []) as CommunityEventRow[]
+  const rows = (data ?? []) as CommunityEventRow[]
+  writeCommunityEvents(clubId, rows)
+  return rows
 }
 
 /** 'going' | 'interested' | 'not_going' — the RPC answers with the stored state. */

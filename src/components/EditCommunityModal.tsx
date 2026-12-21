@@ -382,6 +382,7 @@ export default function EditCommunityModal({ detail, identity, notify, onClose, 
                         type="button"
                         key={item}
                         className={`community-chip${item === category ? ' on' : ''}`}
+                        aria-pressed={item === category}
                         disabled={saving}
                         onClick={() => setCategory(item)}
                       >
@@ -490,6 +491,7 @@ export default function EditCommunityModal({ detail, identity, notify, onClose, 
                 <button
                   type="button"
                   className={`privacy-choice${privacy === 'public' ? ' on' : ''}`}
+                  aria-pressed={privacy === 'public'}
                   disabled={saving}
                   onClick={() => setPrivacy('public')}
                 >
@@ -502,6 +504,7 @@ export default function EditCommunityModal({ detail, identity, notify, onClose, 
                 <button
                   type="button"
                   className={`privacy-choice${privacy === 'private' ? ' on' : ''}`}
+                  aria-pressed={privacy === 'private'}
                   disabled={saving}
                   onClick={() => setPrivacy('private')}
                 >
@@ -514,6 +517,7 @@ export default function EditCommunityModal({ detail, identity, notify, onClose, 
                 <button
                   type="button"
                   className={`privacy-choice${privacy === 'hidden' ? ' on' : ''}`}
+                  aria-pressed={privacy === 'hidden'}
                   disabled={saving}
                   onClick={() => setPrivacy('hidden')}
                 >

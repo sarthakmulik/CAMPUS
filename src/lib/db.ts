@@ -2439,6 +2439,27 @@ function chatThreadKey(id: string): string {
   return `chat:thread:${id}`
 }
 
+function chatPinsKey(id: string): string {
+  return `chat:pins:${id}`
+}
+
+/** Synchronous pins read — avoids banner pop-in when reopening a community chat. */
+export function peekChatPins(conversationId: string): ChatMessage[] | null {
+  if (!conversationId) return null
+  return clientCache.peek<ChatMessage[]>(chatPinsKey(conversationId), cacheScope)?.value ?? null
+}
+
+export async function readChatPins(conversationId: string): Promise<ChatMessage[]> {
+  if (!conversationId) return []
+  const hit = await clientCache.get<ChatMessage[]>(chatPinsKey(conversationId), cacheScope)
+  return hit?.value ?? []
+}
+
+export function writeChatPins(conversationId: string, rows: ChatMessage[]): void {
+  if (!conversationId) return
+  void clientCache.set(chatPinsKey(conversationId), rows, cacheScope)
+}
+
 /** Synchronous inbox read — the first frame of a revisited Chats tab. */
 export function peekChatInbox(): ChatSummary[] | null {
   return clientCache.peek<ChatSummary[]>(chatInboxKey(), cacheScope)?.value ?? null
@@ -2606,6 +2627,7 @@ function mergeIntoCachedThread(conversationId: string, message: ChatMessage): vo
 export function dropChatThreadCache(conversationId: string): void {
   if (!conversationId) return
   void clientCache.drop(chatThreadKey(conversationId), cacheScope)
+  void clientCache.drop(chatPinsKey(conversationId), cacheScope)
   try {
     const raw = localStorage.getItem(CHAT_THREAD_INDEX)
     if (!raw) return

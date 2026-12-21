@@ -186,6 +186,7 @@ export default function Leaderboard({ identity, configured, requireAuth, notify,
             <button
               key={item.key}
               className={`community-tab ${category === item.key ? 'on' : ''}`}
+              aria-current={category === item.key ? 'true' : undefined}
               onClick={() => setCategory(item.key)}
             >
               {item.key === 'events' ? <CalendarDays size={14}/> : item.key === 'community' ? <Users size={14}/> : item.key === 'creators' ? <Sparkles size={14}/> : <Trophy size={14}/>}
@@ -198,6 +199,7 @@ export default function Leaderboard({ identity, configured, requireAuth, notify,
             <button
               key={item.key}
               className={period === item.key ? 'active' : ''}
+              aria-pressed={period === item.key}
               onClick={() => setPeriod(item.key)}
             >
               {item.label}

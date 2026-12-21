@@ -68,10 +68,28 @@ export default function Communities({
   const [query, setQuery] = useState('')
   const [debouncedQuery, setDebouncedQuery] = useState('')
   const [category, setCategory] = useState('All')
-  const [rows, setRows] = useState<cm.CommunitySummary[]>([])
-  const [invites, setInvites] = useState<cm.InviteSummary[]>([])
+  const [rows, setRows] = useState<cm.CommunitySummary[]>(() => cm.peekCommunitiesList({
+    query: '',
+    scope: 'any',
+    category: 'any',
+    collegeId: undefined,
+    membership: 'any',
+    sort: 'popular',
+    limit: PAGE_SIZE,
+    offset: 0,
+  }) ?? [])
+  const [invites, setInvites] = useState<cm.InviteSummary[]>(() => cm.peekMyInvites() ?? [])
   const [inviteBusy, setInviteBusy] = useState<string | null>(null)
-  const [loading, setLoading] = useState(true)
+  const [loading, setLoading] = useState(() => !cm.peekCommunitiesList({
+    query: '',
+    scope: 'any',
+    category: 'any',
+    collegeId: undefined,
+    membership: 'any',
+    sort: 'popular',
+    limit: PAGE_SIZE,
+    offset: 0,
+  }))
   const [loadingMore, setLoadingMore] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [page, setPage] = useState(0)
@@ -126,17 +144,42 @@ export default function Communities({
       return
     }
     const requestId = ++requestIdRef.current
-    if (mode === 'replace') setLoading(true)
-    else setLoadingMore(true)
+    const params = paramsFor(activeScope, debouncedQuery, activePage)
+    let painted = false
+    let serverDone = false
+    if (mode === 'replace' && activePage === 0) {
+      const hot = cm.peekCommunitiesList(params)
+      if (hot) {
+        setRows(hot)
+        cm.warmCommunityLogos(hot)
+        setLoading(false)
+        painted = true
+      } else {
+        setLoading(true)
+        void cm.readCommunitiesList(params).then(stored => {
+          if (requestId !== requestIdRef.current || serverDone || !stored.length) return
+          setRows(stored)
+          cm.warmCommunityLogos(stored)
+          setLoading(false)
+          painted = true
+        })
+      }
+    } else if (mode === 'replace') {
+      setLoading(true)
+    } else {
+      setLoadingMore(true)
+    }
     setError(null)
     try {
-      const data = await cm.listCommunities(paramsFor(activeScope, debouncedQuery, activePage))
+      const data = await cm.listCommunities(params)
+      serverDone = true
       if (requestId !== requestIdRef.current) return
       setRows(prev => mode === 'append' ? [...prev, ...data] : data)
+      if (mode === 'replace') cm.warmCommunityLogos(data)
       setPage(activePage)
     } catch (err) {
       if (requestId !== requestIdRef.current) return
-      setError(friendlyMessage(err))
+      if (!painted) setError(friendlyMessage(err))
     } finally {
       if (requestId === requestIdRef.current) {
         setLoading(false)
@@ -147,16 +190,27 @@ export default function Communities({
 
   useEffect(() => {
     void load(scope, 0, 'replace')
-  }, [load, scope])
+    if (!configured) return
+    const params = paramsFor(scope, debouncedQuery, 0)
+    return cm.subscribeCommunitiesList(params, fresh => {
+      setRows(fresh)
+      cm.warmCommunityLogos(fresh)
+    })
+  }, [load, scope, configured, paramsFor, debouncedQuery])
 
   /** Pending invitations for me — refreshed alongside the discovery grid and
    *  after any respond; answers go through respond_invite (definer RPC). */
   const loadInvites = useCallback(async () => {
     if (!configured || !identity) { setInvites([]); return }
+    const warmInvites = cm.peekMyInvites()
+    if (warmInvites) setInvites(warmInvites)
+    else {
+      void cm.readMyInvites().then(stored => { if (stored.length) setInvites(stored) })
+    }
     try {
       setInvites(await cm.fetchMyInvites())
     } catch {
-      setInvites([]) // invitations stay invisible on failure — honest empty strip
+      if (!warmInvites) setInvites([]) // invitations stay invisible on failure — honest empty strip
     }
   }, [configured, identity])
 
@@ -552,7 +606,13 @@ function CommunityCard({ row, onOpen, onJoin, onCancel }: {
   const description = row.description?.trim()
 
   return (
-    <article className={`community-card${canOpen ? ' is-openable' : ''}`}>
+    <article
+      className={`community-card${canOpen ? ' is-openable' : ''}`}
+      onClick={canOpen ? event => {
+        if ((event.target as HTMLElement).closest('button, a, input, select, textarea')) return
+        onOpen()
+      } : undefined}
+    >
       <div className="community-card-banner">
         {coverMedia.ready && coverMedia.url
           ? <img src={coverMedia.url} alt="" loading="lazy"/>
@@ -913,7 +973,7 @@ function CreateCommunityModal({ identity, colleges, myCollegeId, onClose, onCrea
             </label>
             <div className="community-category-picker" role="group" aria-label="Category">
               {cm.COMMUNITY_CATEGORIES.map(item => (
-                <button key={item} className={`community-chip${item === category ? ' on' : ''}`} onClick={() => setCategory(item)}>{item}</button>
+                <button key={item} className={`community-chip${item === category ? ' on' : ''}`} aria-pressed={item === category} onClick={() => setCategory(item)}>{item}</button>
               ))}
             </div>
             </>
@@ -921,14 +981,14 @@ function CreateCommunityModal({ identity, colleges, myCollegeId, onClose, onCrea
 
         {step === 1 && (
           <>
-            <button className={`scope-choice${scope === 'global' ? ' on' : ''}`} onClick={() => setScope('global')}>
+            <button className={`scope-choice${scope === 'global' ? ' on' : ''}`} aria-pressed={scope === 'global'} onClick={() => setScope('global')}>
               <Globe2 size={22}/>
               <div>
                 <b>Global community</b>
                 <p>Open to students of every college. Great for interests that go beyond one campus — hackathons, gaming, photography, careers.</p>
               </div>
             </button>
-            <button className={`scope-choice${scope === 'college' ? ' on' : ''}`} onClick={() => setScope('college')} disabled={!myCollegeId}>
+            <button className={`scope-choice${scope === 'college' ? ' on' : ''}`} aria-pressed={scope === 'college'} onClick={() => setScope('college')} disabled={!myCollegeId}>
               <Building2 size={22}/>
               <div>
                 <b>College community</b>
@@ -946,7 +1006,7 @@ function CreateCommunityModal({ identity, colleges, myCollegeId, onClose, onCrea
                 )}
               </div>
             </button>
-            <button className={`scope-choice${scope === 'group' ? ' on' : ''}`} onClick={() => setScope('group')} disabled={!myCollegeId}>
+            <button className={`scope-choice${scope === 'group' ? ' on' : ''}`} aria-pressed={scope === 'group'} onClick={() => setScope('group')} disabled={!myCollegeId}>
               <Network size={22}/>
               <div>
                 <b>Institution group community</b>
@@ -955,7 +1015,7 @@ function CreateCommunityModal({ identity, colleges, myCollegeId, onClose, onCrea
                   : 'Add your college on your profile first — group communities follow your college\'s institution group.'}</p>
               </div>
             </button>
-            <button className={`scope-choice${scope === 'department' ? ' on' : ''}`} onClick={() => setScope('department')} disabled={!myDepartment}>
+            <button className={`scope-choice${scope === 'department' ? ' on' : ''}`} aria-pressed={scope === 'department'} onClick={() => setScope('department')} disabled={!myDepartment}>
               <GraduationCap size={22}/>
               <div>
                 <b>Department community</b>
@@ -969,15 +1029,15 @@ function CreateCommunityModal({ identity, colleges, myCollegeId, onClose, onCrea
 
         {step === 2 && (
           <>
-            <button className={`privacy-choice${privacy === 'public' ? ' on' : ''}`} onClick={() => setPrivacy('public')}>
+            <button className={`privacy-choice${privacy === 'public' ? ' on' : ''}`} aria-pressed={privacy === 'public'} onClick={() => setPrivacy('public')}>
               <Globe size={20}/>
               <div><b>Public</b><p>Anyone can find it and read its feed; membership is open (college communities still check your declared college).</p></div>
             </button>
-            <button className={`privacy-choice${privacy === 'private' ? ' on' : ''}`} onClick={() => setPrivacy('private')}>
+            <button className={`privacy-choice${privacy === 'private' ? ' on' : ''}`} aria-pressed={privacy === 'private'} onClick={() => setPrivacy('private')}>
               <Lock size={20}/>
               <div><b>Private</b><p>Anyone may find it, but joining needs a moderator's approval — or an invitation.</p></div>
             </button>
-            <button className={`privacy-choice${privacy === 'hidden' ? ' on' : ''}`} onClick={() => setPrivacy('hidden')}>
+            <button className={`privacy-choice${privacy === 'hidden' ? ' on' : ''}`} aria-pressed={privacy === 'hidden'} onClick={() => setPrivacy('hidden')}>
               <EyeOff size={20}/>
               <div><b>Hidden</b><p>Invisible outside the community. Only members — and people holding a link — can reach it; joining is by invitation only.</p></div>
             </button>

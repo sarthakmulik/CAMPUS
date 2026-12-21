@@ -759,7 +759,10 @@ function CAMPUSApp() {
       message => flash(message),
       () => {
         if (dmThreadRef.current) { setThreadCloseSeq(n => n + 1); setOpenChatId(null); return true }
-        if (openCommunityIdRef.current) { setOpenCommunityId(null); setCommunityTab(null); return true }
+        if (openCommunityIdRef.current) {
+          if (communityTabRef.current === 'Chat') { setCommunityTab('Feed'); return true }
+          setOpenCommunityId(null); setCommunityTab(null); return true
+        }
         if (openEventSlugRef.current) { setOpenEventSlug(null); return true }
         if (openListingSlugRef.current) { setOpenListingSlug(null); return true }
         if (confessionsOpenRef.current) { setConfessionsOpen(false); return true }
@@ -1254,20 +1257,23 @@ function CAMPUSApp() {
     if (status === 'member' || status === 'visitor') void loadFeed()
   }, [status, user?.id, loadFeed])
 
-  // Warm the member's Chats inbox and own Profile view off the boot path so
-  // the first switch to Chats or Profile renders from memory synchronously.
+  // Warm the member's Chats inbox, Communities, and own Profile view off the
+  // boot path so switching to Chats, Communities, or Profile renders from
+  // memory synchronously.
   useEffect(() => {
     if (status !== 'member' || !user?.id || !configured) return
     if (warmedMemberRef.current === user.id) return
     warmedMemberRef.current = user.id
     const uid = user.id
+    const collegeId = profile?.college_id ?? null
     const timer = window.setTimeout(() => {
       void db.fetchConversations().catch(() => {})
       void db.fetchProfileView(uid).catch(() => {})
       void db.fetchProfilePosts(uid, 'post', 24).catch(() => {})
+      void import('./lib/communities').then(cm => cm.warmCommunitiesForMember(collegeId)).catch(() => {})
     }, 1500)
     return () => window.clearTimeout(timer)
-  }, [status, user?.id, configured])
+  }, [status, user?.id, configured, profile?.college_id])
 
   /* real notification badge: the bell only lights when unread rows exist.
      Live updates ride a TARGETED Supabase realtime channel on my own rows:
@@ -2690,7 +2696,7 @@ function CAMPUSApp() {
       clearChatsClasses()
       return
     }
-    if (reset || !shell || shell.classList.contains('chrome-keep')) {
+    if (reset || !shell || shell.classList.contains('chrome-keep') || shell.classList.contains('community-chat-immersive')) {
       chromeClock.current = { lastTop: top, accum: 0, hidden: false, filtersHidden: false, chatsNavHidden: false }
       if (shell && shell.classList.contains('chrome-away')) shell.classList.remove('chrome-away')
       clearChatsClasses()
@@ -2769,7 +2775,7 @@ function CAMPUSApp() {
     if (!window.matchMedia('(max-width: 650px)').matches) return
     const scroller = mainRef.current
     if (!scroller) return
-    if (activeNav === 'Discover' || dmThread || confessionsOpen) {
+    if (activeNav === 'Discover' || dmThread || confessionsOpen || (activeNav === 'Communities' && openCommunityId && communityTab === 'Chat')) {
       scroller.scrollTop = 0
       updateChrome(true)
       return
@@ -2777,7 +2783,7 @@ function CAMPUSApp() {
     const saved = pageScrollMemory.current[activeNav]
     scroller.scrollTop = typeof saved === 'number' ? saved : 0
     updateChrome(true)
-  }, [activeNav, dmThread, confessionsOpen])
+  }, [activeNav, dmThread, confessionsOpen, openCommunityId, communityTab])
   const slideTimer = useRef<number | null>(null)
   const swipe = useRef({
     startX: 0, startY: 0, lastX: 0, lastT: 0, prevX: 0, prevT: 0,
@@ -3738,6 +3744,7 @@ function CAMPUSApp() {
   /* detail screens own page-level sticky bars and search keeps the header in
      reach — Confessions slides bars away on scroll just like the Home Feed */
   const chromePersistent = Boolean(dmThread || searchOpen || openCommunityId || openEventSlug || openListingSlug || (activeNav === 'Chats' && chatsChromeLocked))
+  const communityChatImmersive = Boolean(activeNav === 'Communities' && openCommunityId && communityTab === 'Chat')
 
   /* One search surface, mounted once. Desktop puts it in the header's search
      slot; mobile keeps it in the flow above the feed. The query, the debounce
@@ -3779,7 +3786,7 @@ function CAMPUSApp() {
       notify={notify}
     >
     <div
-      className={`app-shell${dmThread && isMobileViewport() ? ' nav-hidden' : ''}${chromePersistent ? ' chrome-keep' : ''}${gameFullscreen ? ' game-fullscreen' : ''}`}
+      className={`app-shell${dmThread && isMobileViewport() ? ' nav-hidden' : ''}${chromePersistent ? ' chrome-keep' : ''}${communityChatImmersive ? ' community-chat-immersive' : ''}${gameFullscreen ? ' game-fullscreen' : ''}`}
       ref={el => { shellRef.current = el }}
     >
       {/* Desktop-only global header. display:none below 651px, so the mobile
@@ -4102,7 +4109,7 @@ function CAMPUSApp() {
                       setOpenCommunityId(id)
                       if (!id) setCommunityTab(null)
                     }}
-                    onCommunityTabChange={tab => setCommunityTab(tab)}
+                    onCommunityTabChange={tab => setCommunityTab(tab || null)}
                     restoreCommunityTab={communityTab}
                   />
               : activeNav === 'Events'

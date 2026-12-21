@@ -1,23 +1,22 @@
 {
-  "versionCode": 48,
-  "versionName": "1.0.47",
+  "versionCode": 49,
+  "versionName": "1.0.48",
   "minSupportedVersionCode": 33,
   "apkUrl": "https://github.com/sarthakmulik/CAMPUS/releases/latest/download/CAMPUS.apk",
-  "sha256": "421119b53e8659024a30be86e139fc22c09035193d0daa7fb2c730ea6ac99aec",
-  "sizeBytes": 10891661,
+  "sha256": "5158ed9afa393ec72b2181a37f6c004ccb58c5b344d5356b8c0e8952b37ceb1b",
+  "sizeBytes": 10899085,
   "ota": {
-    "bundleCode": 48,
-    "bundleVersion": "1.0.47",
+    "bundleCode": 49,
+    "bundleVersion": "1.0.48",
     "minNativeVersionCode": 48,
     "url": "https://github.com/sarthakmulik/CAMPUS/releases/latest/download/campus-web-bundle.zip",
-    "sha256": "11f238f27a0dfaeeebd5c97a8f261b69d740d2dd17068f0516da18c6fe81d2bc",
-    "sizeBytes": 2199358
+    "sha256": "ac3195400b4830a800c9cf9c0524c258342c9a603fe83e1c2f082ae183b7c0ea",
+    "sizeBytes": 2206819
   },
-  "publishedAt": "2026-12-20T14:53:34.249Z",
+  "publishedAt": "2026-12-21T09:26:14.308Z",
   "notes": [
-    "Seamless accepted-call auto-resume after unlocking Android phone",
-    "Persistent ongoing call notification with Mute/Unmute, Speaker/Earpiece & End call controls",
-    "Native Android Picture-in-Picture (PiP) for active video calls & draggable mini-call bar",
-    "Pass 4.6 Android mobile Communities UI polish (Feed, Chat, Header & Tabs)"
+    "Layered Communities cache for instant 0ms opens across Feed, Chat, Resources, Events & Members",
+    "Flagship Community Chat UI polish, inline clock timestamps, dark mode & full-bleed mobile viewport fit",
+    "Android soft-keyboard resize support (v1.0.48 APK)"
   ]
 }

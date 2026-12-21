@@ -42,6 +42,12 @@ function sameDay(a: string, b: string): boolean {
   return new Date(a).toDateString() === new Date(b).toDateString()
 }
 
+function chatClockTime(iso: string): string {
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return ''
+  return d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+}
+
 function dayLabel(iso: string): string {
   const d = new Date(iso)
   const now = new Date()
@@ -65,13 +71,18 @@ function tombstonePatch(message: ChatMessage, at: string, removerId: string | nu
 }
 
 export default function CommunityChat({ communityId, identity, isModerator, notify, onOpenMention, toolsHost = null }: Props) {
-  const [conversationId, setConversationId] = useState<string | null>(null)
+  const initialChatId = identity ? cm.peekCommunityChatId(communityId) : null
+  const [conversationId, setConversationId] = useState<string | null>(initialChatId)
   const convIdRef = useRef<string | null>(null)
   convIdRef.current = conversationId
-  const [openStatus, setOpenStatus] = useState<'loading' | 'open' | 'blocked' | 'error'>('loading')
+  const [openStatus, setOpenStatus] = useState<'loading' | 'open' | 'blocked' | 'error'>(
+    () => (!identity ? 'blocked' : initialChatId ? 'open' : 'loading'),
+  )
   const [openError, setOpenError] = useState<string | null>(null)
 
-  const [messages, setMessages] = useState<ChatMessage[]>([])
+  const [messages, setMessages] = useState<ChatMessage[]>(
+    () => (initialChatId ? (db.peekChatThread(initialChatId) ?? []) : []),
+  )
   const [loadingThread, setLoadingThread] = useState(false)
   const [loadingOlder, setLoadingOlder] = useState(false)
   const [olderAvailable, setOlderAvailable] = useState(false)
@@ -109,7 +120,7 @@ export default function CommunityChat({ communityId, identity, isModerator, noti
   const [searching, setSearching] = useState(false)
   const [searchError, setSearchError] = useState<string | null>(null)
 
-  const [pins, setPins] = useState<ChatMessage[]>([])
+  const [pins, setPins] = useState<ChatMessage[]>(() => (initialChatId ? (db.peekChatPins(initialChatId) ?? []) : []))
   const [pinsOpen, setPinsOpen] = useState(false)
   const [highlightId, setHighlightId] = useState<string | null>(null)
   const [atBottom, setAtBottom] = useState(true)
@@ -149,21 +160,44 @@ export default function CommunityChat({ communityId, identity, isModerator, noti
 
   const openChat = useCallback(async () => {
     if (!identity) { setOpenStatus('blocked'); return }
-    setOpenStatus('loading')
+    const warmId = cm.peekCommunityChatId(communityId)
+    let painted = Boolean(warmId)
+    let serverDone = false
+    if (warmId) {
+      setConversationId(warmId)
+      setOpenStatus('open')
+    } else {
+      setOpenStatus('loading')
+      void cm.readCommunityChatId(communityId).then(storedId => {
+        if (serverDone || !storedId) return
+        painted = true
+        setConversationId(storedId)
+        setOpenStatus('open')
+      })
+    }
     try {
       const id = await cm.openCommunityChat(communityId)
+      serverDone = true
       setConversationId(id)
       setOpenStatus('open')
     } catch (err) {
-      setOpenError(friendlyMessage(err))
-      setOpenStatus('error')
+      const msg = friendlyMessage(err)
+      const revoked = /not a member|banned|denied|permission|forbidden/i.test(msg)
+      if (revoked) {
+        setConversationId(null)
+        setMessages([])
+        setPins([])
+        setOpenStatus('blocked')
+      } else if (!painted) {
+        setOpenError(msg)
+        setOpenStatus('error')
+      }
     }
   }, [communityId, identity])
 
   useEffect(() => {
-    if (openStatus === 'blocked' || openStatus === 'open') return
     void openChat()
-  }, [openStatus, openChat])
+  }, [openChat])
 
   /* pin banner state: tracks the pinned_at of every message we know about so
      realtime UPDATE events only trigger a pins refetch when a pin state
@@ -172,12 +206,26 @@ export default function CommunityChat({ communityId, identity, isModerator, noti
   const pinTimesRef = useRef<Map<string, string | null>>(new Map())
 
   const refreshPins = useCallback(async (conversation: string) => {
+    const warmPins = db.peekChatPins(conversation)
+    let hasWarm = Boolean(warmPins)
+    if (warmPins) {
+      setPins(warmPins)
+      pinTimesRef.current = new Map(warmPins.map(row => [row.id, row.pinnedAt ?? null]))
+    } else {
+      void db.readChatPins(conversation).then(stored => {
+        if (!stored.length) return
+        hasWarm = true
+        setPins(stored)
+        pinTimesRef.current = new Map(stored.map(row => [row.id, row.pinnedAt ?? null]))
+      })
+    }
     try {
       const rows = await db.fetchChatPins(conversation)
+      db.writeChatPins(conversation, rows)
       setPins(rows)
       pinTimesRef.current = new Map(rows.map(row => [row.id, row.pinnedAt ?? null]))
     } catch {
-      setPins([]) // the banner hides instead of failing loudly; chat still works
+      if (!hasWarm) setPins([]) // the banner hides instead of failing loudly; chat still works
     }
   }, [])
 
@@ -953,15 +1001,30 @@ export default function CommunityChat({ communityId, identity, isModerator, noti
           </span>
         )}
         {!mine && (
-          <span className="avatar small" title={message.senderName}>
+          <button
+            type="button"
+            className="avatar small chat-sender-avatar"
+            title={message.senderId ? `View ${message.senderName}'s profile` : message.senderName}
+            aria-label={message.senderId ? `View ${message.senderName}'s profile` : message.senderName}
+            aria-hidden={grouped || undefined}
+            tabIndex={grouped ? -1 : undefined}
+            disabled={!message.senderId || grouped}
+            onClick={() => { if (message.senderId && !grouped) onOpenMention(message.senderId) }}
+          >
             <AvatarImage src={message.senderAvatarUrl} fallback={initialsFor(message.senderName, '')} />
-          </span>
+          </button>
         )}
         <div className="chat-msg-stack">
           {!mine && !grouped && (
-            <small className="chat-sender">
-              {message.senderName}{message.senderUsername && ` · @${message.senderUsername}`}
-            </small>
+            <button
+              type="button"
+              className="chat-sender chat-sender-link"
+              disabled={!message.senderId}
+              onClick={() => { if (message.senderId) onOpenMention(message.senderId) }}
+            >
+              <span className="chat-sender-name">{message.senderName}</span>
+              {message.senderUsername && <span className="chat-sender-handle">· @{message.senderUsername}</span>}
+            </button>
           )}
 
           {deleted ? (
@@ -972,65 +1035,17 @@ export default function CommunityChat({ communityId, identity, isModerator, noti
                   : `${message.senderName} unsent a message`}
               </p>
             </div>
-          ) : (
-            <div className={`chat-bubble ${mine ? 'mine' : 'theirs'}`}>
-              {message.sharedKind ? (
-                <ChatSharedCard message={message} onOpen={openSharedCard} />
-              ) : null}
-              {message.parentMessageId && (
-                <button
-                  type="button"
-                  className="chat-reply-chip"
-                  onClick={() => void jumpToMessage(message.parentMessageId!)}
-                  aria-label="Jump to the message this replies to"
-                >
-                  <CornerUpLeft size={12}/>
-                  <span className="chat-reply-text">
-                    <b>{message.parentAuthorName ?? 'Message'}</b>
-                    {message.parentExcerpt ? <i>{message.parentExcerpt}</i> : null}
-                  </span>
-                </button>
-              )}
-
-              {message.body ? (
-                <p className="chat-body cc-body">
-                  <RichText text={message.body} onMention={onOpenMention} onHashtag={startTagSearch}/>
-                </p>
-              ) : null}
-
-              {images.length > 0 && (
-                <div className={`chat-attachments ${images.length > 1 ? 'grid' : ''}`}>
-                  {images.map(att => {
-                    const url = resolveUrl(att)
-                    return (
-                      <button key={att.path} type="button" className="chat-attachment-image"
-                        onClick={() => { if (url) setImageOverlay({ url, name: att.name }) }}
-                        aria-label={`Open image ${att.name}`}
-                      >
-                        {url ? <img src={url} alt={att.name}/>
-                          : <span className="mini-spinner" role="status" aria-label="Loading image"/>}
-                      </button>
-                    )
-                  })}
-                </div>
-              )}
-              {files.map(att => {
-                const url = resolveUrl(att)
-                return (
-                  <a key={att.path} className="chat-attachment-file" href={url ?? undefined}
-                    target="_blank" rel="noopener noreferrer" download={att.name}
-                    onClick={event => {
-                      if (!url) { event.preventDefault(); notify('The secure link is loading — try again in a second.') }
-                    }}>
-                    <FileText size={15}/>
-                    <span><b>{att.name}</b><i>{formatBytes(att.size)} · download</i></span>
-                  </a>
-                )
-              })}
-
+          ) : (() => {
+            const inlineMeta = !message.sharedKind && !message.parentMessageId && images.length === 0 && files.length === 0 && (threadRoot || message.replyCount === 0)
+            const bodyNode = message.body ? (
+              <p className="chat-body cc-body">
+                <RichText text={message.body} onMention={onOpenMention} onHashtag={startTagSearch}/>
+              </p>
+            ) : null
+            const metaNode = (
               <div className="chat-meta-row">
                 <small title={new Date(message.createdAt).toLocaleString()}>
-                  {relativeTime(message.createdAt)}{message.editedAt ? ' · edited' : ''}{message.pinnedAt ? ' · pinned' : ''}
+                  {chatClockTime(message.createdAt)}{message.editedAt ? ' · edited' : ''}{message.pinnedAt ? ' · pinned' : ''}
                 </small>
                 {!threadRoot && message.replyCount > 0 && (
                   <button
@@ -1042,8 +1057,69 @@ export default function CommunityChat({ communityId, identity, isModerator, noti
                   </button>
                 )}
               </div>
+            )
+            return (
+              <div className={`chat-bubble ${mine ? 'mine' : 'theirs'}${inlineMeta ? ' is-inline-meta' : ''}`}>
+                {message.sharedKind ? (
+                  <ChatSharedCard message={message} onOpen={openSharedCard} />
+                ) : null}
+                {message.parentMessageId && (
+                  <button
+                    type="button"
+                    className="chat-reply-chip"
+                    onClick={() => void jumpToMessage(message.parentMessageId!)}
+                    aria-label="Jump to the message this replies to"
+                  >
+                    <CornerUpLeft size={12}/>
+                    <span className="chat-reply-text">
+                      <b>{message.parentAuthorName ?? 'Message'}</b>
+                      {message.parentExcerpt ? <i>{message.parentExcerpt}</i> : null}
+                    </span>
+                  </button>
+                )}
 
-              {reactionRows.length > 0 && (
+                {inlineMeta ? (
+                  <div className="cc-inline-flow">
+                    {bodyNode}
+                    {metaNode}
+                  </div>
+                ) : (
+                  <>
+                    {bodyNode}
+                    {images.length > 0 && (
+                      <div className={`chat-attachments ${images.length > 1 ? 'grid' : ''}`}>
+                        {images.map(att => {
+                          const url = resolveUrl(att)
+                          return (
+                            <button key={att.path} type="button" className="chat-attachment-image"
+                              onClick={() => { if (url) setImageOverlay({ url, name: att.name }) }}
+                              aria-label={`Open image ${att.name}`}
+                            >
+                              {url ? <img src={url} alt={att.name}/>
+                                : <span className="mini-spinner" role="status" aria-label="Loading image"/>}
+                            </button>
+                          )
+                        })}
+                      </div>
+                    )}
+                    {files.map(att => {
+                      const url = resolveUrl(att)
+                      return (
+                        <a key={att.path} className="chat-attachment-file" href={url ?? undefined}
+                          target="_blank" rel="noopener noreferrer" download={att.name}
+                          onClick={event => {
+                            if (!url) { event.preventDefault(); notify('The secure link is loading — try again in a second.') }
+                          }}>
+                          <FileText size={15}/>
+                          <span><b>{att.name}</b><i>{formatBytes(att.size)} · download</i></span>
+                        </a>
+                      )
+                    })}
+                    {metaNode}
+                  </>
+                )}
+
+                {reactionRows.length > 0 && (
                 <div className="chat-reactions">
                   {reactionRows.map(([emoji, ids]) => (
                     <button key={emoji} type="button"
@@ -1124,11 +1200,12 @@ export default function CommunityChat({ communityId, identity, isModerator, noti
                   ))}
                 </div>
               )}
-            </div>
-          )}
+              </div>
+            )
+          })()}
 
           {!deleted && (
-            <div className="cc-actions">
+            <div className={`cc-actions${(menuOpen || pickerFor === message.id) ? ' actions-open' : ''}`}>
               <button type="button" className="cc-chip" aria-label="Add a reaction"
                 onClick={() => { setPickerFor(pickerFor === message.id ? null : message.id); setMenuFor(null) }}>
                 <SmilePlus size={14}/>
@@ -1168,14 +1245,14 @@ export default function CommunityChat({ communityId, identity, isModerator, noti
   const chatTools = threadRoot ? null : (
     <div className="cc-tools">
       <button type="button" className={`cc-tool-btn${searchOpen ? ' on' : ''}`}
-        aria-label="Search this community chat" aria-expanded={searchOpen} title="Search this chat"
+        aria-label="Search this community chat" aria-expanded={searchOpen} aria-pressed={searchOpen} title="Search this chat"
         onClick={() => { setSearchOpen(v => !v); setPinsOpen(false); setMenuFor(null); setPickerFor(null) }}>
         <Search size={16}/>
       </button>
       {pins.length > 0 && (
         <div className="cc-pins-wrap">
           <button type="button" className={`cc-tool-btn${pinsOpen ? ' on' : ''}`}
-            aria-label={`Pinned messages (${pins.length})`} aria-expanded={pinsOpen} aria-haspopup="menu"
+            aria-label={`Pinned messages (${pins.length})`} aria-expanded={pinsOpen} aria-pressed={pinsOpen} aria-haspopup="menu"
             title={`Pinned: ${pins[0].senderName} - ${pins[0].body ? pins[0].body.slice(0, 90) : '(attachment)'}`}
             onClick={() => { setPinsOpen(v => !v); setMenuFor(null); setPickerFor(null) }}>
             <Pin size={15}/><span className="cc-tool-count">{pins.length}</span>
@@ -1235,6 +1312,24 @@ export default function CommunityChat({ communityId, identity, isModerator, noti
         </div>
       )}
 
+      {/* Slim pinned announcement bar right above the timeline */}
+      {pins.length > 0 && !threadRoot && !searchOpen && (
+        <button
+          type="button"
+          className="cc-pin-banner"
+          onClick={() => {
+            if (pins.length === 1) void jumpToMessage(pins[0].id)
+            else setPinsOpen(v => !v)
+          }}
+        >
+          <Pin size={13}/>
+          <span className="cc-pin-banner-body">
+            <b>Pinned{pins.length > 1 ? ` (${pins.length})` : ''}</b>
+            <i>{pins[0].body || (pins[0].attachments.length ? 'Attachment' : 'Message')}</i>
+          </span>
+        </button>
+      )}
+
       {/* the stage: main timeline beneath, the thread slides over it while
           the composer stays shared below — replying from a thread works */}
       <div className="cc-stage">
@@ -1254,16 +1349,53 @@ export default function CommunityChat({ communityId, identity, isModerator, noti
             </div>
           )}
 
-          {messages.map((message, index) => {
-            const previous = messages[index - 1]
-            const newDay = !previous || !sameDay(previous.createdAt, message.createdAt)
-            return (
-              <div key={message.id}>
-                {newDay && <div className="cc-day"><span>{dayLabel(message.createdAt)}</span></div>}
-                {renderBubble(message)}
-              </div>
-            )
-          })}
+          {(() => {
+            const elements: React.ReactNode[] = []
+            let i = 0
+            while (i < messages.length) {
+              const message = messages[i]
+              const previous = messages[i - 1]
+              const newDay = !previous || !sameDay(previous.createdAt, message.createdAt)
+              if (message.deletedAt) {
+                const startIdx = i
+                const senderId = message.senderId
+                const modRemoved = message.deletedBy !== null && message.deletedBy !== message.senderId
+                while (
+                  i + 1 < messages.length
+                  && messages[i + 1].deletedAt
+                  && messages[i + 1].senderId === senderId
+                  && sameDay(message.createdAt, messages[i + 1].createdAt)
+                  && (messages[i + 1].deletedBy !== null && messages[i + 1].deletedBy !== messages[i + 1].senderId) === modRemoved
+                ) {
+                  i += 1
+                }
+                const count = i - startIdx + 1
+                const mine = senderId === myId
+                const label = mine
+                  ? (count > 1 ? `You unsent ${count} messages` : 'You unsent a message')
+                  : modRemoved
+                    ? (count > 1 ? `Moderator removed ${count} messages` : 'Moderator removed a message')
+                    : (count > 1 ? `${message.senderName} unsent ${count} messages` : `${message.senderName} unsent a message`)
+                elements.push(
+                  <div key={`unsent-${message.id}`}>
+                    {newDay && <div className="cc-day"><span>{dayLabel(message.createdAt)}</span></div>}
+                    <div className="cc-unsent-group" role="note">
+                      <span>{label}</span>
+                    </div>
+                  </div>,
+                )
+              } else {
+                elements.push(
+                  <div key={message.id}>
+                    {newDay && <div className="cc-day"><span>{dayLabel(message.createdAt)}</span></div>}
+                    {renderBubble(message)}
+                  </div>,
+                )
+              }
+              i += 1
+            }
+            return elements
+          })()}
         </div>
 
         {threadRoot && (
@@ -1379,7 +1511,7 @@ export default function CommunityChat({ communityId, identity, isModerator, noti
             }}
             maxLength={2000}
             rows={1}
-            placeholder={identity ? 'Write to the community… @mention · #tag' : 'Sign in to chat'}
+            placeholder={identity ? 'Write to the community…' : 'Sign in to chat'}
             disabled={!identity}
             aria-label={editing ? 'Edit your message' : 'Message the community'}
           />

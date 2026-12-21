@@ -10,7 +10,9 @@ import { publicWebOrigin } from '../platform/platform'
 import { safeHttpUrl } from '../lib/safeUrl'
 import * as cm from '../lib/communities'
 import { friendlyMessage, initialsFor, relativeTime } from '../lib/db'
+import { useOverlayBackGuard } from '../lib/navHistory'
 import { useSignedMediaUrl } from '../lib/signedMedia'
+import { prefetchFeedWindow } from '../lib/feedPrefetcher'
 import { mapFeedRow } from '../lib/db'
 import type { CampusPost } from '../types'
 import * as bk from '../lib/bookmarks'
@@ -47,9 +49,11 @@ const PINNED_NOTE = 'Pinned to the top of the community feed.'
 export default function CommunityDetail({
   communityId, identity, requireAuth, notify, onOpenMention, onBack, onTabChange, restoreTab,
 }: Props) {
-  const [detail, setDetail] = useState<cm.CommunityDetail | null>(null)
-  const membershipRef = useRef<string | null>(null)
-  const [loadState, setLoadState] = useState<'loading' | 'ready' | 'missing' | 'error'>('loading')
+  const [detail, setDetail] = useState<cm.CommunityDetail | null>(() => cm.peekCommunityDetail(communityId))
+  const membershipRef = useRef<string | null>(detail?.my_status ?? null)
+  const [loadState, setLoadState] = useState<'loading' | 'ready' | 'missing' | 'error'>(
+    () => (cm.peekCommunityDetail(communityId) ? 'ready' : 'loading'),
+  )
   const [loadError, setLoadError] = useState<string | null>(null)
   const [tab, setTab] = useState<DetailTab>('Feed')
   // once the Chat tab has been opened, the panel stays mounted but hidden
@@ -62,6 +66,16 @@ export default function CommunityDetail({
   const [chatHost, setChatHost] = useState<HTMLDivElement | null>(null)
   const attachChatHost = useCallback((node: HTMLDivElement | null) => setChatHost(node), [])
   const [reportOpen, setReportOpen] = useState(false)
+  const tabsNavRef = useRef<HTMLElement | null>(null)
+  const [tabOverflow, setTabOverflow] = useState({ left: false, right: false })
+  const updateTabOverflow = useCallback(() => {
+    const el = tabsNavRef.current
+    if (!el) return
+    const max = el.scrollWidth - el.clientWidth
+    const left = el.scrollLeft > 2
+    const right = max - el.scrollLeft > 2
+    setTabOverflow(current => (current.left === left && current.right === right ? current : { left, right }))
+  }, [])
   // 0051: the media bucket is private - resolve the hero art through the
   // signed layer (hooks stay above the early-return panel states)
   const coverMedia = useSignedMediaUrl(detail?.cover_image_url)
@@ -74,6 +88,7 @@ export default function CommunityDetail({
   const onTabChangeRef = useRef(onTabChange)
   onTabChangeRef.current = onTabChange
   const reportedTabRef = useRef<DetailTab | null>(null)
+  const lastNonChatTabRef = useRef<DetailTab>('Feed')
 
   const isModerator = useMemo(
     () => detail?.my_role !== null && detail?.my_role !== undefined &&
@@ -88,6 +103,20 @@ export default function CommunityDetail({
   const isMember = detail?.my_status === 'active'
   /** non-members see only the About tab — no restricted content pretends */
   const visibleTabs: readonly DetailTab[] = isMember ? FEED_TABS : ['About']
+
+  const exitChatToPreviousTab = useCallback(() => {
+    const fallback = lastNonChatTabRef.current
+    const target = visibleTabs.includes(fallback) && fallback !== 'Chat'
+      ? fallback
+      : (visibleTabs[0] ?? 'Feed')
+    setTab(target)
+  }, [visibleTabs])
+
+  useOverlayBackGuard(Boolean(isMember && tab === 'Chat'), exitChatToPreviousTab)
+
+  useEffect(() => {
+    if (tab !== 'Chat') lastNonChatTabRef.current = tab
+  }, [tab])
 
   useEffect(() => {
     if (detail && !isMember && tab !== 'About') setTab('About')
@@ -109,11 +138,34 @@ export default function CommunityDetail({
     }
   }, [tab])
 
+  /** Ensure unmount clears any active immersive tab state in the parent shell */
+  useEffect(() => {
+    return () => {
+      onTabChangeRef.current?.('')
+    }
+  }, [])
+
   const loadDetail = useCallback(async () => {
-    setLoadState('loading')
+    let painted = Boolean(cm.peekCommunityDetail(communityId))
+    let serverDone = false
+    if (!painted) {
+      setLoadState('loading')
+      void cm.readCommunityDetail(communityId).then(stored => {
+        if (serverDone || !stored) return
+        if (stored.my_status === 'banned' || (stored.privacy === 'hidden' && stored.my_status !== 'active')) return
+        membershipRef.current = stored.my_status
+        setDetail(stored)
+        setLoadState('ready')
+        painted = true
+        if (stored.my_status === 'active') void cm.warmCommunityChat(stored.id)
+      })
+    } else if (cm.peekCommunityDetail(communityId)?.my_status === 'active') {
+      void cm.warmCommunityChat(communityId)
+    }
     setLoadError(null)
     try {
       const data = await cm.communityDetail(communityId)
+      serverDone = true
       if (!data) {
         setDetail(null)
         setLoadState('missing')
@@ -122,6 +174,7 @@ export default function CommunityDetail({
         membershipRef.current = data.my_status
         setDetail(data)
         setLoadState('ready')
+        if (data.my_status === 'active') void cm.warmCommunityChat(data.id)
         // transitions from member actions land on the membership home tab:
         // join/request approval → Feed once access is confirmed; leave → About
         if (prevStatus !== null && prevStatus !== data.my_status) {
@@ -130,8 +183,10 @@ export default function CommunityDetail({
         }
       }
     } catch (err) {
-      setLoadError(friendlyMessage(err))
-      setLoadState('error')
+      if (!painted) {
+        setLoadError(friendlyMessage(err))
+        setLoadState('error')
+      }
     }
   }, [communityId])
 
@@ -140,6 +195,42 @@ export default function CommunityDetail({
     if (!allowed) return
     void loadDetail()
   }, [loadDetail, requireAuth])
+
+  // Keep the horizontal tab strip honest: edge fades appear only when there
+  // are hidden tabs on that side, and the active tab stays centred when the
+  // strip overflows on compact screens.
+  useEffect(() => {
+    if (loadState !== 'ready' || !isMember) {
+      setTabOverflow({ left: false, right: false })
+      return
+    }
+    const el = tabsNavRef.current
+    if (!el) return
+    updateTabOverflow()
+    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(updateTabOverflow) : null
+    observer?.observe(el)
+    window.addEventListener('resize', updateTabOverflow)
+    return () => {
+      observer?.disconnect()
+      window.removeEventListener('resize', updateTabOverflow)
+    }
+  }, [loadState, isMember, detail?.id, visibleTabs.length, updateTabOverflow])
+
+  useEffect(() => {
+    if (loadState !== 'ready' || !isMember) return
+    const el = tabsNavRef.current
+    if (!el) return
+    const active = el.querySelector<HTMLElement>('button[aria-current="true"]')
+    if (!active) return
+    const navRect = el.getBoundingClientRect()
+    const activeRect = active.getBoundingClientRect()
+    const target = el.scrollLeft + (activeRect.left - navRect.left) - (el.clientWidth - activeRect.width) / 2
+    const reduceMotion = typeof window.matchMedia === 'function'
+      && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    el.scrollTo({ left: Math.max(0, target), behavior: reduceMotion ? 'auto' : 'smooth' })
+    const frame = window.requestAnimationFrame(updateTabOverflow)
+    return () => window.cancelAnimationFrame(frame)
+  }, [tab, loadState, isMember, detail?.id, updateTabOverflow])
 
   if (loadState === 'loading') {
     return (
@@ -155,7 +246,9 @@ export default function CommunityDetail({
     const isBanned = detail?.my_status === 'banned'
     return (
       <div className="community-detail">
-        <DetailTopBar onBack={onBack} title={isBanned ? 'Community' : (detail?.name ?? 'Community')} privacy={isBanned ? undefined : detail?.privacy} />
+        <div className="community-header">
+          <DetailTopBar onBack={onBack} title={isBanned ? 'Community' : (detail?.name ?? 'Community')} privacy={isBanned ? undefined : detail?.privacy} />
+        </div>
         <div className="empty-state">
           <EyeOff size={30}/>
           <b>You don't have access</b>
@@ -171,7 +264,9 @@ export default function CommunityDetail({
   if (loadState === 'error') {
     return (
       <div className="community-detail">
-        <DetailTopBar onBack={onBack} title="Community" />
+        <div className="community-header">
+          <DetailTopBar onBack={onBack} title="Community" />
+        </div>
         <div className="community-error" role="alert">
           <p>{loadError}</p>
           <button onClick={() => void loadDetail()}>Try again</button>
@@ -194,25 +289,31 @@ export default function CommunityDetail({
   return (
     <>
       <div className={`community-detail${isMember && tab === 'Chat' ? ' chat-open' : ''}`}>
-        <CommunityStrip
-          detail={detail}
-          onBack={onBack}
-          logoUrl={logoUrl}
-          isMember={isMember}
-          identity={identity}
-          requireAuth={requireAuth}
-          notify={notify}
-          onChanged={() => void loadDetail()}
-          attachChatHost={isMember ? attachChatHost : undefined}
-          onReport={() => setReportOpen(true)}
-        />
+        <div className="community-header">
+          <CommunityStrip
+            detail={detail}
+            onBack={tab === 'Chat' ? exitChatToPreviousTab : onBack}
+            logoUrl={logoUrl}
+            isMember={isMember}
+            identity={identity}
+            requireAuth={requireAuth}
+            notify={notify}
+            onChanged={() => void loadDetail()}
+            attachChatHost={isMember ? attachChatHost : undefined}
+            onReport={() => setReportOpen(true)}
+          />
 
-        {isMember ? (
-          <>
-            {/* Layout A - the persistent identity strip carries the community
+          {isMember && (
+            /* Layout A - the persistent identity strip carries the community
                 name/avatar/role/privacy/count and its actions. The About tab
-                owns the full overview without repeating that identity. */}
-            <nav className="community-tabs detail-tabs" data-no-page-swipe="true" aria-label="Community sections">
+                owns the full overview without repeating that identity. */
+            <nav
+              ref={tabsNavRef}
+              className={`community-tabs detail-tabs${tabOverflow.left ? ' can-left' : ''}${tabOverflow.right ? ' can-right' : ''}`}
+              data-no-page-swipe="true"
+              aria-label="Community sections"
+              onScroll={updateTabOverflow}
+            >
               {visibleTabs.map(item => (
                 <button
                   key={item}
@@ -222,7 +323,11 @@ export default function CommunityDetail({
                 >{item}</button>
               ))}
             </nav>
+          )}
+        </div>
 
+        {isMember ? (
+          <>
             {detail.archived && (
               <div className="community-archived-banner">
                 This community was archived by its owner. It stays read-only: nothing new can be posted, and joining is closed.
@@ -407,7 +512,7 @@ function CommunityStrip({ detail, onBack, logoUrl, isMember, identity, requireAu
       <div className="detail-topbar-title community-strip-id">
         <b>{detail.name}</b>
         <span className="community-strip-sub">
-          {detail.archived && <span className="community-strip-badge">Archived</span>}
+          {detail.archived && <span className="community-strip-badge archived">Archived</span>}
           {detail.my_status === 'active' && <span className={`community-strip-badge ${roleTone}`}><Check size={10}/>{roleLabel}</span>}
           {pending && <span className="community-strip-badge warn"><Clock size={10}/>Requested</span>}
           {(detail.privacy === 'private' || detail.privacy === 'hidden') && (
@@ -476,19 +581,14 @@ function CommunityActions({ detail, isOwner, notify, onChanged }: {
 
   return (
     <div className="community-actions">
-      {member && (
-        <>
-          <span className="community-joined-chip"><Check size={12}/> Member{['owner', 'admin'].includes(detail.my_role ?? '') ? ' \u00b7 Owner' : detail.my_role === 'moderator' ? ' \u00b7 Moderator' : ''}</span>
-          {!['owner', 'admin'].includes(detail.my_role ?? '') && (
-            confirming === 'leave'
-              ? <span className="confirm-strip">
-                  <span>Leave this community?</span>
-                  <button className="danger-mini" disabled={busy} onClick={() => void act(() => cm.leaveCommunity(detail.id), 'You left the community.')}>Yes, leave</button>
-                  <button className="ghost-mini" onClick={() => setConfirming(null)}>No</button>
-                </span>
-              : <button className="ghost-action" onClick={() => setConfirming('leave')}>Leave</button>
-          )}
-        </>
+      {member && !['owner', 'admin'].includes(detail.my_role ?? '') && (
+        confirming === 'leave'
+          ? <span className="confirm-strip">
+              <span>Leave this community?</span>
+              <button className="danger-mini" disabled={busy} onClick={() => void act(() => cm.leaveCommunity(detail.id), 'You left the community.')}>Yes, leave</button>
+              <button className="ghost-mini" onClick={() => setConfirming(null)}>No</button>
+            </span>
+          : <button className="ghost-action" onClick={() => setConfirming('leave')}>Leave</button>
       )}
       {!member && pending && (
         confirming === 'leave'
@@ -592,18 +692,25 @@ function CommunityFeedPanel({ detail, identity, isModerator, notify, requireAuth
   requireAuth: (reason: string, returnTo?: string) => boolean
   onOpenMention: (profileId: string) => void
 }) {
-  const [posts, setPosts] = useState<CampusPost[]>([])
-  const [loading, setLoading] = useState(true)
+  const [posts, setPosts] = useState<CampusPost[]>(
+    () => (cm.peekCommunityFeed(detail.id) ?? []).map(row => ({ ...mapFeedRow(row), isPinned: Boolean(row.is_pinned) })),
+  )
+  const [loading, setLoading] = useState(() => !(cm.peekCommunityFeed(detail.id)?.length))
   const [error, setError] = useState<string | null>(null)
   const [composerBody, setComposerBody] = useState('')
   const [editingPostId, setEditingPostId] = useState<string | null>(null)
   const [image, setImage] = useState<File | null>(null)
   const [imagePreview, setImagePreview] = useState<string | null>(null)
   const [publishing, setPublishing] = useState(false)
+  const [composerExpanded, setComposerExpanded] = useState(false)
+  const [feedSearch, setFeedSearch] = useState('')
+  const [feedTagFilter, setFeedTagFilter] = useState<string | null>(null)
   const [commentTarget, setCommentTarget] = useState<CampusPost | null>(null)
   const [reportTarget, setReportTarget] = useState<ReportTarget | null>(null)
   const inputRef = useRef<HTMLInputElement>(null)
+  const composerTextareaRef = useRef<HTMLTextAreaElement>(null)
   const allowPost = detail.my_status === 'active' && !detail.archived
+  const isComposerOpen = composerExpanded || Boolean(editingPostId) || Boolean(image) || composerBody.trim().length > 0
 
   // Create and deterministically revoke image preview object URLs across replace,
   // composer clear, publish reset, and component unmount.
@@ -619,16 +726,36 @@ function CommunityFeedPanel({ detail, identity, isModerator, notify, requireAuth
     }
   }, [image])
   const load = useCallback(async () => {
-    setLoading(true)
+    const warm = cm.peekCommunityFeed(detail.id)
+    let painted = Boolean(warm && warm.length)
+    let serverDone = false
+    if (warm && warm.length) {
+      const mappedWarm = warm.map(row => ({ ...mapFeedRow(row), isPinned: Boolean(row.is_pinned) }))
+      setPosts(mappedWarm)
+      setLoading(false)
+      prefetchFeedWindow(mappedWarm, 0)
+    } else {
+      setLoading(true)
+      void cm.readCommunityFeed(detail.id).then(stored => {
+        if (serverDone || !stored.length) return
+        const mappedStored = stored.map(row => ({ ...mapFeedRow(row), isPinned: Boolean(row.is_pinned) }))
+        setPosts(mappedStored)
+        setLoading(false)
+        painted = true
+        prefetchFeedWindow(mappedStored, 0)
+      })
+    }
     setError(null)
     try {
       const rows = await cm.fetchCommunityFeed({ clubId: detail.id })
+      serverDone = true
       const mapped = rows.map(row => ({ ...mapFeedRow(row), isPinned: Boolean(row.is_pinned) }))
       setPosts(mapped)
+      prefetchFeedWindow(mapped, 0)
       // hydrate which of these community posts the member bookmarked
       void bk.syncPostSaves(mapped).catch(() => undefined)
     } catch (err) {
-      setError(friendlyMessage(err))
+      if (!painted) setError(friendlyMessage(err))
     } finally {
       setLoading(false)
     }
@@ -715,6 +842,7 @@ function CommunityFeedPanel({ detail, identity, isModerator, notify, requireAuth
       })
       setComposerBody('')
       setImage(null)
+      setComposerExpanded(false)
       notify('Posted to the community.')
       void load()
     } catch (err) {
@@ -737,6 +865,10 @@ function CommunityFeedPanel({ detail, identity, isModerator, notify, requireAuth
     try {
       await db.deletePost(post.id)
       setPosts(current => current.filter(p => p.id !== post.id))
+      const cachedFeed = cm.peekCommunityFeed(detail.id)
+      if (cachedFeed) {
+        cm.writeCommunityFeed(detail.id, cachedFeed.filter(row => row.id !== post.id))
+      }
       notify('Post deleted.')
     } catch (err) {
       notify(friendlyMessage(err))
@@ -774,35 +906,82 @@ function CommunityFeedPanel({ detail, identity, isModerator, notify, requireAuth
   return (
     <section className="community-feed">
       {allowPost && (
-        <div className={`community-composer${editingPostId ? ' editing' : ''}`}>
-          {editingPostId && (
-            <div className="chat-editing-hint">
-              Editing a post — only its text can change.
-              <button onClick={() => { setEditingPostId(null); setComposerBody('') }}>Cancel</button>
+        <div className={`community-composer${editingPostId ? ' editing' : ''}${!isComposerOpen ? ' collapsed' : ''}`}>
+          <input ref={inputRef} type="file" accept="image/*" hidden onChange={event => { pickImage(event.target.files?.[0]); setComposerExpanded(true) }}/>
+          {!isComposerOpen ? (
+            <div className="community-composer-compact">
+              <span className="community-composer-avatar" aria-hidden="true">
+                {initialsFor(identity?.name ?? 'You', identity?.username ?? '')}
+              </span>
+              <button
+                type="button"
+                className="community-composer-prompt"
+                onClick={() => {
+                  setComposerExpanded(true)
+                  requestAnimationFrame(() => composerTextareaRef.current?.focus())
+                }}
+              >
+                Share something with {detail.name}…
+              </button>
+              <button
+                type="button"
+                className="icon-button community-composer-media-btn"
+                onClick={() => inputRef.current?.click()}
+                aria-label="Add image"
+              >
+                <Plus size={18}/>
+              </button>
             </div>
+          ) : (
+            <>
+              <div className="community-composer-head">
+                <span className="community-composer-avatar" aria-hidden="true">
+                  {initialsFor(identity?.name ?? 'You', identity?.username ?? '')}
+                </span>
+                <div className="community-composer-copy">
+                  <b>{editingPostId ? 'Editing your post' : 'Share with the community'}</b>
+                  <span>{editingPostId ? 'Only the text can change.' : `Posting to ${detail.name}`}</span>
+                </div>
+                <div className="chat-editing-hint">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (editingPostId) {
+                        setEditingPostId(null)
+                        setComposerBody('')
+                      } else {
+                        setComposerExpanded(false)
+                      }
+                    }}
+                  >
+                    {editingPostId ? 'Cancel' : 'Collapse'}
+                  </button>
+                </div>
+              </div>
+              <textarea
+                ref={composerTextareaRef}
+                value={composerBody}
+                onChange={event => setComposerBody(event.target.value)}
+                rows={2}
+                maxLength={5000}
+                placeholder={`Share something with ${detail.name}…`}
+              />
+              {imagePreview && (
+                <div className="composer-preview">
+                  <img src={imagePreview} alt=""/>
+                  <button onClick={() => setImage(null)} aria-label="Remove image"><X size={14}/></button>
+                </div>
+              )}
+              <div className="composer-row">
+                <button className="icon-button" onClick={() => inputRef.current?.click()} aria-label="Add image" disabled={publishing || Boolean(editingPostId)}><Plus size={18}/></button>
+                <span/>
+                <button className="primary-button" onClick={() => void publish()} disabled={publishing}>
+                  {publishing ? <Loader2 size={15} className="spin"/> : <Send size={15}/>}
+                  {editingPostId ? 'Save' : 'Post'}
+                </button>
+              </div>
+            </>
           )}
-          <textarea
-            value={composerBody}
-            onChange={event => setComposerBody(event.target.value)}
-            rows={2}
-            maxLength={5000}
-            placeholder={`Share something with ${detail.name}…`}
-          />
-          {imagePreview && (
-            <div className="composer-preview">
-              <img src={imagePreview} alt=""/>
-              <button onClick={() => setImage(null)} aria-label="Remove image"><X size={14}/></button>
-            </div>
-          )}
-          <div className="composer-row">
-            <button className="icon-button" onClick={() => inputRef.current?.click()} aria-label="Add image" disabled={publishing || Boolean(editingPostId)}><Plus size={18}/></button>
-            <input ref={inputRef} type="file" accept="image/*" hidden onChange={event => pickImage(event.target.files?.[0])}/>
-            <span/>
-            <button className="primary-button" onClick={() => void publish()} disabled={publishing}>
-              {publishing ? <Loader2 size={15} className="spin"/> : <Send size={15}/>}
-              {editingPostId ? 'Save' : 'Post'}
-            </button>
-          </div>
         </div>
       )}
       {!allowPost && (
@@ -827,31 +1006,79 @@ function CommunityFeedPanel({ detail, identity, isModerator, notify, requireAuth
         <div className="empty-state"><MessageCircle size={28}/><b>No posts yet</b><span>{allowPost ? 'Start the conversation.' : 'Posts by members appear here.'}</span></div>
       )}
 
-      <div className="community-feed-list">
-        {posts.map(post => (
-          <div key={post.id} className="community-feed-item">
-            {post.isPinned && <span className="pin-flag"><Pin size={12}/> Pinned by moderators</span>}
-            <PostCard
-              post={post}
-              isOwn={Boolean(identity && post.authorId === identity.id)}
-              onLike={() => void like(post)}
-              onSave={() => savePost(post)}
-              onComment={() => { if (requireAuth('join the conversation', 'Communities')) setCommentTarget(post) }}
-              onShare={() => sharePost(post)}
-              onReport={() => setReportTarget({ label: 'this post', postId: post.id, excerpt: post.body.slice(0, 200) })}
-              onRepost={() => notify('Reposts do not work inside communities yet — share the post instead.')}
-              onBlock={() => notify('Use the Members tab to manage community moderators.')}
-              onMute={() => notify('Mutes work on the main feed; community moderation lives in the Members tab.')}
-              onEdit={() => { setEditingPostId(post.id); setComposerBody(post.body) }}
-              onDelete={() => void deletePost(post)}
-              onMessage={() => notify('Message them from their profile — community chat covers the whole group.')}
-              onPin={isModerator ? () => void togglePin(post) : undefined}
-              onOpenMention={onOpenMention}
-              onOpenTag={() => notify('Hashtags work on the main feed.')}
-            />
+      {!loading && posts.length > 0 && (feedTagFilter || feedSearch || posts.length >= 2) && (
+        <div className="community-feed-filterbar">
+          {feedTagFilter ? (
+            <div className="community-tag-chip">
+              <span>Filtering by <b>#{feedTagFilter}</b></span>
+              <button type="button" onClick={() => setFeedTagFilter(null)} aria-label="Clear hashtag filter"><X size={13}/> Show all</button>
+            </div>
+          ) : (
+            <div className="community-feed-search">
+              <Search size={14}/>
+              <input
+                value={feedSearch}
+                onChange={e => setFeedSearch(e.target.value.slice(0, 60))}
+                placeholder={`Search ${detail.name} posts or #tags…`}
+                aria-label="Search community posts"
+              />
+              {feedSearch && (
+                <button type="button" onClick={() => setFeedSearch('')} aria-label="Clear post search"><X size={13}/></button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {(() => {
+        const needle = feedSearch.trim().toLowerCase()
+        const tagNeedle = feedTagFilter ? `#${feedTagFilter.toLowerCase()}` : ''
+        const filteredPosts = posts.filter(p => {
+          const hay = `${p.body} ${p.author} ${p.handle}`.toLowerCase()
+          if (tagNeedle && !hay.includes(tagNeedle)) return false
+          if (needle && !hay.includes(needle)) return false
+          return true
+        })
+        if (!loading && !error && posts.length > 0 && filteredPosts.length === 0) {
+          return (
+            <div className="empty-state small">
+              <b>No matching posts</b>
+              <span>Try another keyword or clear the filter.</span>
+            </div>
+          )
+        }
+        return (
+          <div className="community-feed-list">
+            {filteredPosts.map(post => (
+              <div key={post.id} className="community-feed-item">
+                {post.isPinned && <span className="pin-flag"><Pin size={12}/> Pinned by moderators</span>}
+                <PostCard
+                  post={post}
+                  isOwn={Boolean(identity && post.authorId === identity.id)}
+                  onLike={() => void like(post)}
+                  onSave={() => savePost(post)}
+                  onComment={() => { if (requireAuth('join the conversation', 'Communities')) setCommentTarget(post) }}
+                  onShare={() => sharePost(post)}
+                  onReport={() => setReportTarget({ label: 'this post', postId: post.id, excerpt: post.body.slice(0, 200) })}
+                  onRepost={() => notify('Reposts do not work inside communities yet — share the post instead.')}
+                  onBlock={() => notify('Use the Members tab to manage community moderators.')}
+                  onMute={() => notify('Mutes work on the main feed; community moderation lives in the Members tab.')}
+                  onEdit={() => { setEditingPostId(post.id); setComposerBody(post.body) }}
+                  onDelete={() => void deletePost(post)}
+                  onMessage={() => notify('Message them from their profile — community chat covers the whole group.')}
+                  onPin={isModerator ? () => void togglePin(post) : undefined}
+                  onOpenMention={onOpenMention}
+                  onOpenTag={rawTag => {
+                    const clean = rawTag.replace(/^#/, '').trim()
+                    if (!clean) return
+                    setFeedTagFilter(cur => (cur?.toLowerCase() === clean.toLowerCase() ? null : clean))
+                  }}
+                />
+              </div>
+            ))}
           </div>
-        ))}
-      </div>
+        )
+      })()}
 
       {commentTarget && (
         <CommentsSheet
@@ -900,8 +1127,8 @@ function ResourcesPanel({ communityId, identity, isMember, isModerator, requireA
   requireAuth: (reason: string, returnTo?: string) => boolean
   notify: (message: string) => void
 }) {
-  const [rows, setRows] = useState<cm.ResourceRow[]>([])
-  const [loading, setLoading] = useState(true)
+  const [rows, setRows] = useState<cm.ResourceRow[]>(() => cm.peekCommunityResources(communityId) ?? [])
+  const [loading, setLoading] = useState(() => !(cm.peekCommunityResources(communityId)?.length))
   const [error, setError] = useState<string | null>(null)
   const [title, setTitle] = useState('')
   const [description, setDescription] = useState('')
@@ -915,16 +1142,31 @@ function ResourcesPanel({ communityId, identity, isMember, isModerator, requireA
 
   const load = useCallback(async () => {
     if (!isMember) { setLoading(false); return }
-    setLoading(true)
+    const warm = cm.peekCommunityResources(communityId)
+    let painted = Boolean(warm && warm.length)
+    let serverDone = false
+    if (warm && warm.length) {
+      setRows(warm)
+      setLoading(false)
+    } else {
+      setLoading(true)
+      void cm.readCommunityResources(communityId).then(stored => {
+        if (serverDone || !stored.length) return
+        setRows(stored)
+        setLoading(false)
+        painted = true
+      })
+    }
     setError(null)
     try {
       const fresh = await cm.fetchCommunityResources(communityId)
+      serverDone = true
       setRows(fresh)
       void cm.retryPendingResourceCleanups()
       // hydrate which of these the member saved (0026; no-op before migration)
       void bk.hydrateResourceSaves(fresh.map(r => r.id)).catch(() => undefined)
     } catch (err) {
-      setError(friendlyMessage(err))
+      if (!painted) setError(friendlyMessage(err))
     } finally {
       setLoading(false)
     }
@@ -1029,10 +1271,13 @@ function ResourcesPanel({ communityId, identity, isMember, isModerator, requireA
 
   return (
     <section className="community-resources">
-      <div className="panel-head">
-        <p><FileText size={16}/> Notes, papers, decks and links members find useful.</p>
-        <button className="primary-button" onClick={() => setAddOpen(v => !v)}><Plus size={15}/> Add resource</button>
-      </div>
+      <header className="section-heading">
+        <div className="section-heading-copy">
+          <h3>Resources</h3>
+          <p className="section-subtitle"><FileText size={14}/> Notes, papers, decks and links members find useful.</p>
+        </div>
+        <button className="primary-button section-action" onClick={() => setAddOpen(v => !v)}><Plus size={15}/> Add resource</button>
+      </header>
 
       {addOpen && (
         <div className="resource-form">
@@ -1068,7 +1313,7 @@ function ResourcesPanel({ communityId, identity, isMember, isModerator, requireA
       <ul className="resource-list">
         {rows.map(row => (
           <li key={row.id} className="resource-row">
-            <span className="resource-icon">{row.link_url ? <LinkIcon size={16}/> : <FileText size={16}/>}</span>
+            <span className={`resource-icon ${row.link_url ? 'is-link' : 'is-file'}`}>{row.link_url ? <LinkIcon size={17}/> : <FileText size={17}/>}</span>
             <div className="resource-data">
               <b>{row.title}</b>
               {row.description && <p>{row.description}</p>}
@@ -1076,13 +1321,15 @@ function ResourcesPanel({ communityId, identity, isMember, isModerator, requireA
                 {row.file_name ?? 'Link'}{row.file_size != null ? ` · ${(row.file_size / 1024).toFixed(0)} KB` : ''} · {row.uploader_name ?? 'Member'} · {relativeTime(row.created_at)}
               </span>
             </div>
-            <button className={`icon-button${savedIds.has(row.id) ? ' saved' : ''}`} onClick={() => void toggleSaveResource(row)} aria-label={savedIds.has(row.id) ? 'Remove saved resource' : 'Save resource'} disabled={saveBusyId === row.id}>
-              {saveBusyId === row.id ? <Loader2 size={15} className="spin"/> : savedIds.has(row.id) ? <BookmarkCheck size={16}/> : <Bookmark size={16}/>}
-            </button>
-            <button className="icon-button" onClick={() => void openResource(row)} aria-label={row.link_url ? 'Open link' : 'Download'}>{row.link_url ? <LinkIcon size={16}/> : <Download size={16}/>}</button>
-            {canManageRow(row) && (
-              <button className="icon-button" onClick={() => void remove(row)} aria-label="Remove resource"><Trash2 size={15}/></button>
-            )}
+            <div className="resource-actions">
+              <button className={`icon-button${savedIds.has(row.id) ? ' saved' : ''}`} onClick={() => void toggleSaveResource(row)} aria-label={savedIds.has(row.id) ? 'Remove saved resource' : 'Save resource'} aria-pressed={savedIds.has(row.id)} disabled={saveBusyId === row.id}>
+                {saveBusyId === row.id ? <Loader2 size={15} className="spin"/> : savedIds.has(row.id) ? <BookmarkCheck size={16}/> : <Bookmark size={16}/>}
+              </button>
+              <button className="icon-button" onClick={() => void openResource(row)} aria-label={row.link_url ? 'Open link' : 'Download'}>{row.link_url ? <LinkIcon size={16}/> : <Download size={16}/>}</button>
+              {canManageRow(row) && (
+                <button className="icon-button" onClick={() => void remove(row)} aria-label="Remove resource"><Trash2 size={15}/></button>
+              )}
+            </div>
           </li>
         ))}
       </ul>
@@ -1102,8 +1349,8 @@ function EventsPanel({ communityId, identity, isMember, isModerator, requireAuth
   requireAuth: (reason: string, returnTo?: string) => boolean
   notify: (message: string) => void
 }) {
-  const [events, setEvents] = useState<cm.CommunityEventRow[]>([])
-  const [loading, setLoading] = useState(true)
+  const [events, setEvents] = useState<cm.CommunityEventRow[]>(() => cm.peekCommunityEvents(communityId) ?? [])
+  const [loading, setLoading] = useState(() => !(cm.peekCommunityEvents(communityId)?.length))
   const [error, setError] = useState<string | null>(null)
   const [formOpen, setFormOpen] = useState(false)
   const [editEvent, setEditEvent] = useState<cm.CommunityEventRow | null>(null)
@@ -1119,12 +1366,28 @@ function EventsPanel({ communityId, identity, isMember, isModerator, requireAuth
 
   const load = useCallback(async () => {
     if (!isMember) { setLoading(false); return }
-    setLoading(true)
+    const warm = cm.peekCommunityEvents(communityId)
+    let painted = Boolean(warm && warm.length)
+    let serverDone = false
+    if (warm && warm.length) {
+      setEvents(warm)
+      setLoading(false)
+    } else {
+      setLoading(true)
+      void cm.readCommunityEvents(communityId).then(stored => {
+        if (serverDone || !stored.length) return
+        setEvents(stored)
+        setLoading(false)
+        painted = true
+      })
+    }
     setError(null)
     try {
-      setEvents(await cm.fetchCommunityEvents(communityId))
+      const fresh = await cm.fetchCommunityEvents(communityId)
+      serverDone = true
+      setEvents(fresh)
     } catch (err) {
-      setError(friendlyMessage(err))
+      if (!painted) setError(friendlyMessage(err))
     } finally {
       setLoading(false)
     }
@@ -1220,10 +1483,13 @@ function EventsPanel({ communityId, identity, isMember, isModerator, requireAuth
 
   return (
     <section className="community-events">
-      <div className="panel-head">
-        <p><CalendarDays size={16}/> Meetups, sessions and fests organized inside the community.</p>
-        {isModerator && !formOpen && <button className="primary-button" onClick={() => { setEditEvent(null); openForm(null) }}><Plus size={15}/> New event</button>}
-      </div>
+      <header className="section-heading">
+        <div className="section-heading-copy">
+          <h3>Events</h3>
+          <p className="section-subtitle"><CalendarDays size={14}/> Meetups, sessions and fests organized inside the community.</p>
+        </div>
+        {isModerator && !formOpen && <button className="primary-button section-action" onClick={() => { setEditEvent(null); openForm(null) }}><Plus size={15}/> New event</button>}
+      </header>
 
       {formOpen && (
         <div className="event-form">
@@ -1302,6 +1568,7 @@ function EventRow({ event, identity, isMember, isModerator, rsvpBusy, onRsvp, on
           <div className="event-rsvp">
             <button
               className={`rsvp-btn${event.my_status === 'going' ? ' on' : ''}`}
+              aria-pressed={event.my_status === 'going'}
               disabled={rsvpBusy || (!isMember && !identity)}
               onClick={() => onRsvp(event.my_status === 'going' ? 'not_going' : 'going')}
               title={full && event.my_status !== 'going' ? 'This event is full' : undefined}
@@ -1310,6 +1577,7 @@ function EventRow({ event, identity, isMember, isModerator, rsvpBusy, onRsvp, on
             </button>
             <button
               className={`rsvp-btn${event.my_status === 'interested' ? ' on' : ''}`}
+              aria-pressed={event.my_status === 'interested'}
               disabled={rsvpBusy || (!isMember && !identity)}
               onClick={() => onRsvp(event.my_status === 'interested' ? 'not_going' : 'interested')}
             >
@@ -1340,11 +1608,11 @@ function MembersPanel({ detail, identity, isModerator, isOwner, notify, onOpenMe
   notify: (message: string) => void
   onOpenMention: (profileId: string) => void
 }) {
-  const [rows, setRows] = useState<cm.CommunityMemberRow[]>([])
+  const [rows, setRows] = useState<cm.CommunityMemberRow[]>(() => cm.peekCommunityMembers(detail.id) ?? [])
   const [requests, setRequests] = useState<cm.JoinRequestRow[]>([])
   const [query, setQuery] = useState('')
   const [debounced, setDebounced] = useState('')
-  const [loading, setLoading] = useState(true)
+  const [loading, setLoading] = useState(() => !(cm.peekCommunityMembers(detail.id)?.length))
   const [error, setError] = useState<string | null>(null)
   const [inviteHandle, setInviteHandle] = useState('')
   const [busyUser, setBusyUser] = useState<string | null>(null)
@@ -1359,17 +1627,37 @@ function MembersPanel({ detail, identity, isModerator, isOwner, notify, onOpenMe
   }, [query])
 
   const load = useCallback(async () => {
-    setLoading(true)
+    let painted = false
+    let serverDone = false
+    if (!debounced.trim()) {
+      const warm = cm.peekCommunityMembers(detail.id)
+      if (warm && warm.length) {
+        setRows(warm)
+        setLoading(false)
+        painted = true
+      } else {
+        setLoading(true)
+        void cm.readCommunityMembers(detail.id).then(stored => {
+          if (serverDone || !stored.length) return
+          setRows(stored)
+          setLoading(false)
+          painted = true
+        })
+      }
+    } else {
+      setLoading(true)
+    }
     setError(null)
     try {
       const [members, pending] = await Promise.all([
         cm.fetchCommunityMembers(detail.id, debounced),
         isModerator ? cm.fetchJoinRequests(detail.id) : Promise.resolve([]),
       ])
+      serverDone = true
       setRows(members)
       setRequests(pending)
     } catch (err) {
-      setError(friendlyMessage(err))
+      if (!painted) setError(friendlyMessage(err))
     } finally {
       setLoading(false)
     }
@@ -1409,16 +1697,28 @@ function MembersPanel({ detail, identity, isModerator, isOwner, notify, onOpenMe
 
   return (
     <section className="community-members">
+      <header className="section-heading">
+        <div className="section-heading-copy">
+          <h3>Members{rows.length > 0 && <span className="section-count">{rows.length}</span>}</h3>
+          <p className="section-subtitle"><Users size={14}/> People in this community{isModerator ? ' — roles and join requests are managed here.' : '.'}</p>
+        </div>
+        {isModerator && requests.length > 0 && (
+          <button
+            className="secondary-button section-action"
+            aria-expanded={requestsOpen}
+            aria-controls="community-join-requests"
+            onClick={() => setRequestsOpen(v => !v)}
+          >
+            <UserPlus size={15}/> Join requests ({requests.length})
+          </button>
+        )}
+      </header>
+
       <div className="member-toolbar">
         <div className="community-searchbar small">
           <Search size={16}/>
           <input value={query} onChange={event => setQuery(event.target.value)} placeholder="Search members" aria-label="Search members"/>
         </div>
-        {isModerator && requests.length > 0 && (
-          <button className="ghost-action" onClick={() => setRequestsOpen(v => !v)}>
-            <UserPlus size={15}/> Join requests ({requests.length})
-          </button>
-        )}
         {canInvite && (
           <div className="invite-field">
             <input
@@ -1433,8 +1733,13 @@ function MembersPanel({ detail, identity, isModerator, isOwner, notify, onOpenMe
       </div>
 
       {requestsOpen && isModerator && (
-        <div className="join-request-board">
-          <header><h4>Join requests</h4><button className="icon-button" onClick={() => setRequestsOpen(false)} aria-label="Close"><X size={15}/></button></header>
+        <div className="join-request-board" id="community-join-requests">
+          <header className="section-heading compact">
+            <div className="section-heading-copy">
+              <h4>Join requests<span className="section-count">{requests.length}</span></h4>
+            </div>
+            <button className="icon-button" onClick={() => setRequestsOpen(false)} aria-label="Close join requests"><X size={15}/></button>
+          </header>
           {requests.length === 0 && <p className="empty-inline">No pending requests right now.</p>}
           {requests.map(request => (
             <div key={request.user_id} className="member-row pending">
@@ -1464,6 +1769,7 @@ function MembersPanel({ detail, identity, isModerator, isOwner, notify, onOpenMe
       <ul className="member-list">
         {rows.map(row => {
           const roleLabel = row.role === 'owner' || row.role === 'admin' ? 'Owner' : row.role === 'moderator' ? 'Moderator' : ''
+          const roleTone = roleLabel === 'Owner' ? ' owner' : roleLabel === 'Moderator' ? ' moderator' : ''
           const isTargetOwner = row.role === 'owner' || row.role === 'admin'
           return (
             <li key={row.user_id} className="member-row">
@@ -1477,7 +1783,7 @@ function MembersPanel({ detail, identity, isModerator, isOwner, notify, onOpenMe
                   {row.username && <span>@{row.username}</span>}
                 </span>
               </button>
-              {roleLabel && <span className="member-role-chip">{roleLabel}</span>}
+              {roleLabel && <span className={`member-role-chip${roleTone}`}>{roleLabel}</span>}
               <span className="member-since">joined {relativeTime(row.joined_at)}</span>
 
               {identity && row.user_id !== identity.id && (isOwner || isModerator) && (
@@ -1540,7 +1846,7 @@ function MembersPanel({ detail, identity, isModerator, isOwner, notify, onOpenMe
 /* About panel                                                                 */
 /* -------------------------------------------------------------------------- */
 
-function AboutPanel({ detail, identity, coverUrl = null, isModerator, isOwner, notify, onChanged, visitor = false }: {
+function AboutPanel({ detail, identity, coverUrl = null, isModerator, isOwner, notify, onChanged }: {
   detail: cm.CommunityDetail
   identity: Identity | null
   coverUrl?: string | null
@@ -1548,7 +1854,6 @@ function AboutPanel({ detail, identity, coverUrl = null, isModerator, isOwner, n
   isOwner: boolean
   notify: (message: string) => void
   onChanged: () => void
-  visitor?: boolean
 }) {
   const [reports, setReports] = useState<cm.CommunityReportRow[] | null>(null)
   const [reportsOpen, setReportsOpen] = useState(false)
@@ -1573,72 +1878,99 @@ function AboutPanel({ detail, identity, coverUrl = null, isModerator, isOwner, n
     if (reportsOpen && reports === null) void loadReports()
   }, [reportsOpen, reports, loadReports])
 
-  const isModeratorGuard = isModerator
+  const hasAdminTools = canManageEdit || isModerator
 
   return (
     <section className="community-about">
       {coverUrl && (
-        <div className="community-hero-cover">
+        <div className="about-cover">
           <img src={coverUrl} alt="" />
         </div>
       )}
-      <div className="about-block">
-        <h4>About</h4>
-        <p>{detail.description || 'This community has no description yet.'}</p>
-        <dl className="about-facts">
-          <div><dt>Created</dt><dd>{new Date(detail.created_at).toLocaleDateString()} by <b>{detail.creator_name ?? 'a member'}</b></dd></div>
-          <div><dt>Scope</dt><dd>{detail.scope === 'college' ? `College — ${detail.college_name ?? 'a specific college'}` : 'Global — open across colleges'}</dd></div>
-          <div><dt>Privacy</dt><dd>{detail.privacy === 'public' ? 'Public — anyone can read the feed' : detail.privacy === 'private' ? 'Private — joining needs approval' : 'Hidden — members only, invitation-only joins'}</dd></div>
-          <div><dt>Members</dt><dd>{detail.member_count}</dd></div>
-          <div><dt>Posts</dt><dd>{detail.post_count}</dd></div>
-          <div><dt>Upcoming events</dt><dd>{detail.event_count}</dd></div>
-        </dl>
+      <div className="about-content">
+        <CommunityActions detail={detail} isOwner={isOwner} notify={notify} onChanged={onChanged} />
+
+        {hasAdminTools && (
+          <div className="about-admin-grid">
+            {canManageEdit && identity && (
+              <section className="about-admin-card">
+                <h4>Manage Community</h4>
+                <p>
+                  {isOwner
+                    ? 'Update this community’s name, icon, cover image, category, description, rules, or privacy.'
+                    : 'Update this community’s description and member guidelines.'}
+                </p>
+                <button className="primary-button" onClick={() => setEditOpen(true)}>
+                  <Pencil size={14}/> Edit Community
+                </button>
+              </section>
+            )}
+            {isModerator && (
+              <section className="about-admin-card moderation">
+                <h4>Moderation</h4>
+                <p>Reports filed against this community — never visible to the reporter's community, only to the moderation team.</p>
+                <button
+                  className="ghost-action"
+                  aria-expanded={reportsOpen}
+                  aria-controls="community-about-reports"
+                  onClick={() => setReportsOpen(v => !v)}
+                >
+                  <Flag size={14}/> {reportsOpen ? 'Hide reports' : `Review reports${reports && reports.length ? ` (${reports.length})` : ''}`}
+                </button>
+                {reportsOpen && reports === null && (
+                  <p className="empty-inline" role="status"><Loader2 size={13} className="spin"/> Loading reports…</p>
+                )}
+                {reportsOpen && reports && (
+                  <div id="community-about-reports">
+                    {reports.length === 0 && <p className="empty-inline">No reports filed for this community yet.</p>}
+                    {reports.length > 0 && (
+                      <ul className="about-report-list">
+                        {reports.map(report => (
+                          <li key={report.id}>
+                            <b>{report.reason}</b>
+                            {report.details && <p>{report.details}</p>}
+                            <span>Anonymous report · <span className="capitalize">{report.status}</span> · {relativeTime(report.created_at)}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )}
+              </section>
+            )}
+          </div>
+        )}
+
+        <section className="about-section">
+          <header className="section-heading compact">
+            <div className="section-heading-copy"><h4>About</h4></div>
+          </header>
+          <p className="about-description">{detail.description || 'This community has no description yet.'}</p>
+        </section>
+
+        <section className="about-section">
+          <header className="section-heading compact">
+            <div className="section-heading-copy"><h4>Community rules</h4></div>
+          </header>
+          {detail.rules.trim()
+            ? <ul className="rules-list">{detail.rules.split('\n').filter(Boolean).map((line, index) => <li key={index}>{line.trim()}</li>)}</ul>
+            : <p>No rules yet — the community-wide CAMPUS guidelines still apply, and platform safety always outranks community preferences.</p>}
+        </section>
+
+        <section className="about-section">
+          <header className="section-heading compact">
+            <div className="section-heading-copy"><h4>Community information</h4></div>
+          </header>
+          <dl className="about-facts">
+            <div><dt>Created</dt><dd>{new Date(detail.created_at).toLocaleDateString()} by <b>{detail.creator_name ?? 'a member'}</b></dd></div>
+            <div><dt>Scope</dt><dd>{detail.scope === 'college' ? `College — ${detail.college_name ?? 'a specific college'}` : 'Global — open across colleges'}</dd></div>
+            <div><dt>Privacy</dt><dd>{detail.privacy === 'public' ? 'Public — anyone can read the feed' : detail.privacy === 'private' ? 'Private — joining needs approval' : 'Hidden — members only, invitation-only joins'}</dd></div>
+            <div><dt>Members</dt><dd>{detail.member_count}</dd></div>
+            <div><dt>Posts</dt><dd>{detail.post_count}</dd></div>
+            <div><dt>Upcoming events</dt><dd>{detail.event_count}</dd></div>
+          </dl>
+        </section>
       </div>
-
-      <div className="about-block">
-        <h4>Community rules</h4>
-        {detail.rules.trim()
-          ? <ul className="rules-list">{detail.rules.split('\n').filter(Boolean).map((line, index) => <li key={index}>{line.trim()}</li>)}</ul>
-          : 'No rules yet — the community-wide CAMPUS guidelines still apply, and platform safety always outranks community preferences.'}
-      </div>
-
-      {canManageEdit && identity && (
-        <div className="about-block">
-          <h4>Manage Community</h4>
-          <p>
-            {isOwner
-              ? 'Update this community’s name, icon, cover image, category, description, rules, or privacy.'
-              : 'Update this community’s description and member guidelines.'}
-          </p>
-          <button className="primary-button" onClick={() => setEditOpen(true)}>
-            <Pencil size={14}/> Edit Community
-          </button>
-        </div>
-      )}
-
-      {isModeratorGuard && (
-        <div className="about-block">
-          <h4>Moderation</h4>
-          <p>Reports filed against this community — never visible to the reporter's community, only to the moderation team.</p>
-          <button className="ghost-action" onClick={() => setReportsOpen(v => !v)}><Flag size={14}/> {reportsOpen ? 'Hide reports' : `Review reports${reports && reports.length ? ` (${reports.length})` : ''}`}</button>
-          {reportsOpen && reports && (
-            <ul className="report-list">
-              {reports.length === 0 && <p className="empty-inline">No reports filed for this community yet.</p>}
-              {reports.map(report => (
-                <li key={report.id}>
-                  <b>{report.reason}</b>
-                  {report.details && <p>{report.details}</p>}
-                  <span>Anonymous report · <span className="capitalize">{report.status}</span> · {relativeTime(report.created_at)}</span>
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-      )}
-
-      {!visitor && <p className="about-footnote">
-        One honest limitation: threaded "Discussion" posts are served by the community feed for now — this page's feed covers text, images, comments, reactions and pinned announcements.
-      </p>}
 
       {editOpen && canManageEdit && identity && (
         <EditCommunityModal

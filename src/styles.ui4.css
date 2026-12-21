@@ -12644,4 +12644,896 @@ html.campus-reduce-motion *::after {
       transition: none;
     }
   }
+
+  /* Compact expandable Feed composer */
+  .community-feed .community-composer.collapsed {
+    padding: 9px 12px;
+  }
+  .community-feed .community-composer-compact {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    min-width: 0;
+  }
+  .community-feed .community-composer-prompt {
+    flex: 1;
+    min-width: 0;
+    height: 38px;
+    padding: 0 14px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: var(--surface-soft, rgba(15, 23, 42, 0.035));
+    color: var(--muted);
+    font-size: 13.5px;
+    text-align: left;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    cursor: pointer;
+  }
+  .community-feed .community-composer-media-btn {
+    width: 38px;
+    height: 38px;
+    flex-shrink: 0;
+    border-radius: 50%;
+  }
+
+  /* Hide cluttered permanent Chat action row on mobile — revealed via long-press menu */
+  .community-chat .cc-actions {
+    display: none;
+  }
+  .community-chat .cc-actions.actions-open {
+    display: flex;
+    margin-top: 4px;
+  }
+  .community-chat .chat-bubble-row.grouped {
+    margin-top: -2px;
+  }
+  .community-chat .chat-bubble-row.theirs.grouped .avatar.small {
+    visibility: hidden;
+  }
+
+  /* Ultra-narrow 320px screen safety */
+  @media (max-width: 359px) {
+    .community-detail .community-header .community-tabs.detail-tabs button {
+      padding: 0 10px;
+      font-size: 12.5px;
+    }
+    .community-detail .detail-topbar .community-strip-id > b {
+      font-size: 14.5px;
+    }
+    .community-feed .post-actions button {
+      min-width: 38px;
+      padding: 0 5px;
+    }
+  }
+}
+
+/* Compact composer also looks crisp & uncluttered on desktop when collapsed */
+.community-feed .community-composer.collapsed {
+  padding: 10px 14px;
+}
+.community-feed .community-composer-compact {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+}
+.community-feed .community-composer-prompt {
+  flex: 1;
+  min-width: 0;
+  height: 40px;
+  padding: 0 15px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface-soft, rgba(15, 23, 42, 0.035));
+  color: var(--muted);
+  font-size: 14px;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.community-feed .community-composer-prompt:hover {
+  border-color: var(--brand, #6654f5);
+}
+.community-feed .community-composer-media-btn {
+  width: 40px;
+  height: 40px;
+  flex-shrink: 0;
+  border-radius: 50%;
+}
+
+/* ==========================================================================
+   PASS 4.6 CORRECTIVE — Mobile Visual Experience Redesign (<= 650px only)
+   Desktop (> 650px) remains untouched.
+   ========================================================================== */
+@media (max-width: 650px) {
+  /* 1. Compact Header & Clean Underline Tabs (~38px shorter than Pass 4.5) */
+  .community-detail {
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    overflow-x: clip;
+    background: var(--surface, #ffffff);
+  }
+  .community-detail .community-header {
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    background: var(--surface, #ffffff);
+    border-bottom: 1px solid #eceef2;
+  }
+  .community-detail .detail-topbar,
+  .community-detail .community-header .detail-topbar {
+    height: 46px;
+    min-height: 46px;
+    padding: 0 6px 0 4px;
+    gap: 8px;
+  }
+  .community-detail .detail-topbar .community-strip-avatar {
+    width: 32px;
+    height: 32px;
+    border-radius: 10px;
+    font-size: 11.5px;
+  }
+  .community-detail .detail-topbar .community-strip-id {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .community-detail .detail-topbar .community-strip-id > b {
+    font-size: 15px;
+    font-weight: 700;
+    line-height: 1.15;
+    letter-spacing: -0.2px;
+  }
+  .community-detail .community-strip-sub {
+    gap: 6px;
+    font-size: 11px;
+    line-height: 1.1;
+  }
+  .community-detail .community-strip-badge {
+    padding: 1px 6px;
+    font-size: 10px;
+    line-height: 1.3;
+    border-radius: 6px;
+  }
+  .community-detail .detail-topbar .icon-button,
+  .community-detail .community-strip-actions .icon-button,
+  .community-detail .community-strip-tools .cc-tool-btn {
+    width: 36px;
+    height: 36px;
+    min-width: 36px;
+    border-radius: 10px;
+  }
+  .community-detail .community-header .community-tabs.detail-tabs {
+    width: auto;
+    max-width: none;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding: 0 4px;
+    gap: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+  }
+  .community-detail .community-header .community-tabs.detail-tabs::-webkit-scrollbar {
+    display: none;
+  }
+  .community-detail .community-header .community-tabs.detail-tabs button {
+    min-height: 38px;
+    padding: 0 9px;
+    border: 0;
+    border-bottom: 2px solid transparent;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+    color: #64748b;
+    font-size: 12.5px;
+    font-weight: 600;
+  }
+  .community-detail .community-header .community-tabs.detail-tabs button.on,
+  .community-detail .community-header .community-tabs.detail-tabs button[aria-current="true"] {
+    background: transparent;
+    border-color: transparent;
+    border-bottom-color: var(--brand, #6654f5);
+    color: var(--brand, #6654f5);
+    font-weight: 700;
+    box-shadow: none;
+  }
+
+  /* 2. Seamless Continuous Feed Timeline (zero grey card gaps) */
+  .community-detail .community-feed {
+    background: var(--surface, #ffffff);
+  }
+  .community-feed .community-composer,
+  .community-feed .community-composer.collapsed {
+    margin: 0 -12px;
+    padding: 10px 14px;
+    background: var(--surface, #ffffff);
+    border: 0;
+    border-bottom: 1px solid #eef0f4;
+    border-radius: 0;
+    box-shadow: none;
+  }
+  .community-feed .community-composer-avatar {
+    width: 32px;
+    height: 32px;
+    font-size: 11px;
+    flex-shrink: 0;
+  }
+  .community-feed .community-composer-prompt {
+    height: 36px;
+    padding: 0 13px;
+    border-radius: 10px;
+    border: 1px solid #e5e7eb;
+    background: #f5f6f9;
+    font-size: 13.5px;
+    color: #64748b;
+  }
+  .community-feed .community-composer-media-btn {
+    width: 36px;
+    height: 36px;
+    border-radius: 10px;
+  }
+  .community-feed .community-feed-list {
+    margin: 0 -12px;
+    border: 0;
+    border-bottom: 1px solid #eef0f4;
+    border-radius: 0;
+    background: var(--surface, #ffffff);
+    box-shadow: none;
+  }
+  .community-feed .community-feed-item + .community-feed-item {
+    border-top: 1px solid #eef0f4;
+  }
+  .community-feed .community-feed-item > .post-card,
+  .community-feed .community-feed-item > .post-card:hover {
+    padding: 10px 14px 4px;
+    background: var(--surface, #ffffff);
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+  }
+  .community-feed .post-head {
+    gap: 10px;
+  }
+  .community-feed .post-avatar {
+    width: 36px;
+    height: 36px;
+    box-shadow: none;
+  }
+  .community-feed .post-namerow b {
+    font-size: 14px;
+    font-weight: 700;
+    line-height: 1.25;
+    letter-spacing: -0.15px;
+  }
+  .community-feed .post-idline {
+    font-size: 11.5px;
+    line-height: 1.3;
+    color: #475569;
+    margin-top: 1px;
+  }
+  .community-feed .post-content {
+    margin-top: 6px;
+  }
+  .community-feed .post-head .more-button {
+    width: 34px;
+    height: 34px;
+    margin-right: -6px;
+  }
+  .community-feed .post-body {
+    margin: 0 0 6px;
+    font-size: 14.5px;
+    line-height: 1.46;
+    color: #0f172a;
+  }
+  .community-feed .post-actions {
+    border-top: 0;
+    margin-top: 2px;
+    padding-top: 0;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 4px;
+  }
+  .community-feed .post-actions button {
+    display: inline-flex;
+    align-items: center;
+    min-height: 34px;
+    min-width: 34px;
+    padding: 0 7px;
+    gap: 5px;
+    font-size: 12px;
+    line-height: 1;
+    color: #64748b;
+  }
+  .community-feed .post-actions button:has(svg:only-child) {
+    width: 34px;
+    height: 34px;
+    padding: 0;
+    justify-content: center;
+  }
+
+  /* 3. Native-Quality Community Chat (compact unsent, inline clock timestamps, clean sender headers) */
+  .community-detail.chat-open {
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    background: #f4f5f8;
+    padding-bottom: calc(var(--mobile-dock-space, 70px) + 2px);
+  }
+  .community-detail.chat-open .community-chat {
+    margin: 0 -12px;
+    background: #f4f5f8;
+  }
+  .community-chat .chat-scroll {
+    gap: 4px;
+    padding: 8px 12px 10px;
+    background: #f4f5f8;
+  }
+  .community-chat .chat-scroll > div:first-child > .cc-day {
+    margin-top: 2px;
+  }
+  .community-chat .cc-day {
+    margin: 10px 4px 4px;
+    gap: 8px;
+  }
+  .community-chat .cc-day::before,
+  .community-chat .cc-day::after {
+    background: rgba(15, 23, 42, 0.08);
+  }
+  .community-chat .cc-day span {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.55px;
+    color: #64748b;
+    background: rgba(255, 255, 255, 0.72);
+    border: 1px solid rgba(15, 23, 42, 0.05);
+    padding: 2px 9px;
+    text-transform: uppercase;
+  }
+  .community-chat .cc-unsent-group {
+    display: flex;
+    justify-content: center;
+    margin: 2px 0;
+  }
+  .community-chat .cc-unsent-group span {
+    padding: 1px 6px;
+    border-radius: 6px;
+    background: transparent;
+    color: #94a3b8;
+    font-size: 11px;
+    font-style: italic;
+    line-height: 1.35;
+  }
+  .community-chat .chat-bubble-row {
+    max-width: 86%;
+    gap: 8px;
+  }
+  .community-chat .chat-bubble-row.grouped {
+    margin-top: -1px;
+  }
+  .community-chat .chat-bubble-row.grouped > .avatar {
+    visibility: hidden;
+    pointer-events: none;
+  }
+  .community-chat .chat-bubble-row > .avatar,
+  .community-chat .chat-bubble-row .avatar.small {
+    width: 28px;
+    height: 28px;
+    font-size: 10px;
+    margin-top: 2px;
+  }
+  .community-chat .chat-sender {
+    padding-left: 1px;
+    margin-bottom: 3px;
+    font-size: 12px;
+    font-weight: 600;
+    color: #334155;
+  }
+  .community-chat .chat-sender .chat-sender-handle {
+    font-weight: 400;
+    font-size: 11px;
+    color: #64748b;
+    flex-shrink: 0;
+  }
+  .community-chat .chat-bubble {
+    width: fit-content;
+    max-width: 100%;
+    padding: 8px 12px;
+    border-radius: 17px;
+    line-height: 1.4;
+    box-shadow: none;
+  }
+  .community-chat .chat-bubble.theirs {
+    background: #ffffff;
+    border: 1px solid rgba(15, 23, 42, 0.06);
+    border-radius: 17px 17px 17px 5px;
+    color: #0f172a;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.035);
+  }
+  .community-chat .chat-bubble.mine {
+    background: linear-gradient(135deg, #6a56f7 0%, #5b46e8 100%);
+    border: 0;
+    border-radius: 17px 17px 5px 17px;
+    color: #ffffff;
+    box-shadow: 0 2px 8px rgba(91, 70, 232, 0.22);
+  }
+  .community-chat .chat-bubble.is-inline-meta {
+    display: block;
+  }
+  .community-chat .chat-bubble.is-inline-meta .cc-inline-flow::after {
+    content: '';
+    display: table;
+    clear: both;
+  }
+  .community-chat .chat-bubble.is-inline-meta .chat-body.cc-body {
+    display: inline;
+    margin: 0;
+  }
+  .community-chat .chat-bubble.is-inline-meta .chat-meta-row {
+    display: inline-flex;
+    float: right;
+    margin: 5px 0 -1px 10px;
+    line-height: 1.2;
+  }
+  .community-chat .chat-bubble p,
+  .community-chat .chat-bubble .cc-body {
+    font-size: 14.5px;
+    line-height: 1.4;
+  }
+  .community-chat .chat-meta-row small {
+    font-size: 10px;
+    color: #94a3b8;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .community-chat .chat-bubble.mine .chat-meta-row small {
+    color: rgba(255, 255, 255, 0.82);
+  }
+  .community-chat .chat-input-row.cc-composer {
+    background: #ffffff;
+    border-top: 1px solid rgba(15, 23, 42, 0.08);
+    padding: 7px 10px calc(7px + env(safe-area-inset-bottom, 0px));
+    gap: 8px;
+    align-items: center;
+  }
+  .community-chat .chat-input-row.cc-composer .chat-textarea {
+    min-height: 40px;
+    padding: 9px 14px;
+    background: #f1f3f8;
+    border: 1px solid transparent;
+    border-radius: 20px;
+    font-size: 14.5px;
+    line-height: 1.35;
+  }
+  .community-chat .chat-input-row.cc-composer .chat-textarea:focus {
+    background: #ffffff;
+    border-color: rgba(102, 84, 245, 0.45);
+    box-shadow: 0 0 0 3px rgba(102, 84, 245, 0.1);
+  }
+  .community-chat .chat-input-row.cc-composer .chat-attach {
+    width: 38px;
+    height: 38px;
+    border-radius: 50%;
+    background: #f1f3f8;
+    color: #475569;
+  }
+  .community-chat .chat-input-row.cc-composer .chat-send {
+    width: 38px;
+    height: 38px;
+    border-radius: 50%;
+    background: #6654f5;
+    color: #ffffff;
+  }
+  .community-chat .chat-input-row.cc-composer .chat-send:disabled {
+    opacity: 0.42;
+  }
+
+  /* Dark mode parity for Pass 4.6 corrective */
+  @media (prefers-color-scheme: dark) {
+    .community-detail,
+    .community-detail .community-header,
+    .community-detail .community-feed,
+    .community-feed .community-composer,
+    .community-feed .community-composer.collapsed,
+    .community-feed .community-feed-list,
+    .community-feed .community-feed-item > .post-card,
+    .community-feed .community-feed-item > .post-card:hover {
+      background: #0f172a;
+      border-color: rgba(255, 255, 255, 0.08);
+    }
+    .community-feed .community-composer-prompt {
+      background: rgba(255, 255, 255, 0.06);
+      border-color: rgba(255, 255, 255, 0.1);
+      color: #94a3b8;
+    }
+    .community-feed .post-body {
+      color: #e2e8f0;
+    }
+    .community-detail.chat-open,
+    .community-detail.chat-open .community-chat,
+    .community-chat .chat-scroll {
+      background: #0b1120;
+    }
+    .community-chat .cc-day::before,
+    .community-chat .cc-day::after {
+      background: rgba(255, 255, 255, 0.09);
+    }
+    .community-chat .cc-day span {
+      background: rgba(255, 255, 255, 0.06);
+      border-color: rgba(255, 255, 255, 0.08);
+      color: #94a3b8;
+    }
+    .community-chat .cc-unsent-group span {
+      background: transparent;
+      color: #64748b;
+    }
+    .community-chat .chat-sender {
+      color: #cbd5e1;
+    }
+    .community-chat .chat-bubble.theirs {
+      background: #1e293b;
+      border-color: rgba(255, 255, 255, 0.07);
+      color: #f1f5f9;
+    }
+    .community-chat .chat-bubble.theirs .rich-mention,
+    .community-chat .chat-bubble.theirs .rich-hashtag,
+    .community-chat .chat-bubble.theirs .rich-link {
+      color: #a78bfa;
+    }
+    .community-chat .chat-input-row.cc-composer {
+      background: #0f172a;
+      border-top-color: rgba(255, 255, 255, 0.08);
+    }
+    .community-chat .chat-input-row.cc-composer .chat-textarea,
+    .community-chat .chat-input-row.cc-composer .chat-attach {
+      background: #1e293b;
+      color: #f1f5f9;
+    }
+    .community-chat .chat-input-row.cc-composer .chat-textarea:focus {
+      background: #243045;
+      color: #f8fafc;
+      border-color: rgba(167, 139, 250, 0.6);
+      box-shadow: 0 0 0 3px rgba(139, 92, 246, 0.18);
+    }
+    .community-chat .chat-input-row.cc-composer .chat-textarea::placeholder {
+      color: #94a3b8;
+    }
+  }
+}
+
+/* Shared compact unsent group note (desktop & mobile) */
+.community-chat .cc-unsent-group {
+  display: flex;
+  justify-content: center;
+  margin: 2px 0;
+}
+.community-chat .cc-unsent-group span {
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted, #94a3b8);
+  font-size: 11px;
+  font-style: italic;
+  line-height: 1.35;
+}
+
+/* ==========================================================================
+   PASS 4.8 — COMMUNITY CHAT IMMERSIVE NAVIGATION MODE (<= 650px only)
+   Driven cleanly by `.app-shell.community-chat-immersive` when Chat tab
+   is active; automatically clears when leaving Chat or Communities.
+   Desktop (> 650px) remains unchanged.
+   ========================================================================== */
+@media (max-width: 650px) {
+  /* Remove redundant safe-area padding on community-header (already owned by .main-column) */
+  .community-detail .community-header {
+    padding-top: 0;
+  }
+
+  /* Smooth transition for community tabs collapse/restore */
+  .community-detail .community-header .community-tabs.detail-tabs {
+    max-height: 44px;
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+    transition:
+      max-height 0.22s cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 0.16s ease,
+      transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  /* Animate .main-column top clearance cleanly when entering/leaving Chat */
+  .main-column {
+    transition: padding-top 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  /* Global top navbar & bottom nav glide out smoothly and become inert */
+  .app-shell.community-chat-immersive .mobile-header {
+    transform: translate3d(0, -112%, 0);
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    transition:
+      transform 0.24s cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 0.18s ease,
+      visibility 0s linear 0.24s;
+  }
+  .app-shell.community-chat-immersive .mobile-bottom-nav {
+    transform: translate3d(0, calc(100% + 48px), 0);
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    transition:
+      transform 0.24s cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 0.18s ease,
+      visibility 0s linear 0.24s;
+  }
+
+  /* Reclaim full vertical viewport for the Chat flex column */
+  .app-shell.community-chat-immersive .main-column {
+    padding-top: var(--safe-inset-top);
+    padding-bottom: 0;
+    height: 100vh;
+    height: 100dvh;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow-y: hidden;
+  }
+  .app-shell.community-chat-immersive .main-column::after {
+    display: none;
+  }
+
+  /* Hide horizontal tabs cleanly while keeping compact community identity header */
+  .app-shell.community-chat-immersive .community-detail .community-header {
+    margin-bottom: 0;
+    flex: none;
+  }
+  .app-shell.community-chat-immersive .community-detail .community-header .community-tabs.detail-tabs {
+    max-height: 0;
+    min-height: 0;
+    opacity: 0;
+    transform: translate3d(0, -6px, 0);
+    overflow: hidden;
+    pointer-events: none;
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+
+  /* Proper flex-column chat stage filling 100% of released height, true edge-to-edge */
+  .app-shell.community-chat-immersive .community-detail.chat-open {
+    flex: 1;
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    height: 100%;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    padding: 0;
+    overflow: hidden;
+  }
+  .app-shell.community-chat-immersive .community-detail.chat-open .community-header {
+    width: 100%;
+    max-width: 100%;
+    margin: 0;
+    padding: 0 8px 0 4px;
+    border-bottom: 1px solid rgba(15, 23, 42, 0.08);
+    background: var(--surface, #ffffff);
+  }
+  .app-shell.community-chat-immersive .community-detail.chat-open .community-header .detail-topbar {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+  }
+  .app-shell.community-chat-immersive .community-detail.chat-open .cc-holder {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    margin: 0;
+  }
+  .app-shell.community-chat-immersive .community-chat.cc-root {
+    flex: 1;
+    min-height: 0;
+    width: 100%;
+    height: auto;
+    margin: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .app-shell.community-chat-immersive .community-chat .cc-stage {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .app-shell.community-chat-immersive .community-chat .chat-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+  }
+
+  /* Composer anchored at the true bottom above device safe area (collapses cleanly on IME open) */
+  .app-shell.community-chat-immersive .community-chat .chat-input-wrap {
+    flex: none;
+    background: var(--surface, #ffffff);
+  }
+  .app-shell.community-chat-immersive .community-chat .chat-input-row.cc-composer {
+    padding: 6px 10px calc(8px + var(--safe-inset-bottom, env(safe-area-inset-bottom, 0px)));
+  }
+  .app-shell.community-chat-immersive.kb-away .community-chat .chat-input-row.cc-composer {
+    padding-bottom: 6px;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    .app-shell.community-chat-immersive .community-detail.chat-open .community-header {
+      background: #0f172a;
+      border-bottom-color: rgba(255, 255, 255, 0.08);
+    }
+    .app-shell.community-chat-immersive .community-chat .chat-input-wrap {
+      background: #0f172a;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .main-column,
+    .community-detail .community-header .community-tabs.detail-tabs,
+    .app-shell.community-chat-immersive .mobile-header,
+    .app-shell.community-chat-immersive .mobile-bottom-nav {
+      transition: none;
+    }
+  }
+}
+
+/* Clickable chat sender profile controls, high-contrast outgoing rich-text,
+   pinned announcement banner & in-community hashtag/post filter bar */
+.community-chat .chat-sender-avatar {
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.community-chat .chat-sender-link {
+  border: 0;
+  background: transparent;
+  padding: 0 2px 0 0;
+  text-align: left;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+}
+.community-chat .chat-sender-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.community-chat .chat-sender-link:active {
+  opacity: 0.72;
+}
+.community-chat .chat-bubble.mine .rich-link,
+.community-chat .chat-bubble.mine .rich-hashtag,
+.community-chat .chat-bubble.mine .rich-mention {
+  color: #ffffff;
+  text-decoration: underline;
+  text-decoration-color: rgba(255, 255, 255, 0.45);
+  text-underline-offset: 2px;
+}
+.community-chat .cc-pin-banner {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 14px;
+  border: 0;
+  border-bottom: 1px solid #e6e8ef;
+  background: var(--surface, #ffffff);
+  color: var(--brand, #6654f5);
+  text-align: left;
+  cursor: pointer;
+}
+.community-chat .cc-pin-banner-body {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+.community-chat .cc-pin-banner-body b {
+  font-size: 11.5px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+.community-chat .cc-pin-banner-body i {
+  font-style: normal;
+  font-size: 12px;
+  color: var(--muted, #64748b);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.community-feed .community-feed-filterbar {
+  padding: 8px 14px;
+  border-bottom: 1px solid #eef0f4;
+  background: var(--surface, #ffffff);
+}
+@media (max-width: 650px) {
+  .community-feed .community-feed-filterbar {
+    margin: 0 -12px;
+  }
+}
+.community-feed .community-feed-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 34px;
+  padding: 0 11px;
+  border-radius: 10px;
+  background: #f5f6f9;
+  color: #64748b;
+}
+.community-feed .community-feed-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink, #0f172a);
+  font-size: 13px;
+  outline: none;
+}
+.community-feed .community-feed-search button {
+  border: 0;
+  background: transparent;
+  color: #64748b;
+  padding: 4px;
+  display: inline-flex;
+  cursor: pointer;
+}
+.community-feed .community-tag-chip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 11px;
+  border-radius: 10px;
+  background: rgba(102, 84, 245, 0.08);
+  color: var(--brand, #6654f5);
+  font-size: 12.5px;
+}
+.community-feed .community-tag-chip button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 0;
+  background: transparent;
+  color: var(--brand, #6654f5);
+  font-weight: 700;
+  font-size: 12px;
+  cursor: pointer;
+}
+@media (prefers-color-scheme: dark) {
+  .community-chat .cc-pin-banner {
+    background: #0f172a;
+    border-bottom-color: rgba(255, 255, 255, 0.08);
+  }
+  .community-feed .community-feed-filterbar {
+    background: #0f172a;
+    border-bottom-color: rgba(255, 255, 255, 0.08);
+  }
+  .community-feed .community-feed-search {
+    background: rgba(255, 255, 255, 0.06);
+  }
 }
