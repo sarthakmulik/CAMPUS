@@ -1,13 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
-  AtSign, Bell, CalendarDays, Check, Flame, Gamepad2, Heart, Loader2, MessageCircle, MessageSquareText,
+  AtSign, Bell, BriefcaseBusiness, CalendarDays, Check, Flame, Gamepad2, Heart, Loader2, MessageCircle, MessageSquareText,
   Repeat2, Settings2, ShieldCheck, Sparkles, Store, Tag, UserPlus, Users, X,
 } from 'lucide-react'
 import * as db from '../lib/db'
-import * as clientCache from '../lib/cache'
 import type { NotificationFilter, NotificationItem } from '../lib/db'
 import { initialsFor, relativeTime } from '../lib/db'
+import {
+  computeNotificationUnreadChipCount,
+  createNotificationRequestTracker,
+  decorateNotificationRows as decorateNotificationRowList,
+  mergeNotificationLists,
+  shouldSyncUnreadCountFromServer,
+  type NotificationDisplayRow as DisplayRow,
+} from '../lib/notificationHelpers'
 import AvatarImage from './AvatarImage'
+import SignedImage from './SignedImage'
 import NotificationSettings from './NotificationSettings'
 import {
   currentPermission, dismissPushPrompt, pushConfigured, pushPromptDismissed,
@@ -21,6 +29,8 @@ type Props = {
   configured: boolean
   notify: (message: string) => void
   collegeId?: string | null
+  /** authoritative shell unread badge count so the header counter reconciles honestly */
+  unreadCount?: number
   /** bumps when the shell's realtime bell sees activity — the center re-reads */
   liveTick: number
   /** after mark-read actions the shell re-reads its own unread badge count */
@@ -31,6 +41,8 @@ type Props = {
   onOpenPulse: () => void
   /** Game invite or start rows open Campus Games and resolve room code/id */
   onOpenGame?: (roomCodeOrId: string) => void
+  /** Opportunity/career notifications open the Careers role detail view */
+  onOpenOpportunity?: (slugOrId: string) => void
 }
 
 const FILTERS: { key: NotificationFilter; label: string }[] = [
@@ -43,25 +55,10 @@ const FILTERS: { key: NotificationFilter; label: string }[] = [
   { key: 'event', label: 'Events' },
 ]
 
-const PAGE_SIZE = 30
-
-type DisplayRow = {
-  key: string
-  /** ids of every collapsed notification row (group members) */
-  ids: string[]
-  /** newest source item drives destination + text */
-  head: NotificationItem
-  unread: boolean
-  createdAt: string
-  actors: db.NotificationActor[]
-  extraCount: number
-  title: string
-  detail: string | null
-  thumb: string | null
-}
+const PAGE_SIZE = 50
 
 type Destination = {
-  action: 'post' | 'chat' | 'community' | 'event' | 'listing' | 'profile' | 'pulse' | 'game' | 'none'
+  action: 'post' | 'chat' | 'community' | 'event' | 'opportunity' | 'listing' | 'profile' | 'pulse' | 'game' | 'none'
   param: string | null
   flow: boolean
 }
@@ -90,6 +87,24 @@ function destination(item: NotificationItem): Destination {
       return { action: 'event', param: item.slug ?? null, flow: false }
     case 'listing_removed': case 'listing_restored':
       return { action: 'listing', param: item.slug ?? null, flow: false }
+    case 'opportunity_application_received':
+    case 'opportunity_new_applicant':
+    case 'opportunity_status_updated':
+    case 'opportunity_interview_scheduled':
+    case 'opportunity_interview_assigned':
+    case 'opportunity_assessment_assigned':
+    case 'opportunity_assigned':
+    case 'opportunity_message_received':
+      return {
+        action: 'opportunity',
+        param:
+          (item.metadata.opportunity_slug as string)
+          || (item.metadata.opportunity_id as string)
+          || item.slug
+          || item.entityId
+          || null,
+        flow: false,
+      }
     case 'game_invite': case 'game_started':
       return {
         action: 'game',
@@ -201,6 +216,58 @@ function rowText(
         title: (item.metadata.title as string) || 'Game match started!',
         detail: (item.metadata.detail as string) || 'Open CAMPUS Games to enter the live tactical map.',
       }
+    case 'opportunity_application_received':
+      return {
+        title: 'Application submitted',
+        detail: (item.metadata.opportunity_title as string)
+          ? `Your application for ${item.metadata.opportunity_title as string} was received.`
+          : 'Open Opportunities to view your application status.',
+      }
+    case 'opportunity_new_applicant':
+      return {
+        title: `${lead} applied to your role`,
+        detail: (item.metadata.opportunity_title as string) || 'Review candidate application in Org Studio → Careers.',
+      }
+    case 'opportunity_status_updated': {
+      const nextSt = (item.metadata.new_status as string) || (item.metadata.status as string) || ''
+      return {
+        title: 'Application status updated',
+        detail: (item.metadata.opportunity_title as string)
+          ? `${item.metadata.opportunity_title as string}${nextSt ? ` · ${nextSt.replace('_', ' ')}` : ''}`
+          : 'Open Opportunities to check the latest update.',
+      }
+    }
+    case 'opportunity_interview_scheduled':
+      return {
+        title: 'Interview schedule updated',
+        detail: [item.metadata.opportunity_title as string, item.metadata.round_name as string]
+          .filter(Boolean)
+          .join(' · ') || 'Open Opportunities to view interview details.',
+      }
+    case 'opportunity_interview_assigned':
+      return {
+        title: 'Assigned to interview panel',
+        detail: [item.metadata.opportunity_title as string, item.metadata.round_name as string]
+          .filter(Boolean)
+          .join(' · ') || 'Open Org Studio → Careers → My Interviews.',
+      }
+    case 'opportunity_assessment_assigned':
+      return {
+        title: 'Assessment assigned',
+        detail: (item.metadata.assessment_title as string)
+          ? `${item.metadata.assessment_title as string} (${(item.metadata.opportunity_title as string) || 'Application'})`
+          : 'Open Opportunities to complete your assessment.',
+      }
+    case 'opportunity_assigned':
+      return {
+        title: 'Candidate assigned to you',
+        detail: (item.metadata.opportunity_title as string) || 'Open Org Studio → Careers → Pipeline.',
+      }
+    case 'opportunity_message_received':
+      return {
+        title: `New message from ${(item.metadata.sender_label as string) || lead}`,
+        detail: (item.metadata.opportunity_title as string) || 'Open Opportunities to reply.',
+      }
     default:
       return { title: 'Important update about your account', detail: entityTitle ?? null }
   }
@@ -227,6 +294,11 @@ function typeIcon(type: string) {
     case 'club_banned': case 'club_removed': case 'listing_removed': return <ShieldCheck size={18}/>
     case 'club_join_accepted': case 'event_registered': case 'event_updated':
     case 'event_cancelled': case 'event_promoted': return <CalendarDays size={18}/>
+    case 'opportunity_application_received': case 'opportunity_new_applicant':
+    case 'opportunity_status_updated': case 'opportunity_interview_scheduled':
+    case 'opportunity_interview_assigned': case 'opportunity_assessment_assigned':
+    case 'opportunity_assigned': case 'opportunity_message_received':
+      return <BriefcaseBusiness size={18}/>
     case 'listing_restored': return <Store size={18}/>
     case 'pulse_quiz': case 'pulse_nudge': case 'game_invite': case 'game_started': return <Gamepad2 size={18}/>
     case 'pulse_trending': case 'pulse_trending_post': return <Flame size={18}/>
@@ -253,8 +325,9 @@ type Suggestion = {
  * never notification records.
  */
 export default function NotificationCenter({
-  identity, configured, notify, collegeId, liveTick, onCountsChanged, onOpenChat, onOpenProfile, onOpenPulse, onOpenGame,
+  identity, configured, notify, collegeId, unreadCount, liveTick, onCountsChanged, onOpenChat, onOpenProfile, onOpenPulse, onOpenGame, onOpenOpportunity,
 }: Props) {
+  const userId = identity.id.trim()
   const [filter, setFilter] = useState<NotificationFilter>('all')
   const [rows, setRows] = useState<DisplayRow[]>([])
   const [loading, setLoading] = useState(true)
@@ -264,6 +337,7 @@ export default function NotificationCenter({
   const [more, setMore] = useState(false)
   const [sheetOpen, setSheetOpen] = useState(false)
   const [busyAll, setBusyAll] = useState(false)
+  const [markedAllLocally, setMarkedAllLocally] = useState(false)
   const [promptOpen, setPromptOpen] = useState(false)
   const [suggestions, setSuggestions] = useState<Suggestion[]>([])
   const [suggLoading, setSuggLoading] = useState(false)
@@ -271,117 +345,103 @@ export default function NotificationCenter({
   /** cumulative raw items for the CURRENT query — grouping stays honest
       across pages, and mark-read flips stay locked in during appends */
   const itemsRef = useRef<NotificationItem[]>([])
-  const requestId = useRef(0)
+  const requestTrackerRef = useRef<ReturnType<typeof createNotificationRequestTracker> | null>(null)
+  if (!requestTrackerRef.current) {
+    requestTrackerRef.current = createNotificationRequestTracker()
+  }
+  const notifyRef = useRef(notify)
+  notifyRef.current = notify
+  const onCountsChangedRef = useRef(onCountsChanged)
+  onCountsChangedRef.current = onCountsChanged
+  const unreadCountRef = useRef(unreadCount)
+  unreadCountRef.current = unreadCount
 
-  const decorate = useCallback((items: NotificationItem[]): DisplayRow[] => {
-    const out: DisplayRow[] = []
-    const index = new Map<string, DisplayRow>()
-    for (const item of items) {
-      const key = groupKey(item)
-      if (key && index.has(key)) {
-        const row = index.get(key)!
-        if (!row.ids.includes(item.id)) {
-          row.ids.push(item.id)
-          row.unread = row.unread || item.readAt == null
-          if (item.createdAt > row.createdAt) { row.createdAt = item.createdAt; row.head = item }
-        }
-        continue
-      }
-      const row: DisplayRow = {
-        key: item.id,
-        ids: [item.id],
-        head: item,
-        unread: item.readAt == null,
-        createdAt: item.createdAt,
-        actors: item.actor ? [item.actor] : [],
-        extraCount: 0,
-        title: '',
-        detail: null,
-        thumb: null,
-      }
-      out.push(row)
-      if (key) index.set(key, row)
-    }
-    return out.map(row => {
-      const text = rowText(row.head, row.actors, row.ids.length, row.head.title ?? null)
-      const extraCount = Math.max(0, row.ids.length - Math.max(row.actors.length, 1))
-      const thumb = (row.head.metadata.thumb as string | null) ?? null
-      return { ...row, extraCount, title: text.title, detail: text.detail, thumb }
-    })
-  }, [])
-
-  const fetchPage = useCallback((replace: boolean, offset: number) => {
+  const fetchPage = useCallback((replace: boolean, offset: number, options?: { force?: boolean }) => {
     if (!configured) { setLoading(false); return }
-    const id = ++requestId.current
-    const cacheKey = `notif:${filter}`
-    let hadCache = false
-    if (replace) {
-      const mem = clientCache.peek<NotificationItem[]>(cacheKey, identity.id)
-      if (mem?.value?.length) {
-        hadCache = true
-        itemsRef.current = mem.value
-        setRows(decorate(mem.value))
-        setEverLoaded(true)
-        setLoading(false)
-      } else {
-        setLoading(true)
+    // Wait until authenticated user identity settles; querying before auth.uid()
+    // resolves returns [] and would falsely render "Quiet so far".
+    if (!userId) {
+      if (replace) {
+        requestTrackerRef.current?.reset()
         itemsRef.current = []
-        void clientCache.get<NotificationItem[]>(cacheKey, identity.id).then(disk => {
-          if (requestId.current !== id || !disk?.value?.length) return
-          if (itemsRef.current.length === 0) {
-            itemsRef.current = disk.value
-            setRows(decorate(disk.value))
-            setEverLoaded(true)
-            setLoading(false)
-          }
-        }).catch(() => undefined)
+        setRows([])
+        setEverLoaded(false)
+        setError(null)
+        setLoading(true)
       }
+      return
+    }
+    const tracker = requestTrackerRef.current!
+    const requestKey = `${userId}:${filter}:${replace ? 'replace' : `offset:${offset}`}`
+    const id = tracker.begin(requestKey, options?.force)
+    if (id === null) return
+
+    if (replace) {
+      if (itemsRef.current.length === 0) setLoading(true)
     } else {
       setLoadingMore(true)
     }
     setError(null)
-    db.fetchNotifications(filter, PAGE_SIZE, offset)
-      .then(fetched => {
-        if (requestId.current !== id) return
-        const seen = new Set(itemsRef.current.map(item => item.id))
-        const keep = replace ? [] : [...itemsRef.current]
-        for (const item of fetched) {
-          if (!seen.has(item.id)) { seen.add(item.id); keep.push(item) }
-        }
+    const primaryRead = db.fetchNotifications(filter, PAGE_SIZE, offset)
+    const unreadCompanion = filter === 'all' && replace
+      ? db.fetchNotifications('unread', PAGE_SIZE, 0).catch(() => null)
+      : Promise.resolve(null as NotificationItem[] | null)
+
+    Promise.all([primaryRead, unreadCompanion])
+      .then(([fetched, unreadExtras]) => {
+        if (!tracker.isCurrent(id)) return
+        const combined = unreadExtras && unreadExtras.length > 0
+          ? mergeNotificationLists(fetched, unreadExtras)
+          : fetched
+        const keep = replace
+          ? mergeNotificationLists(combined, [])
+          : mergeNotificationLists(itemsRef.current, combined)
+        const decorated = decorateNotificationRowList(keep, groupKey, rowText)
         itemsRef.current = keep
-        setRows(decorate(keep))
+        setRows(decorated)
         setEverLoaded(true)
         setMore(fetched.length === PAGE_SIZE)
         if (replace) {
-          void clientCache.set(cacheKey, fetched, identity.id).catch(() => undefined)
+          setMarkedAllLocally(false)
+          if (filter === 'unread') {
+            if (shouldSyncUnreadCountFromServer(filter, fetched.length, PAGE_SIZE, unreadCountRef.current)) {
+              onCountsChangedRef.current()
+            }
+          } else if (filter === 'all' && unreadExtras !== null) {
+            if (shouldSyncUnreadCountFromServer(filter, unreadExtras.length, PAGE_SIZE, unreadCountRef.current)) {
+              onCountsChangedRef.current()
+            }
+          }
         }
       })
       .catch(err => {
-        if (requestId.current !== id) return
-        if (!hadCache && itemsRef.current.length === 0) {
-          setError(err instanceof Error ? err.message : 'Could not load notifications.')
-          if (replace) { setRows([]); itemsRef.current = [] }
+        if (!tracker.isCurrent(id)) return
+        const message = err instanceof Error ? err.message : 'Could not load notifications.'
+        if (replace) {
+          setError(message)
+          setRows([])
+          itemsRef.current = []
+        } else {
+          notifyRef.current(message)
         }
       })
       .finally(() => {
-        if (requestId.current === id) { setLoading(false); setLoadingMore(false) }
+        tracker.finish(id, requestKey)
+        if (tracker.isCurrent(id)) { setLoading(false); setLoadingMore(false) }
       })
-  }, [filter, configured, decorate, identity.id])
+  }, [filter, configured, userId])
 
   useEffect(() => {
-    const cached = clientCache.peek<NotificationItem[]>(`notif:${filter}`, identity.id)
-    if (!cached?.value?.length) {
-      setRows([]); setEverLoaded(false); setMore(false); itemsRef.current = []
-    }
-    fetchPage(true, 0)
-  }, [filter, configured, identity.id, fetchPage])
+    setRows([]); setEverLoaded(false); setMore(false); itemsRef.current = []
+    void fetchPage(true, 0)
+  }, [fetchPage])
 
   /** live activity while the center is open: silent re-read of page one */
   const lastTick = useRef(liveTick)
   useEffect(() => {
     if (liveTick !== lastTick.current) {
       lastTick.current = liveTick
-      fetchPage(true, 0)
+      void fetchPage(true, 0, { force: true })
     }
   }, [liveTick, fetchPage])
 
@@ -394,7 +454,7 @@ export default function NotificationCenter({
 
   const applyRead = (ids: string[]) => {
     setRows(current => current.map(row => (
-      ids.some(id => row.ids.includes(id)) ? { ...row, unread: false } : row
+      ids.some(id => row.ids.includes(id)) ? { ...row, unread: false, unreadCount: 0 } : row
     )))
     void db.markNotificationsRead(ids).then(() => onCountsChanged())
       .catch(err => notify(err instanceof Error ? err.message : 'Could not sync read state.'))
@@ -410,6 +470,10 @@ export default function NotificationCenter({
       case 'chat': onOpenChat(destination.param); break
       case 'community': window.location.hash = `#c/${destination.param}`; break
       case 'event': window.location.hash = `#e/${destination.param}`; break
+      case 'opportunity':
+        if (onOpenOpportunity) onOpenOpportunity(destination.param)
+        else window.location.hash = `#o/${destination.param}`
+        break
       case 'listing': window.location.hash = `#m/${destination.param}`; break
       case 'pulse': onOpenPulse(); break
       case 'game':
@@ -430,7 +494,8 @@ export default function NotificationCenter({
     setBusyAll(true)
     try {
       await db.markAllNotificationsRead(filter)
-      setRows(current => current.map(row => ({ ...row, unread: false })))
+      if (filter === 'all' || filter === 'unread') setMarkedAllLocally(true)
+      setRows(current => current.map(row => ({ ...row, unread: false, unreadCount: 0 })))
       onCountsChanged()
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Could not mark everything read.')
@@ -441,9 +506,9 @@ export default function NotificationCenter({
 
   /** follow suggestions: real profiles, real reasons, nothing persisted */
   const loadSuggestions = useCallback(() => {
-    if (!configured || !identity.id) return
+    if (!configured || !userId) { setSuggestions([]); return }
     setSuggLoading(true)
-    db.fetchFollowSuggestions(identity.id, collegeId ?? null, 5)
+    db.fetchFollowSuggestions(userId, collegeId ?? null, 5)
       .then(async base => {
         if (base.length === 0) { setSuggestions([]); return
         }
@@ -452,7 +517,7 @@ export default function NotificationCenter({
         if (!client) { setSuggestions([]); return
         }
         const [following, relations, candidateFollowers] = await Promise.all([
-          client.from('follows').select('followed_id').eq('follower_id', identity.id).in('followed_id', ids),
+          client.from('follows').select('followed_id').eq('follower_id', userId).in('followed_id', ids),
           Promise.all(ids.map(id => fetchRelation(id).catch(() => null))),
           client.from('follows').select('follower_id, followed_id').in('followed_id', ids),
         ])
@@ -482,15 +547,16 @@ export default function NotificationCenter({
       })
       .catch(() => setSuggestions([]))
       .finally(() => setSuggLoading(false))
-  }, [configured, identity])
+  }, [configured, userId, collegeId])
 
   useEffect(() => { loadSuggestions() }, [loadSuggestions])
 
   const followSuggestion = (person: Suggestion) => {
+    if (!userId) return
     const target = !person.isFollowing
     setSuggestions(current => current.map(s => s.id === person.id ? { ...s, isFollowing: target, busy: true } : s))
     const run = target
-      ? db.followUser(identity.id, person.id)
+      ? db.followUser(userId, person.id)
       : db.unfollowUser(person.id)
     void run
       .catch(err => {
@@ -509,7 +575,7 @@ export default function NotificationCenter({
     )
   }
 
-  const unreadShown = rows.filter(row => row.unread).length
+  const unreadShown = computeNotificationUnreadChipCount(rows, filter, unreadCount, markedAllLocally)
   const nothingMatched = !loading && !error && rows.length === 0
 
   return (
@@ -517,7 +583,7 @@ export default function NotificationCenter({
       <header className="nc-head" data-no-page-swipe="true">
         <div className="nc-head-title">
           <h1 className="page-title">Notifications</h1>
-          <span className="nc-unread-chip" data-on={rows.some(row => row.unread)}>
+          <span className="nc-unread-chip" data-on={unreadShown > 0}>
             {unreadShown > 0 ? `${unreadShown} new` : 'All caught up'}
           </span>
         </div>
@@ -577,7 +643,7 @@ export default function NotificationCenter({
           <Bell size={28}/>
           <b>Could not load notifications</b>
           <span>{error}</span>
-          <button className="secondary-button" onClick={() => fetchPage(true, 0)}>Try again</button>
+          <button className="secondary-button" onClick={() => fetchPage(true, 0, { force: true })}>Try again</button>
         </div>
       )}
 
@@ -613,7 +679,7 @@ export default function NotificationCenter({
                     {row.detail && <span className="nc-row-detail">{row.detail}</span>}
                     <span className="nc-row-meta">{relativeTime(row.createdAt)}</span>
                   </span>
-                  {row.thumb && <img className="nc-row-thumb" src={row.thumb} alt="" loading="lazy"/>}
+                  {row.thumb && <SignedImage className="nc-row-thumb" src={row.thumb} alt=""/>}
                   <span className={`nc-dot ${row.unread ? 'on' : ''}`}/>
                 </button>
               </li>

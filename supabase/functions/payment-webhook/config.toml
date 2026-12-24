@@ -1,0 +1,3 @@
+# Razorpay webhooks authenticate via raw-body HMAC-SHA256 signature
+# (`x-razorpay-signature`) verified inside handler.ts — never via Supabase JWT.
+verify_jwt = false

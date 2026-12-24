@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { popSubviewEntry } from '../lib/navHistory'
 import {
-  CalendarDays, ChevronLeft, ChevronRight, Clock3, Globe2, List as ListIcon,
+  BadgeCheck, CalendarDays, ChevronLeft, ChevronRight, Clock3, Globe2, List as ListIcon,
   Loader2, MapPin, RefreshCw, Search, SlidersHorizontal, Sparkles, Ticket, Users, Video, X, Building2,
   Bookmark, BookmarkCheck, Plus, VideoIcon,
 } from 'lucide-react'
@@ -12,6 +12,7 @@ import { friendlyMessage } from '../lib/db'
 import { useSignedMediaUrl } from '../lib/signedMedia'
 import EventDetail from './EventDetail'
 import CreateEventWizard from './CreateEventWizard'
+import { MyTicketsView } from './EventTicketsPanel'
 
 type Identity = { id: string; name: string; username: string; initials: string }
 
@@ -29,7 +30,7 @@ type Props = {
 
 const EVENT_TABS = [
   'Discover', 'For You', 'My College', 'Following', 'Upcoming',
-  'Past', 'Registered', 'Saved', 'My Events',
+  'Past', 'Registered', 'My Tickets', 'Saved', 'My Events',
 ] as const
 type EventTab = typeof EVENT_TABS[number]
 
@@ -41,6 +42,7 @@ const MODE_BY_TAB: Record<EventTab, ev.EventMode> = {
   Upcoming: 'upcoming',
   Past: 'past',
   Registered: 'registered',
+  'My Tickets': 'registered',
   Saved: 'saved',
   'My Events': 'organized',
 }
@@ -91,6 +93,7 @@ export default function Events({
   const [category, setCategory] = useState('All')
   const [format, setFormat] = useState<'any' | ev.EventFormat>('any')
   const [scope, setScope] = useState<'any' | 'global' | 'college' | 'community' | 'group' | 'campus'>('any')
+  const [source, setSource] = useState<'any' | ev.EventSource>('any')
   const [sort, setSort] = useState<ev.EventSort>('recommended')
   const [month, setMonth] = useState(() => ym(new Date()))
   const [rows, setRows] = useState<ev.EventSummary[]>([])
@@ -113,9 +116,10 @@ export default function Events({
     let count = 0
     if (category !== 'All') count += 1
     if (format !== 'any') count += 1
+    if (source !== 'any') count += 1
     if (tab === 'Discover' && scope !== 'any') count += 1
     return count
-  }, [category, format, scope, tab])
+  }, [category, format, scope, source, tab])
 
   useEffect(() => {
     if (debounceRef.current) window.clearTimeout(debounceRef.current)
@@ -135,13 +139,17 @@ export default function Events({
     category: category === 'All' ? '' : category,
     format,
     scope: tab === 'Discover' ? scope : 'any',
+    source,
     sort: tab === 'Past' ? 'recommended' : sort,
     limit: listLimit,
     offset: activePage * listLimit,
-  }), [tab, debouncedQuery, category, format, scope, sort])
+  }), [tab, debouncedQuery, category, format, scope, source, sort])
 
   const load = useCallback(async (activePage: number, mode: 'replace' | 'append') => {
-    if (!configured) return
+    if (!configured || tab === 'My Tickets') {
+      setLoading(false)
+      return
+    }
     if (mode === 'replace') setLoading(true)
     setMore(false)
     setError(null)
@@ -191,6 +199,7 @@ export default function Events({
         query: debouncedQuery,
         category: category === 'All' ? '' : category,
         format,
+        source,
         month,
         sort: 'soonest',
         limit: 60,
@@ -202,7 +211,7 @@ export default function Events({
     } finally {
       setCalLoading(false)
     }
-  }, [configured, view, tab, debouncedQuery, category, format, month])
+  }, [configured, view, tab, debouncedQuery, category, format, source, month])
 
   useEffect(() => {
     void loadCalendar()
@@ -390,6 +399,22 @@ export default function Events({
           <SlidersHorizontal size={14}/> Filters
           {activeFilters > 0 && <i>{activeFilters}</i>}
         </button>
+        {([
+          ['any', 'All'],
+          ['organization', 'Official'],
+          ['club', 'Clubs'],
+          ['student', 'Student'],
+        ] as const).map(([key, label]) => (
+          <button
+            key={key}
+            type="button"
+            className={`community-chip${source === key ? ' on' : ''}`}
+            aria-pressed={source === key}
+            onClick={() => { setSource(key); setPage(0) }}
+          >
+            {label}
+          </button>
+        ))}
       </div>
 
       <div className="community-category-row" data-no-page-swipe="true">
@@ -423,6 +448,15 @@ export default function Events({
             </select>
           </label>
           <label>
+            <span>Organizer</span>
+            <select value={source} onChange={event => { setSource(event.target.value as 'any' | ev.EventSource); setPage(0) }}>
+              <option value="any">All sources</option>
+              <option value="organization">Official orgs</option>
+              <option value="club">Clubs</option>
+              <option value="student">Student events</option>
+            </select>
+          </label>
+          <label>
             <span>Sort</span>
             <select value={sort} onChange={event => setSort(event.target.value as ev.EventSort)}>
               <option value="recommended">Recommended</option>
@@ -440,7 +474,14 @@ export default function Events({
         </div>
       )}
 
-      {view === 'calendar' ? (
+      {tab === 'My Tickets' ? (
+        <MyTicketsView
+          signedIn={Boolean(identity?.id)}
+          onRequireAuth={() => requireAuth('Sign in to view your event tickets.', 'Events')}
+          onOpenEvent={openEvent}
+          notify={notify}
+        />
+      ) : view === 'calendar' ? (
         <EventCalendar
           month={month}
           onMonthChange={setMonth}
@@ -544,15 +585,18 @@ export default function Events({
           category={category}
           format={format}
           scope={scope}
+          source={source}
           sort={sort}
           setCategory={item => { setCategory(item); setPage(0) }}
           setFormat={setFormat}
           setScope={setScope}
+          setSource={value => { setSource(value); setPage(0) }}
           setSort={setSort}
           onReset={() => {
             setCategory('All')
             setFormat('any')
             setScope('any')
+            setSource('any')
             setSort('recommended')
             setPage(0)
           }}
@@ -574,17 +618,19 @@ export default function Events({
  * on every tab; scope is a Discover dimension, so it reads disabled elsewhere.
  */
 function EventFilterSheet({
-  tab, category, format, scope, sort,
-  setCategory, setFormat, setScope, setSort, onReset, onClose,
+  tab, category, format, scope, source, sort,
+  setCategory, setFormat, setScope, setSource, setSort, onReset, onClose,
 }: {
   tab: EventTab
   category: string
   format: 'any' | ev.EventFormat
   scope: 'any' | 'global' | 'college' | 'community' | 'group' | 'campus'
+  source: 'any' | ev.EventSource
   sort: ev.EventSort
   setCategory: (item: string) => void
   setFormat: (value: 'any' | ev.EventFormat) => void
   setScope: (value: 'any' | 'global' | 'college' | 'community' | 'group' | 'campus') => void
+  setSource: (value: 'any' | ev.EventSource) => void
   setSort: (value: ev.EventSort) => void
   onReset: () => void
   onClose: () => void
@@ -666,6 +712,15 @@ function EventFilterSheet({
                 <option value="community">Community</option>
                 <option value="group">Institution group</option>
                 <option value="campus">Shared campus</option>
+              </select>
+            </label>
+            <label>
+              <span>Organizer</span>
+              <select value={source} onChange={event => setSource(event.target.value as 'any' | ev.EventSource)}>
+                <option value="any">All sources</option>
+                <option value="organization">Official orgs</option>
+                <option value="club">Clubs</option>
+                <option value="student">Student events</option>
               </select>
             </label>
           </div>
@@ -820,9 +875,18 @@ function FeaturedCard({ row, onOpen }: { row: ev.EventSummary; onOpen: () => voi
           {row.format === 'hybrid' && <> · <VideoIcon size={12}/> + online</>}
         </span>
         <span className="featured-meta">
-          {row.club_name && <><Users size={12}/>{row.club_name}</>}
-          {!row.club_name && row.college_short_name && <><Building2 size={12}/>{row.college_short_name}</>}
-          {!row.club_name && !row.college_short_name && <><Globe2 size={12}/> Global</>}
+          {row.event_source === 'organization' && row.organization_name ? (
+            <>
+              <BadgeCheck size={12} style={{ color: 'var(--brand)' }}/>
+              {row.organization_name}
+            </>
+          ) : (
+            <>
+              {row.club_name && <><Users size={12}/>{row.club_name}</>}
+              {!row.club_name && row.college_short_name && <><Building2 size={12}/>{row.college_short_name}</>}
+              {!row.club_name && !row.college_short_name && <><Globe2 size={12}/> Global</>}
+            </>
+          )}
           {' · '}
           {registrationState(row).label}
         </span>
@@ -865,6 +929,12 @@ function EventCard({
         <div className="event-chips">
           <span className="chip">{row.category}</span>
           <span className={`chip state-${state.key}`}>{state.label}</span>
+          {row.event_source === 'organization' && row.organization_verification_status === 'verified' && (
+            <span className="chip" title="Verified Official Organization">
+              <BadgeCheck size={12} style={{ marginRight: 3, verticalAlign: '-1px', color: 'var(--brand)' }}/>
+              Official
+            </span>
+          )}
           {row.format !== 'offline' && <span className="chip">{row.format === 'online' ? 'Online' : 'Hybrid'}</span>}
         </div>
         <button className="event-card-title" onClick={onOpen}>{row.title}</button>
@@ -879,12 +949,32 @@ function EventCard({
           {row.format === 'offline' ? 'In person' : row.format === 'online' ? 'Online' : 'Hybrid'}
         </p>
         <p className="event-card-meta organizer-line">
-          {row.club_name
-            ? <><Users size={13}/> {row.club_name}</>
-            : row.college_short_name
-              ? <><Building2 size={13}/> {row.college_short_name}</>
-              : <><Globe2 size={13}/> Global</>}
-          {row.organizer_name && <span className="organizer-name"> · by {row.organizer_name}</span>}
+          {row.event_source === 'organization' && row.organization_name ? (
+            <>
+              {row.organization_logo_url ? (
+                <img
+                  src={row.organization_logo_url}
+                  alt=""
+                  style={{ width: 15, height: 15, borderRadius: 4, objectFit: 'cover' }}
+                />
+              ) : (
+                <Building2 size={13}/>
+              )}
+              <span>{row.organization_name}</span>
+              {row.organization_verification_status === 'verified' && (
+                <BadgeCheck size={13} style={{ color: 'var(--brand)' }} aria-label="Verified organization"/>
+              )}
+            </>
+          ) : row.club_name ? (
+            <><Users size={13}/> {row.club_name}</>
+          ) : row.college_short_name ? (
+            <><Building2 size={13}/> {row.college_short_name}</>
+          ) : (
+            <><Globe2 size={13}/> Global</>
+          )}
+          {row.organizer_name && row.event_source !== 'organization' && (
+            <span className="organizer-name"> · by {row.organizer_name}</span>
+          )}
         </p>
         <div className="event-card-actions">
           <button className="secondary-button" onClick={onOpen}>

@@ -37,6 +37,8 @@ import { parseImpHashLaunch, readPendingImpLaunch, savePendingImpLaunch } from '
 import type { ImpLaunchIntent } from './features/imposter/types'
 import { CallProvider } from './features/calling/CallContext'
 import * as db from './lib/db'
+import * as orgsApi from './lib/organizations'
+import { WorkspaceSwitcher } from './components/organizations/WorkspaceSwitcher'
 import { uploadPostMedia, type StorageProvider } from './services/mediaUploadService'
 import WelcomeScreen from './components/WelcomeScreen'
 import AvatarImage from './components/AvatarImage'
@@ -95,10 +97,12 @@ import { attachSheetDismiss } from './lib/sheetDismiss'
 const StaffConsole = lazyWithRetry(() => import('./components/StaffConsole').then(m => ({ default: m.StaffConsole })))
 const AdsAdmin = lazyWithRetry(() => import('./components/AdsAdmin').then(m => ({ default: m.AdsAdmin })))
 const BrandStudio = lazyWithRetry(() => import('./components/ads/BrandStudio'))
+const OrgStudio = lazyWithRetry(() => import('./components/organizations/OrgStudio'))
 const BrandLandingModal = lazyWithRetry(() => import('./components/ads/BrandLandingModal'))
 const OnboardingWizard = lazyWithRetry(() => import('./components/OnboardingWizard'))
 const Communities = lazyWithRetry(() => import('./components/Communities'))
 const Events = lazyWithRetry(() => import('./components/Events'))
+const Opportunities = lazyWithRetry(() => import('./components/Opportunities'))
 const Marketplace = lazyWithRetry(() => import('./components/Marketplace'))
 const ReelsFeed = lazyWithRetry(() => import('./components/ReelsFeed'))
 const Chats = lazyWithRetry(() => import('./components/Chats'))
@@ -158,7 +162,7 @@ const navItems = [
   { label:'Home', icon:Home }, { label:'Discover', icon:Compass }, { label:'Campus Pulse', icon:Sparkles },
   { label:'Campus Games', icon:Gamepad2 }, { label:'Communities', icon:Users }, { label:'Events', icon:CalendarDays }, { label:'Leaderboard', icon:Trophy },
   { label:'Opportunities', icon:BriefcaseBusiness }, { label:'Marketplace', icon:CircleDollarSign },
-  { label:'Clubs', icon:BookOpen }, { label:'Chats', icon:MessageCircle }, { label:'Notifications', icon:Bell },
+  { label:'Chats', icon:MessageCircle }, { label:'Notifications', icon:Bell },
   { label:'Bookmarks', icon:Bookmark }, { label:'Search', icon:Search }, { label:'My College', icon:Building2 },
   { label:'Safety Centre', icon:Shield },
 ]
@@ -246,7 +250,7 @@ function useMediaQuery(query: string): boolean {
 
 /** The four primary pages reachable by horizontal swipe on mobile. */
 const swipePageOrder = ['Home', 'Discover', 'Chats', 'Profile']
-const scaffoldNav = allNav.filter(label => !['Home', 'Discover', 'Search', 'Safety Centre', 'Communities', 'Events', 'Marketplace'].includes(label))
+const scaffoldNav = allNav.filter(label => !['Home', 'Discover', 'Search', 'Safety Centre', 'Communities', 'Events', 'Opportunities', 'Marketplace'].includes(label))
 
 /* Regions where a horizontal touch gesture belongs to a local component and
  * must never page-flip the shell. Two kinds live here:
@@ -305,6 +309,7 @@ let handledDeepLinkId: string | null = null
 /** module guard: a community #c/<slug> link is resolved once per session */
 let handledCommunitySlug: string | null = null
 let handledEventSlug: string | null = null
+let handledOpportunityKey: string | null = null
 let handledListingSlug: string | null = null
 let handledChatId: string | null = null
 let handledUsername: string | null = null
@@ -526,6 +531,7 @@ function CAMPUSApp() {
   )
   const [openCommunityId, setOpenCommunityId] = useState<string | null>(null)
   const [openEventSlug, setOpenEventSlug] = useState<string | null>(null)
+  const [openOpportunityKey, setOpenOpportunityKey] = useState<string | null>(null)
   const [openListingSlug, setOpenListingSlug] = useState<string | null>(null)
   const [pendingGameCode, setPendingGameCode] = useState<string | null>(null)
   const [pendingTdLaunch, setPendingTdLaunch] = useState<TdLaunchIntent | null>(() => readPendingTdLaunch())
@@ -570,6 +576,8 @@ function CAMPUSApp() {
   openCommunityIdRef.current = openCommunityId
   const openEventSlugRef = useRef<string | null>(null)
   openEventSlugRef.current = openEventSlug
+  const openOpportunityKeyRef = useRef<string | null>(null)
+  openOpportunityKeyRef.current = openOpportunityKey
   const openListingSlugRef = useRef<string | null>(null)
   openListingSlugRef.current = openListingSlug
   const confessionsOpenRef = useRef(false)
@@ -640,13 +648,14 @@ function CAMPUSApp() {
     if (openCommunityId) view.community = openCommunityId
     if (communityTab) view.ctab = communityTab
     if (openEventSlug) view.event = openEventSlug
+    if (openOpportunityKey) view.opportunity = openOpportunityKey
     if (openListingSlug) view.listing = openListingSlug
     if (confessionsOpen && activeNav === 'Home') view.conf = true
     if (activeNav === 'Search' && searchQuery.trim()) view.q = searchQuery.trim()
     if (dmThread && isMobileViewport()) view.dm = { id: dmThread.id }
     if (activeNav === 'Profile' && viewingProfileId) view.pid = viewingProfileId
     return view
-  }, [activeNav, openCommunityId, communityTab, openEventSlug, openListingSlug, dmThread, confessionsOpen, searchQuery, viewingProfileId])
+  }, [activeNav, openCommunityId, communityTab, openEventSlug, openOpportunityKey, openListingSlug, dmThread, confessionsOpen, searchQuery, viewingProfileId])
   const currentViewJson = JSON.stringify(currentView)
 
   /** skip the pusher exactly once after a popstate restore applied a view */
@@ -667,11 +676,13 @@ function CAMPUSApp() {
       setActiveNav(view.nav)
       if (view.nav !== 'Communities') setOpenCommunityId(null)
       if (view.nav !== 'Events') setOpenEventSlug(null)
+      if (view.nav !== 'Opportunities') setOpenOpportunityKey(null)
       if (view.nav !== 'Marketplace') setOpenListingSlug(null)
     }
     setOpenCommunityId(view.community ?? null)
     setCommunityTab(view.ctab ?? null)
     setOpenEventSlug(view.event ?? null)
+    setOpenOpportunityKey(view.opportunity ?? null)
     setOpenListingSlug(view.listing ?? null)
     setViewingProfileId(view.nav === 'Profile' ? (view.pid ?? null) : null)
     // the Search pane's query is part of the snapshot: leaving the results and
@@ -746,11 +757,15 @@ function CAMPUSApp() {
     setPushPrompt(null)
   })
 
-  const flash = (message: string) => {
+  const flash = useCallback((message: string) => {
     setNotice(message)
     if (noticeTimer.current) window.clearTimeout(noticeTimer.current)
     noticeTimer.current = window.setTimeout(() => setNotice(''), 3200)
-  }
+  }, [])
+
+  const handleNotificationCountsChanged = useCallback(() => {
+    setBellRefetch(n => n + 1)
+  }, [])
 
   /* native shell: hardware back → the navHistory stack, campus:// links →
      the same hash routes the web resolves (no-op in browsers) */
@@ -764,6 +779,7 @@ function CAMPUSApp() {
           setOpenCommunityId(null); setCommunityTab(null); return true
         }
         if (openEventSlugRef.current) { setOpenEventSlug(null); return true }
+        if (openOpportunityKeyRef.current) { setOpenOpportunityKey(null); return true }
         if (openListingSlugRef.current) { setOpenListingSlug(null); return true }
         if (confessionsOpenRef.current) { setConfessionsOpen(false); return true }
         if (activeNavRef.current !== 'Home') { navigateRef.current('Home'); return true }
@@ -1168,6 +1184,7 @@ function CAMPUSApp() {
       handledDeepLinkId = null
       handledCommunitySlug = null
       handledEventSlug = null
+      handledOpportunityKey = null
       handledListingSlug = null
       handledChatId = null
       handledUsername = null
@@ -1281,20 +1298,86 @@ function CAMPUSApp() {
      truth — realtime events never mint anything), and the same ritual
      re-syncs other tabs and recovery from reconnects. */
   const [unreadNotifs, setUnreadNotifs] = useState(0)
+  const [unreadNotifsLoaded, setUnreadNotifsLoaded] = useState(false)
   const [notifTick, setNotifTick] = useState(0)
   const [bellRefetch, setBellRefetch] = useState(0)
+  const [myOrgs, setMyOrgs] = useState<orgsApi.Organization[]>(() => orgsApi.peekMyOrganizations() ?? [])
+  const [myOrgInvites, setMyOrgInvites] = useState<orgsApi.MyOrgInvite[]>(() => orgsApi.peekMyOrgInvites() ?? [])
+  const [orgsLoading, setOrgsLoading] = useState(false)
+  const [orgsError, setOrgsError] = useState<string | null>(null)
+  const [activeWorkspace, setActiveWorkspace] = useState<orgsApi.ActiveWorkspace>(() =>
+    orgsApi.readActiveWorkspace(),
+  )
+  const [orgCreateIntent, setOrgCreateIntent] = useState<'root' | null>(null)
+
+  const refreshOrganizations = useCallback(async (force = false) => {
+    if (status !== 'member' || !user?.id || !configured) {
+      setMyOrgs([])
+      setMyOrgInvites([])
+      setOrgsError(null)
+      setActiveWorkspace({ kind: 'student' })
+      return
+    }
+    setOrgsLoading(true)
+    setOrgsError(null)
+    try {
+      const [rows, invRows] = await Promise.all([
+        orgsApi.fetchMyOrganizations(force),
+        orgsApi.fetchMyOrgInvites(force),
+      ])
+      setMyOrgs(rows)
+      setMyOrgInvites(invRows)
+      setActiveWorkspace(prev => {
+        const stored = orgsApi.readActiveWorkspace(user.id)
+        const candidate = prev.kind === 'org' ? prev : stored
+        const resolved = orgsApi.resolveActiveWorkspace(candidate, rows)
+        if (resolved.kind !== stored.kind || (resolved.kind === 'org' && stored.kind === 'org' && resolved.orgId !== stored.orgId)) {
+          orgsApi.writeActiveWorkspace(resolved, user.id)
+        }
+        return resolved
+      })
+    } catch (err) {
+      setOrgsError(err instanceof Error ? err.message : 'Could not load organizations.')
+    } finally {
+      setOrgsLoading(false)
+    }
+  }, [status, user?.id, configured])
+
   useEffect(() => {
-    if (status !== 'member' || !user?.id || !configured) { setUnreadNotifs(0); return }
+    if (status !== 'member' || !user?.id || !configured) {
+      setMyOrgs([])
+      setMyOrgInvites([])
+      setActiveWorkspace({ kind: 'student' })
+      return
+    }
+    setActiveWorkspace(orgsApi.readActiveWorkspace(user.id))
+    void refreshOrganizations(false)
+  }, [status, user?.id, configured, refreshOrganizations])
+
+  const handleSelectWorkspace = useCallback((next: orgsApi.ActiveWorkspace) => {
+    const resolved = next.kind === 'org' ? orgsApi.resolveActiveWorkspace(next, myOrgs) : next
+    setActiveWorkspace(resolved)
+    orgsApi.writeActiveWorkspace(resolved, user?.id)
+    if (resolved.kind === 'org') {
+      const chosen = myOrgs.find(o => o.id === resolved.orgId)
+      if (chosen) flash(`Switched workspace to ${chosen.name}.`)
+    } else {
+      flash('Switched to personal Student workspace.')
+    }
+  }, [myOrgs, user?.id, flash])
+  useEffect(() => {
+    if (status !== 'member' || !user?.id || !configured) { setUnreadNotifs(0); setUnreadNotifsLoaded(false); return }
     let alive = true
     const load = () => db.fetchUnreadNotificationCount()
-      .then(n => { if (alive) setUnreadNotifs(n) })
+      .then(n => { if (alive) { setUnreadNotifs(n); setUnreadNotifsLoaded(true) } })
       .catch(() => { /* badge stays at its last honest value */ })
     load()
     const timer = window.setInterval(load, 30000)
     const onFocus = () => load()
     window.addEventListener('focus', onFocus)
     let settleTimer: number | null = null
-    const unsubscribe = db.subscribeNotifications(user.id, () => {
+    const unsubscribe = db.subscribeNotifications(user.id, event => {
+      if (event === 'subscribed') return
       setNotifTick(tick => tick + 1)
       // small settle delay keeps the re-read consistent with the write
       if (settleTimer) window.clearTimeout(settleTimer)
@@ -1313,7 +1396,7 @@ function CAMPUSApp() {
     if (bellRefetch === 0) return
     if (status !== 'member' || !user?.id || !configured) return
     void db.fetchUnreadNotificationCount()
-      .then(n => setUnreadNotifs(n))
+      .then(n => { setUnreadNotifs(n); setUnreadNotifsLoaded(true) })
       .catch(() => { /* keep the last honest value */ })
   }, [bellRefetch, status, user?.id, configured])
 
@@ -2014,6 +2097,19 @@ function CAMPUSApp() {
         navHistory.preserveCurrentEntry()
         return
       }
+      // opportunity share links: #o/<slugOrId> — detail resolves visibility safely
+      const oppMatch = /#o\/([a-z0-9-]+)$/i.exec(window.location.hash)
+      if (oppMatch) {
+        const oppKey = oppMatch[1].toLowerCase()
+        if (handledOpportunityKey === oppKey) return
+        handledOpportunityKey = oppKey
+        markWelcomeSeen()
+        setExplored(true)
+        setActiveNav('Opportunities')
+        setOpenOpportunityKey(oppKey)
+        navHistory.preserveCurrentEntry()
+        return
+      }
       // listing share links: #m/<slug> — the detail page resolves visibility
       // itself and shows an honest "not available" for hidden/sold/removed listings
       const listingMatch = /#m\/([a-z0-9-]+)$/i.exec(window.location.hash)
@@ -2087,6 +2183,7 @@ function CAMPUSApp() {
       handledDeepLinkId = null
       handledCommunitySlug = null
       handledEventSlug = null
+      handledOpportunityKey = null
       handledListingSlug = null
       handledChatId = null
       handledUsername = null
@@ -2559,7 +2656,8 @@ function CAMPUSApp() {
    * nav visibly slide. Restoring the previous depth keeps switching calm. */
   const pageScrollMemory = useRef<Record<string, number>>({})
 
-  const navigate = (label: string, options?: { keepProfileId?: boolean }) => {
+  const navigate = (rawLabel: string, options?: { keepProfileId?: boolean }) => {
+    const label = rawLabel === 'Clubs' ? 'Communities' : rawLabel
     setMobileMenu(false)
     if (restrictedNav.includes(label) && status !== 'member') {
       setPendingNav(label)
@@ -2581,6 +2679,7 @@ function CAMPUSApp() {
     }
     if (label !== 'Communities') { setOpenCommunityId(null); setCommunityTab(null) }
     if (label !== 'Events') setOpenEventSlug(null)
+    if (label !== 'Opportunities') setOpenOpportunityKey(null)
     if (label !== 'Marketplace') setOpenListingSlug(null)
     // the Confessions page lives inside Home only; a second Home press from
     // inside it returns to the feed
@@ -2856,6 +2955,7 @@ function CAMPUSApp() {
       && !confessionsOpenRef.current
       && !openCommunityIdRef.current
       && !openEventSlugRef.current
+      && !openOpportunityKeyRef.current
       && !openListingSlugRef.current
       && swipePageOrder.includes(activeNavRef.current)
     )
@@ -3743,7 +3843,7 @@ function CAMPUSApp() {
 
   /* detail screens own page-level sticky bars and search keeps the header in
      reach — Confessions slides bars away on scroll just like the Home Feed */
-  const chromePersistent = Boolean(dmThread || searchOpen || openCommunityId || openEventSlug || openListingSlug || (activeNav === 'Chats' && chatsChromeLocked))
+  const chromePersistent = Boolean(dmThread || searchOpen || openCommunityId || openEventSlug || openOpportunityKey || openListingSlug || (activeNav === 'Chats' && chatsChromeLocked))
   const communityChatImmersive = Boolean(activeNav === 'Communities' && openCommunityId && communityTab === 'Chat')
 
   /* One search surface, mounted once. Desktop puts it in the header's search
@@ -3830,6 +3930,28 @@ function CAMPUSApp() {
           <div className="sidebar-campus-info"><b>{myInstitutionShort || (isStaff ? 'CAMPUS HQ' : 'No college yet')}</b><small>{myInstitutionName || (isStaff ? 'Platform team — all colleges' : 'Pick your institute to unlock your campus')}</small></div>
           <button onClick={() => navigate('My College')}>Open My College <ArrowLeft size={13}/></button>
         </div>
+        {status === 'member' && (
+          <WorkspaceSwitcher
+            studentName={identity.name}
+            studentSubtitle={identity.college || 'Personal campus account'}
+            studentAvatarUrl={profile?.avatar_url ?? null}
+            organizations={myOrgs}
+            activeWorkspace={activeWorkspace}
+            loading={orgsLoading}
+            error={orgsError}
+            pendingInvitesCount={myOrgInvites.length}
+            onSelectWorkspace={handleSelectWorkspace}
+            onOpenStudio={() => {
+              setOrgCreateIntent(null)
+              navigate('Org Studio')
+            }}
+            onOpenCreate={() => {
+              setOrgCreateIntent('root')
+              navigate('Org Studio')
+            }}
+            onRetry={() => void refreshOrganizations(true)}
+          />
+        )}
         <nav className="primary-nav" ref={glideNavRef}>
           {navItems.map(({label, icon: Icon}) => (
             <button key={label} className={`nav-item ${activeNav === label ? 'active' : ''} ${label === 'My College' ? 'nav-labelled' : ''} ${navOnMainUi.includes(label) ? 'nav-on-main-ui' : ''}`} onClick={() => navigate(label)} title={label}>
@@ -3838,6 +3960,9 @@ function CAMPUSApp() {
           ))}
           <button className={`nav-item ${activeNav === 'Advertising' ? 'active' : ''}`} onClick={() => navigate('Advertising')} title={isStaff ? 'Advertising' : 'Brand Studio'}>
             <Megaphone size={21} strokeWidth={activeNav === 'Advertising' ? 2.4 : 2}/><span>{isStaff ? 'Advertising' : 'Brand Studio'}</span>
+          </button>
+          <button className={`nav-item ${activeNav === 'Org Studio' ? 'active' : ''}`} onClick={() => navigate('Org Studio')} title="Org Studio">
+            <Building2 size={21} strokeWidth={activeNav === 'Org Studio' ? 2.4 : 2}/><span>Org Studio</span>
           </button>
           {isStaff && (
             <button className={`nav-item ${activeNav === 'Staff Console' ? 'active' : ''}`} onClick={() => navigate('Staff Console')} title="Staff Console">
@@ -4124,6 +4249,16 @@ function CAMPUSApp() {
                     setOpenEventSlug={setOpenEventSlug}
                     onOpenCommunity={clubId => { setActiveNav('Communities'); setOpenCommunityId(clubId); setCommunityTab(null) }}
                   />
+                : activeNav === 'Opportunities'
+                ? <Opportunities
+                    identity={identity && user ? { id: user.id, name: identity.name, username: identity.username, initials: identity.initials } : null}
+                    configured={configured}
+                    myCollegeId={profile?.college_id ?? null}
+                    requireAuth={requireAuth}
+                    notify={flash}
+                    openOpportunityKey={openOpportunityKey}
+                    setOpenOpportunityKey={setOpenOpportunityKey}
+                  />
                 : activeNav === 'Marketplace'
                 ? <Marketplace
                     identity={identity && user ? { id: user.id, name: identity.name, username: identity.username, initials: identity.initials } : null}
@@ -4206,8 +4341,9 @@ function CAMPUSApp() {
                       configured={configured}
                       notify={flash}
                       collegeId={profile?.college_id ?? null}
+                      unreadCount={unreadNotifsLoaded ? unreadNotifs : undefined}
                       liveTick={notifTick}
-                      onCountsChanged={() => setBellRefetch(n => n + 1)}
+                      onCountsChanged={handleNotificationCountsChanged}
                       onOpenChat={conversationId => {
                         setOpenChatId(conversationId)
                         setChatAutoSeq(n => n + 1)
@@ -4218,6 +4354,10 @@ function CAMPUSApp() {
                       onOpenGame={roomKey => {
                         setPendingGameCode(roomKey)
                         navigate('Campus Games')
+                      }}
+                      onOpenOpportunity={slugOrId => {
+                        setOpenOpportunityKey(slugOrId)
+                        navigate('Opportunities')
                       }}
                     />
                 : activeNav === 'Search'
@@ -4290,6 +4430,24 @@ function CAMPUSApp() {
                       onOpenBrandLanding={(slug, cid) => openBrandLanding(slug, cid, 'profile_card')}
                       flash={flash}
                     />
+              : activeNav === 'Org Studio'
+                ? <OrgStudio
+                    isMember={status === 'member'}
+                    currentUserId={user?.id ?? null}
+                    myCollegeId={profile?.college_id ?? null}
+                    colleges={colleges}
+                    organizations={myOrgs}
+                    invites={myOrgInvites}
+                    activeWorkspace={activeWorkspace}
+                    loading={orgsLoading}
+                    loadError={orgsError}
+                    initialCreateMode={orgCreateIntent}
+                    onConsumeInitialCreate={() => setOrgCreateIntent(null)}
+                    onSelectWorkspace={handleSelectWorkspace}
+                    onRefresh={() => refreshOrganizations(true)}
+                    onSignIn={() => setAuthMode('signup')}
+                    flash={flash}
+                  />
               : activeNav === 'Campus Pulse'
                 ? <Pulse
                     key="pulse"
@@ -4884,7 +5042,6 @@ function SectionPage({name,onCreate,onSignIn,isMember,displayName}:{name:string;
     'Leaderboard':{icon:Trophy,title:'Campus leaderboard',desc:'Celebrate students who bring useful ideas and energy to campus.',items:['Top contributors','Most helpful posts','Community champions']},
     'Opportunities':{icon:BriefcaseBusiness,title:'Your next opportunity',desc:'Internships, placements, competitions and campus openings.',items:['Software Engineering Intern','Campus ambassador','National project competition']},
     'Marketplace':{icon:CircleDollarSign,title:'Student marketplace',desc:'Buy, sell, lend and exchange useful things within your campus.',items:['Engineering calculator','Second-hand textbooks','Cycle available']},
-    'Clubs':{icon:BookOpen,title:'Clubs & societies',desc:'Explore campus clubs, join activities and find collaborators.',items:['Robotics Club','Cultural Committee','Developer Student Community']},
     'Chats':{icon:MessageCircle,title:'Your conversations',desc:'Direct messages and group chats help your campus stay connected.',items:['Class group','Robotics Club','Start a new conversation']},
     'Notifications':{icon:Bell,title:'You’re all caught up',desc:'Replies, mentions, follows and campus updates will appear here.',items:['Replies to your posts','New followers','College announcements']},
     'Bookmarks':{icon:Bookmark,title:'Saved for later',desc:'Keep important posts, opportunities and campus updates close.',items:['Saved posts','Saved opportunities','Reading list']},

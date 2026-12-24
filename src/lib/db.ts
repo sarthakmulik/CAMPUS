@@ -4901,29 +4901,46 @@ export async function fetchNotifications(
     p_offset: Math.max(offset, 0),
   })
   if (error) throw new Error(friendlyMessage(error))
-  const rows = (data ?? []) as Record<string, unknown>[]
-  return rows.map(row => {
-    const actor = row.actor as Record<string, unknown> | null
-    return {
-      id: String(row.id ?? ''),
+  const rawList: unknown[] = Array.isArray(data)
+    ? data
+    : data && typeof data === 'object' && Array.isArray((data as Record<string, unknown>).notifications)
+      ? ((data as Record<string, unknown>).notifications as unknown[])
+      : []
+  const out: NotificationItem[] = []
+  for (const entry of rawList) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+    const row = entry as Record<string, unknown>
+    const id = typeof row.id === 'string' ? row.id : String(row.id ?? '')
+    if (!id) continue
+    const rawActor = row.actor
+    const actorObj = rawActor && typeof rawActor === 'object' && !Array.isArray(rawActor)
+      ? (rawActor as Record<string, unknown>)
+      : null
+    const rawMeta = row.metadata
+    const metadata = rawMeta && typeof rawMeta === 'object' && !Array.isArray(rawMeta)
+      ? (rawMeta as Record<string, unknown>)
+      : {}
+    out.push({
+      id,
       type: String(row.type ?? ''),
-      entityType: (row.entity_type as string | null) ?? null,
-      entityId: (row.entity_id as string | null) ?? null,
-      metadata: (row.metadata as Record<string, unknown> | null) ?? {},
-      readAt: (row.read_at as string | null) ?? null,
+      entityType: typeof row.entity_type === 'string' ? row.entity_type : null,
+      entityId: typeof row.entity_id === 'string' ? row.entity_id : null,
+      metadata,
+      readAt: typeof row.read_at === 'string' ? row.read_at : null,
       createdAt: String(row.created_at ?? ''),
-      slug: (row.slug as string | null) ?? null,
-      title: (row.title as string | null) ?? null,
-      actor: actor
+      slug: typeof row.slug === 'string' ? row.slug : null,
+      title: typeof row.title === 'string' ? row.title : null,
+      actor: actorObj
         ? {
-            id: String(actor.id ?? ''),
-            username: (actor.username as string | null) ?? null,
-            name: (actor.name as string | null) ?? null,
-            avatar: (actor.avatar as string | null) ?? null,
+            id: String(actorObj.id ?? ''),
+            username: typeof actorObj.username === 'string' ? actorObj.username : null,
+            name: typeof actorObj.name === 'string' ? actorObj.name : null,
+            avatar: typeof actorObj.avatar === 'string' ? actorObj.avatar : null,
           }
         : null,
-    }
-  })
+    })
+  }
+  return out
 }
 
 /** Mark specific rows read (recipient-scoped updates, enforced by RLS). */

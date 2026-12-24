@@ -2,9 +2,13 @@ node_modules
 dist
 .env
 .env.local
+.env.staging
+.env.production
 .env.*.local
 .env.migrate*
 scripts/.env*
+supabase/.env*
+!*.example
 *.credentials.json
 .DS_Store
 

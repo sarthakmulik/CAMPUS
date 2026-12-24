@@ -7,6 +7,7 @@ import {
   Building2,
   CheckCircle2,
   Clock,
+  CreditCard,
   Layers,
   Megaphone,
   Pause,
@@ -47,6 +48,9 @@ import { buildBrandQrUrl } from '../../lib/qrCode'
 import CampaignWizard from '../CampaignWizard'
 import AdMediaPlayer from './AdMediaPlayer'
 import QrCodeCard from './QrCodeCard'
+import { PaymentCheckoutSheet } from '../organizations/PaymentCheckoutSheet'
+import { fetchMyOrganizations, canManageOrg, type Organization } from '../../lib/organizations'
+import { startPaidCampaignOrder, type PaymentOrderRecord } from '../../lib/monetization'
 
 type StudioTab = 'overview' | 'brand' | 'campaigns' | 'qr'
 
@@ -139,6 +143,12 @@ export function BrandStudio({
   } | null>(null)
 
   const [qrFocusCampaign, setQrFocusCampaign] = useState<MyCampaignRow | null>(null)
+  const [myOrgs, setMyOrgs] = useState<Organization[]>([])
+  const [fundTargetCampaign, setFundTargetCampaign] = useState<MyCampaignRow | null>(null)
+  const [fundOrgId, setFundOrgId] = useState<string>('')
+  const [fundRupees, setFundRupees] = useState('999')
+  const [fundingBusy, setFundingBusy] = useState(false)
+  const [fundCheckoutOrder, setFundCheckoutOrder] = useState<PaymentOrderRecord | null>(null)
 
   const refresh = useCallback(async () => {
     if (!isMember) {
@@ -148,9 +158,16 @@ export function BrandStudio({
     setLoading(true)
     setLoadError(null)
     try {
-      const [bRows, cRows] = await Promise.all([listMyBrands(), listMyCampaigns()])
+      const [bRows, cRows, orgRows] = await Promise.all([
+        listMyBrands(),
+        listMyCampaigns(),
+        fetchMyOrganizations(false).catch(() => [] as Organization[]),
+      ])
       setBrands(bRows)
       setCampaigns(cRows)
+      const adminOrgs = orgRows.filter(o => o.status === 'active' && canManageOrg(o.my_role))
+      setMyOrgs(adminOrgs)
+      setFundOrgId(prev => (prev && adminOrgs.some(o => o.id === prev) ? prev : adminOrgs[0]?.id ?? ''))
       setActiveBrandId(prev => {
         if (prev && bRows.some(b => b.id === prev)) return prev
         return bRows[0]?.id ?? null
@@ -859,6 +876,15 @@ export function BrandStudio({
                         >
                           <Send size={13}/> Submit for review
                         </button>
+                        {myOrgs.length > 0 && (
+                          <button
+                            type="button"
+                            className="ad-action"
+                            onClick={() => setFundTargetCampaign(c)}
+                          >
+                            <CreditCard size={13}/> Fund Budget
+                          </button>
+                        )}
                       </>
                     )}
                     {(c.status === 'active' || c.status === 'scheduled' || c.status === 'pending_review') && (
@@ -1041,6 +1067,71 @@ export function BrandStudio({
           </div>
         </div>
       )}
+
+      {fundTargetCampaign && (
+        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Fund Sponsored Campaign">
+          <form
+            className="org-card careers-checkout-modal careers-editor-form"
+            onSubmit={e => {
+              e.preventDefault()
+              if (!fundOrgId) return
+              setFundingBusy(true)
+              const budgetPaise = Math.max(10000, Math.round(Number(fundRupees || '999') * 100))
+              void startPaidCampaignOrder({
+                campaignId: fundTargetCampaign.id,
+                orgId: fundOrgId,
+                budgetMinor: budgetPaise,
+              })
+                .then(ord => {
+                  setFundTargetCampaign(null)
+                  setFundCheckoutOrder(ord)
+                })
+                .catch(err => flash(err instanceof Error ? err.message : 'Could not initiate campaign payment.'))
+                .finally(() => setFundingBusy(false))
+            }}
+          >
+            <div className="org-section-head">
+              <h4><CreditCard size={15}/> Fund Campaign: {fundTargetCampaign.name}</h4>
+              <button type="button" className="org-btn-secondary" onClick={() => setFundTargetCampaign(null)}>
+                <X size={14}/> Close
+              </button>
+            </div>
+            <label className="careers-field">
+              <span>Billing Organization</span>
+              <select value={fundOrgId} onChange={e => setFundOrgId(e.target.value)} required>
+                {myOrgs.map(o => (
+                  <option key={o.id} value={o.id}>{o.name}</option>
+                ))}
+              </select>
+            </label>
+            <label className="careers-field">
+              <span>Campaign Budget (INR, min ₹100)</span>
+              <input
+                type="number"
+                min={100}
+                step="1"
+                value={fundRupees}
+                onChange={e => setFundRupees(e.target.value)}
+                required
+              />
+            </label>
+            <button type="submit" className="org-btn-primary careers-full-btn" disabled={fundingBusy}>
+              {fundingBusy ? 'Preparing Order...' : 'Proceed to Checkout'}
+            </button>
+          </form>
+        </div>
+      )}
+
+      <PaymentCheckoutSheet
+        order={fundCheckoutOrder}
+        title="Campaign Budget Checkout"
+        onClose={() => setFundCheckoutOrder(null)}
+        onVerified={() => {
+          setFundCheckoutOrder(null)
+          void refresh()
+        }}
+        notify={flash}
+      />
     </section>
   )
 }

@@ -16,7 +16,7 @@ import { supabase, supabaseUrl, supabaseAnonKey } from '../lib/supabase'
 
 export type StorageProvider = 'supabase' | 'imagekit' | 'b2'
 export type MediaAudience = 'public' | 'college'
-export type ImagePurpose = 'post' | 'avatar' | 'thumbnail' | 'chat'
+export type ImagePurpose = 'post' | 'avatar' | 'thumbnail' | 'chat' | 'marketplace'
 export type UploadStage = 'validating' | 'compressing' | 'thumbnail' | 'uploading' | 'done'
 
 export class UploadAbortError extends Error {
@@ -86,7 +86,7 @@ export interface MediaUploadTransport {
     bucket: 'media' | 'avatars',
     userId: string,
     file: File,
-    opts?: { signal?: AbortSignal; onProgress?: (percent: number) => void },
+    opts?: { signal?: AbortSignal; onProgress?: (percent: number) => void; objectPath?: string },
   ): Promise<string>
 }
 
@@ -103,6 +103,8 @@ export interface MediaUploadOptions {
   skipVideoCompress?: boolean
   /** Override feature flag cleanly for tests or gradual rollout. */
   hybridEnabled?: boolean
+  /** Server-allocated Supabase object path (e.g., `<uid>/marketplace/<uuid>.ext`). */
+  objectPath?: string
   /** Injectable transport & media hooks for unit/integration testing. */
   transport?: MediaUploadTransport
   compressImageFn?: typeof compressImage
@@ -263,7 +265,7 @@ function createDefaultTransport(): MediaUploadTransport {
       bucket: 'media' | 'avatars',
       userId: string,
       file: File,
-      opts?: { signal?: AbortSignal; onProgress?: (percent: number) => void },
+      opts?: { signal?: AbortSignal; onProgress?: (percent: number) => void; objectPath?: string },
     ): Promise<string> {
       throwIfAborted(opts?.signal)
       if (!supabase) throw new Error('Storage client unavailable.')
@@ -271,14 +273,26 @@ function createDefaultTransport(): MediaUploadTransport {
       const extFromName = file.name.split('.').pop()?.toLowerCase().replace(/[^a-z0-9]/g, '') ?? ''
       const mimeSub = normalizeMediaMime(file.type).split('/')[1] ?? 'bin'
       const safeExt = extFromName || (mimeSub === 'jpeg' ? 'jpg' : mimeSub === 'quicktime' ? 'mov' : mimeSub)
-      const path = bucket === 'avatars'
-        ? `${userId}/avatar-${Date.now()}.${safeExt}`
-        : `${userId}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${safeExt}`
+
+      let path: string
+      let upsert = bucket === 'avatars'
+      if (opts?.objectPath) {
+        const clean = opts.objectPath.trim().replace(/^\/+/, '')
+        if (!clean.startsWith(`${userId}/`) || clean.includes('..') || clean.includes('\\')) {
+          throw new Error('Invalid storage upload path.')
+        }
+        path = clean
+        upsert = false
+      } else {
+        path = bucket === 'avatars'
+          ? `${userId}/avatar-${Date.now()}.${safeExt}`
+          : `${userId}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${safeExt}`
+      }
 
       const { error } = await supabase.storage.from(bucket).upload(path, file, {
         cacheControl: bucket === 'avatars' ? '3600' : '31536000',
         contentType: normalizeMediaMime(file.type) || undefined,
-        upsert: bucket === 'avatars',
+        upsert,
       })
       throwIfAborted(opts?.signal)
       if (error) throw new Error(error.message || 'Storage upload failed.')
@@ -368,7 +382,7 @@ function sendXhrRequest<T>(params: {
   })
 }
 
-async function prepareImageFile(
+export async function prepareImageFile(
   file: File,
   purpose: ImagePurpose,
   options: MediaUploadOptions,
@@ -387,7 +401,11 @@ async function prepareImageFile(
   })
   throwIfAborted(options.signal)
 
-  const maxBytes = purpose === 'avatar' ? MAX_AVATAR_BYTES : MAX_IMAGE_BYTES
+  const maxBytes = purpose === 'avatar'
+    ? MAX_AVATAR_BYTES
+    : purpose === 'marketplace'
+      ? 5 * 1024 * 1024
+      : MAX_IMAGE_BYTES
   if (prepared.size <= 0) throw new Error('Selected image file is empty.')
   if (prepared.size > maxBytes) {
     throw new Error(`Image is too large (max ${Math.round(maxBytes / (1024 * 1024))} MB).`)
@@ -438,10 +456,14 @@ export async function uploadImageMedia(
       purpose === 'avatar' ? 'avatars' : 'media',
       userId,
       prepared,
-      { signal: options.signal, onProgress: options.onProgress },
+      { signal: options.signal, onProgress: options.onProgress, objectPath: options.objectPath },
     )
     options.onStage?.('done')
     return { url, thumbnailUrl: null, storageProvider: 'supabase', isPrivate: false }
+  }
+
+  if (purpose === 'marketplace') {
+    throw new Error('Marketplace hybrid images must be uploaded via server verification.')
   }
 
   options.onStage?.('uploading')

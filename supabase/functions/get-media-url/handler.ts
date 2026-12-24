@@ -1,4 +1,5 @@
 import { presignB2Url, signImageKitDeliveryUrl } from '../_shared/mediaCrypto.ts'
+import { fetchWithTimeout } from '../_shared/boundedRequest.ts'
 import {
   type AuthUser,
   type EnvReader,
@@ -77,19 +78,26 @@ export async function defaultPostLookup(params: {
   const supabaseUrl = (params.env('SUPABASE_URL') ?? '').replace(/\/+$/, '')
   if (!supabaseUrl) return null
 
-  const rpcRes = await fetch(`${supabaseUrl}/rest/v1/rpc/authorize_media_access`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      apikey: params.caller.apikey,
-      Authorization: `Bearer ${params.caller.jwt}`,
-      Accept: 'application/json',
+  const rpcRes = await fetchWithTimeout(
+    fetch,
+    `${supabaseUrl}/rest/v1/rpc/authorize_media_access`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        apikey: params.caller.apikey,
+        Authorization: `Bearer ${params.caller.jwt}`,
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({
+        p_canonical_url: params.canonicalUrl,
+        p_post_id: params.postId,
+      }),
+      redirect: 'error',
     },
-    body: JSON.stringify({
-      p_canonical_url: params.canonicalUrl,
-      p_post_id: params.postId,
-    }),
-  })
+    5_000,
+    256 * 1024,
+  )
 
   if (rpcRes.ok) {
     const allowed = await rpcRes.json().catch(() => false)
@@ -126,15 +134,23 @@ export async function defaultPostLookup(params: {
       qp.set('media_urls', `cs.{"${escaped}"}`)
     }
 
-    const res = await fetch(`${supabaseUrl}/rest/v1/posts?${qp.toString()}`, {
-      method: 'GET',
-      headers: {
-        apikey: params.caller.apikey,
-        Authorization: `Bearer ${params.caller.jwt}`,
-        Accept: 'application/json',
+    const res = await fetchWithTimeout(
+      fetch,
+      `${supabaseUrl}/rest/v1/posts?${qp.toString()}`,
+      {
+        method: 'GET',
+        headers: {
+          apikey: params.caller.apikey,
+          Authorization: `Bearer ${params.caller.jwt}`,
+          Accept: 'application/json',
+        },
+        redirect: 'error',
       },
-    })
+      5_000,
+      512 * 1024,
+    )
     if (!res.ok) {
+      await res.body?.cancel().catch(() => undefined)
       return { ok: false, status: res.status, rows: [] }
     }
     const rows = (await res.json().catch(() => [])) as PostAuthRow[]
@@ -187,20 +203,30 @@ export async function defaultChatLookup(params: {
   if (!supabaseUrl) return { allowed: false, viewOnce: false }
 
   try {
-    const res = await fetch(`${supabaseUrl}/rest/v1/rpc/authorize_chat_media_access`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        apikey: params.caller.apikey,
-        Authorization: `Bearer ${params.caller.jwt}`,
-        Accept: 'application/json',
+    const res = await fetchWithTimeout(
+      fetch,
+      `${supabaseUrl}/rest/v1/rpc/authorize_chat_media_access`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          apikey: params.caller.apikey,
+          Authorization: `Bearer ${params.caller.jwt}`,
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({
+          p_path: params.canonicalUrl,
+          p_message_id: params.messageId,
+        }),
+        redirect: 'error',
       },
-      body: JSON.stringify({
-        p_path: params.canonicalUrl,
-        p_message_id: params.messageId,
-      }),
-    })
-    if (!res.ok) return { allowed: false, viewOnce: false }
+      5_000,
+      256 * 1024,
+    )
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => undefined)
+      return { allowed: false, viewOnce: false }
+    }
     const data = (await res.json().catch(() => null)) as { allowed?: unknown; view_once?: unknown } | null
     return {
       allowed: data?.allowed === true,

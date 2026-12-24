@@ -1,6 +1,7 @@
 import { supabase } from './supabase'
 import { friendlyMessage, getCacheScope } from './db'
 import * as clientCache from './cache'
+import type { OrgType, OrgVerificationStatus } from './organizations'
 
 /**
  * Typed data access for Events (migration 0018).
@@ -30,6 +31,8 @@ export type EventAudience = 'public' | 'college' | 'community' | 'group' | 'camp
 export type EventEligibility = 'everyone' | 'college' | 'community'
 export type EventRegType = 'rsvp' | 'registration'
 export type EventFormat = 'offline' | 'online' | 'hybrid'
+export type EventSource = 'student' | 'club' | 'organization'
+export type EventPublicationStatus = 'draft' | 'pending' | 'published' | 'cancelled' | 'archived'
 export type EventMode =
   | 'discover' | 'foryou' | 'mycollege' | 'following'
   | 'upcoming' | 'past' | 'registered' | 'saved' | 'organized'
@@ -78,6 +81,14 @@ export interface EventSummary {
   my_status: string | null
   saved: boolean
   can_manage: boolean
+  event_source?: EventSource
+  publication_status?: EventPublicationStatus
+  organization_id?: string | null
+  organization_name?: string | null
+  organization_slug?: string | null
+  organization_logo_url?: string | null
+  organization_verification_status?: OrgVerificationStatus | null
+  organization_type?: OrgType | null
 }
 
 /** Detail additionally carries the full description and — for authorized
@@ -88,6 +99,8 @@ export interface EventDetailRow extends EventSummary {
   access_notes: string | null
   waitlist_enabled: boolean
   links_revealed: boolean
+  organization_website_url?: string | null
+  organization_contact_email?: string | null
 }
 
 export interface AttendeeRow {
@@ -114,10 +127,15 @@ export interface ListEventsParams {
   category?: string
   format?: 'any' | EventFormat
   scope?: 'any' | 'global' | 'college' | 'community' | 'group' | 'campus'
+  source?: 'any' | EventSource
   month?: string
   sort?: EventSort
   limit?: number
   offset?: number
+}
+
+export function invalidateEventsCache(): void {
+  void clientCache.invalidatePrefix('events:', getCacheScope() || 'public')
 }
 
 export async function listEvents(params: ListEventsParams = {}): Promise<EventSummary[]> {
@@ -129,6 +147,7 @@ export async function listEvents(params: ListEventsParams = {}): Promise<EventSu
     category: params.category ?? '',
     format: params.format ?? 'any',
     scope: params.scope ?? 'any',
+    source: params.source ?? 'any',
     month: params.month ?? '',
     sort: params.sort ?? 'recommended',
     limit: params.limit ?? 24,
@@ -146,6 +165,7 @@ export async function listEvents(params: ListEventsParams = {}): Promise<EventSu
       p_sort: params.sort ?? 'recommended',
       p_limit: params.limit ?? 24,
       p_offset: params.offset ?? 0,
+      p_source: params.source ?? 'any',
     })
     if (error) throw new Error(friendlyMessage(error))
     return (data ?? []) as EventSummary[]
@@ -193,8 +213,10 @@ export async function createEvent(input: SaveEventInput): Promise<string> {
     p_registration_url: input.registrationUrl ?? '',
     p_featured: input.featured ?? false,
     p_publish: input.publish ?? true,
+    p_organization: input.organizationId ?? null,
   })
   if (error) throw new Error(friendlyMessage(error))
+  invalidateEventsCache()
   return data as string
 }
 
@@ -207,6 +229,7 @@ export interface SaveEventInput {
   coverUrl?: string | null
   collegeId?: string | null
   clubId?: string | null
+  organizationId?: string | null
   audience: EventAudience
   regEligibility: EventEligibility
   regType: EventRegType
@@ -261,26 +284,31 @@ export async function updateEvent(
     p_reg_deadline: input.regDeadline ?? null,
     p_registration_url: input.registrationUrl ?? '',
     p_featured: input.featured ?? false,
+    p_organization: input.organizationId ?? null,
   })
   if (error) throw new Error(friendlyMessage(error))
+  invalidateEventsCache()
 }
 
 export async function publishEvent(eventId: string, publish: boolean): Promise<void> {
   if (!supabase) throw new Error('CAMPUS is not connected.')
   const { error } = await supabase.rpc('publish_event', { p_event: eventId, p_publish: publish })
   if (error) throw new Error(friendlyMessage(error))
+  invalidateEventsCache()
 }
 
 export async function cancelEvent(eventId: string): Promise<void> {
   if (!supabase) throw new Error('CAMPUS is not connected.')
   const { error } = await supabase.rpc('cancel_event', { p_event: eventId })
   if (error) throw new Error(friendlyMessage(error))
+  invalidateEventsCache()
 }
 
 export async function deleteEvent(eventId: string): Promise<void> {
   if (!supabase) throw new Error('CAMPUS is not connected.')
   const { error } = await supabase.rpc('delete_event', { p_event: eventId })
   if (error) throw new Error(friendlyMessage(error))
+  invalidateEventsCache()
 }
 
 /** RPC answers the actual stored state:

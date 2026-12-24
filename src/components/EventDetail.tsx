@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useState } from 'react'
 import {
-  ArrowLeft, Bookmark, BookmarkCheck, Building2, CalendarDays, Check, Clock3,
-  Copy, Download, Flag, Globe2, Link2, Loader2, Lock, MapPin, Play, RefreshCw,
+  ArrowLeft, BadgeCheck, Bookmark, BookmarkCheck, Building2, CalendarDays, Check, Clock3,
+  Copy, Download, Flag, Globe2, Link2, Loader2, Lock, Mail, MapPin, Play, RefreshCw,
   Square, Undo2, Users, Video, X,
 } from 'lucide-react'
+import { ORG_TYPE_LABELS } from '../lib/organizations'
 import * as ev from '../lib/events'
 import * as bk from '../lib/bookmarks'
 import * as db from '../lib/db'
@@ -13,6 +14,7 @@ import { friendlyMessage } from '../lib/db'
 import { useSignedMediaUrl } from '../lib/signedMedia'
 import { registrationState } from './Events'
 import CreateEventWizard from './CreateEventWizard'
+import { EventTicketingBox } from './EventTicketsPanel'
 import ShareContentSheet, { type ShareTarget } from './chat/ShareContentSheet'
 
 type Identity = { id: string; name: string; username: string; initials: string }
@@ -283,7 +285,8 @@ export default function EventDetail({
   const registered = detail.my_status === 'registered' || detail.my_status === 'going'
   const waitlisted = detail.my_status === 'waitlisted'
   const closedByDeadline = Boolean(deadlineIn && new Date(deadlineIn).getTime() < Date.now())
-  const canJoin = detail.published && !detail.cancelled_at && !past
+  const orgSuspended = detail.event_source === 'organization' && detail.organization_verification_status === 'suspended'
+  const canJoin = detail.published && !detail.cancelled_at && !past && !orgSuspended
 
   return (
     <div className="event-detail-page">
@@ -299,9 +302,23 @@ export default function EventDetail({
           <div className="event-chips">
             <span className="chip">{detail.category}</span>
             <span className={`chip state-${state.key}`}>{state.label}</span>
+            {detail.event_source === 'organization' && detail.organization_verification_status === 'verified' && (
+              <span className="chip" title="Official Verified Organization">
+                <BadgeCheck size={12} style={{ marginRight: 4, verticalAlign: '-1px', color: 'var(--brand)' }}/>
+                Verified Official
+              </span>
+            )}
             <span className="chip">{detail.format === 'offline' ? 'In person' : detail.format === 'online' ? 'Online' : 'Hybrid'}</span>
             {detail.audience !== 'public' && (
-              <span className="chip">{detail.audience === 'college' ? 'College-only' : 'Community-only'}</span>
+              <span className="chip">
+                {detail.audience === 'college'
+                  ? 'College-only'
+                  : detail.audience === 'group'
+                    ? 'Institution group'
+                    : detail.audience === 'campus'
+                      ? 'Shared campus'
+                      : 'Community-only'}
+              </span>
             )}
             {detail.featured && <span className="chip featured-chip">Featured</span>}
           </div>
@@ -319,13 +336,52 @@ export default function EventDetail({
             {detail.format === 'hybrid' && <> · <Video size={15}/> + online</>}
           </p>
           <p className="event-hero-meta">
-            {detail.club_name
-              ? <><Users size={15}/> <button className="link-button" onClick={() => detail.club_id && onOpenCommunity(detail.club_id)}>{detail.club_name}</button></>
-              : detail.college_name
-                ? <><Building2 size={15}/> {detail.college_name}</>
-                : <><Globe2 size={15}/> Global — open to all colleges</>}
-            {detail.organizer_name && <span className="muted-inline"> · organized by {detail.organizer_name}{detail.organizer_username ? ` (@${detail.organizer_username})` : ''}</span>}
+            {detail.event_source === 'organization' && detail.organization_name ? (
+              <>
+                {detail.organization_logo_url ? (
+                  <img
+                    src={detail.organization_logo_url}
+                    alt=""
+                    style={{ width: 16, height: 16, borderRadius: 4, objectFit: 'cover' }}
+                  />
+                ) : (
+                  <Building2 size={15}/>
+                )}
+                <b>{detail.organization_name}</b>
+                {detail.organization_verification_status === 'verified' && (
+                  <BadgeCheck size={14} style={{ color: 'var(--brand)' }} aria-label="Verified organization"/>
+                )}
+                {detail.organization_type && (
+                  <span className="muted-inline"> · {ORG_TYPE_LABELS[detail.organization_type]}</span>
+                )}
+                {detail.college_name && <span className="muted-inline"> · {detail.college_name}</span>}
+              </>
+            ) : detail.club_name ? (
+              <><Users size={15}/> <button className="link-button" onClick={() => detail.club_id && onOpenCommunity(detail.club_id)}>{detail.club_name}</button></>
+            ) : detail.college_name ? (
+              <><Building2 size={15}/> {detail.college_name}</>
+            ) : (
+              <><Globe2 size={15}/> Global — open to all colleges</>
+            )}
+            {detail.organizer_name && detail.event_source !== 'organization' && (
+              <span className="muted-inline"> · organized by {detail.organizer_name}{detail.organizer_username ? ` (@${detail.organizer_username})` : ''}</span>
+            )}
           </p>
+          {detail.event_source === 'organization' && (detail.organization_contact_email || safeHttpUrl(detail.organization_website_url)) && (
+            <p className="event-hero-meta">
+              {safeHttpUrl(detail.organization_website_url) && (
+                <a className="link-button" href={safeHttpUrl(detail.organization_website_url)!} target="_blank" rel="noreferrer">
+                  <Globe2 size={13}/> Website
+                </a>
+              )}
+              {detail.organization_contact_email && (
+                <span className="muted-inline">
+                  {safeHttpUrl(detail.organization_website_url) ? ' · ' : ''}
+                  <Mail size={13}/> {detail.organization_contact_email}
+                </span>
+              )}
+            </p>
+          )}
           <div className="event-hero-actions">
             {detail.saved ? (
               <button className="secondary-button" onClick={() => void toggleSaved()} disabled={savedBusy}>
@@ -361,6 +417,9 @@ export default function EventDetail({
       <section className="event-registration" aria-label="Registration">
         {detail.cancelled_at && (
           <div className="reg-banner cancelled"><CalendarDays size={15}/> This event was cancelled{detail.cancelled_at ? ` on ${ev.fmtDateOnly(detail.cancelled_at)}` : ''}.</div>
+        )}
+        {orgSuspended && !detail.cancelled_at && (
+          <div className="reg-banner closed">Registrations paused — this organization&apos;s verification is suspended.</div>
         )}
         {past && !detail.cancelled_at && (
           <div className="reg-banner done"><Clock3 size={15}/> This event has completed.</div>
@@ -430,6 +489,15 @@ export default function EventDetail({
           <p className="reg-note">Online access instructions are shared with registered attendees only.</p>
         )}
       </section>
+
+      <EventTicketingBox
+        eventId={detail.id}
+        canManage={Boolean(detail.can_manage)}
+        signedIn={Boolean(identity?.id)}
+        onRequireAuth={() => requireAuth('Sign in to reserve tickets for this event.', 'Events')}
+        onPurchased={() => void reload()}
+        notify={notify}
+      />
 
       {detail.description && (
         <section className="event-section" aria-label="About this event">

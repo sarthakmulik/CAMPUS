@@ -1,0 +1,3 @@
+# Gateway JWT check stays disabled so caller JWTs are cryptographically
+# verified inside `verifySupabaseCaller` (HS256 / JWKS / GoTrue).
+verify_jwt = false

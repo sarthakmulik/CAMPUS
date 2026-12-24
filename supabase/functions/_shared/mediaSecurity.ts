@@ -3,6 +3,8 @@
  * for Phase 2 media Edge Functions (`get-imagekit-auth`, `get-b2-upload-url`, `get-media-url`).
  */
 
+import { fetchWithTimeout, parseBoundedJson } from './boundedRequest.ts'
+
 export type EnvReader = (key: string) => string | undefined
 
 export type AuthUser = {
@@ -113,11 +115,21 @@ async function getProjectJwks(supabaseUrl: string, apikey: string, forceRefresh 
   const hit = jwksCache.get(supabaseUrl)
   if (!forceRefresh && hit && hit.expMs > now) return hit.keys
   try {
-    const res = await fetch(`${supabaseUrl}/auth/v1/.well-known/jwks.json`, {
-      method: 'GET',
-      headers: apikey ? { apikey } : undefined,
-    })
-    if (!res.ok) return hit?.keys ?? []
+    const res = await fetchWithTimeout(
+      fetch,
+      `${supabaseUrl}/auth/v1/.well-known/jwks.json`,
+      {
+        method: 'GET',
+        headers: apikey ? { apikey } : undefined,
+        redirect: 'error',
+      },
+      5_000,
+      256 * 1024,
+    )
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => undefined)
+      return hit?.keys ?? []
+    }
     const payload = (await res.json().catch(() => null)) as { keys?: JsonWebKey[] } | null
     const keys = Array.isArray(payload?.keys) ? payload.keys : []
     if (keys.length > 0) {
@@ -227,14 +239,24 @@ export async function verifySupabaseCaller(req: Request, env: EnvReader): Promis
   }
 
   try {
-    const res = await fetch(`${supabaseUrl}/auth/v1/user`, {
-      method: 'GET',
-      headers: {
-        apikey,
-        Authorization: `Bearer ${jwt}`,
+    const res = await fetchWithTimeout(
+      fetch,
+      `${supabaseUrl}/auth/v1/user`,
+      {
+        method: 'GET',
+        headers: {
+          apikey,
+          Authorization: `Bearer ${jwt}`,
+        },
+        redirect: 'error',
       },
-    })
-    if (!res.ok) return null
+      5_000,
+      256 * 1024,
+    )
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => undefined)
+      return null
+    }
     const user = (await res.json()) as { id?: string } | null
     if (!user?.id || !UUID_RE.test(user.id)) return null
     return { id: user.id.toLowerCase(), jwt, apikey }
@@ -368,14 +390,12 @@ export function clientRateKey(req: Request, caller: MediaCaller, prefix: string)
   return `${prefix}:anon:${rawIp}`
 }
 
-export async function parseJsonBody(req: Request): Promise<Record<string, unknown> | null> {
-  try {
-    const raw = await req.json()
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
-    return raw as Record<string, unknown>
-  } catch {
-    return null
-  }
+export async function parseJsonBody(
+  req: Request,
+  maxBytes = 16 * 1024,
+): Promise<Record<string, unknown> | null> {
+  const res = await parseBoundedJson(req, { maxBytes })
+  return res.ok ? res.data : null
 }
 
 /**
@@ -447,7 +467,8 @@ export async function verifyConversationMember(
   const supabaseUrl = (env('SUPABASE_URL') ?? '').replace(/\/+$/, '')
   if (!supabaseUrl) return false
   try {
-    const res = await fetch(
+    const res = await fetchWithTimeout(
+      fetch,
       `${supabaseUrl}/rest/v1/conversations?id=eq.${encodeURIComponent(conversationId)}&select=id&limit=1`,
       {
         method: 'GET',
@@ -456,9 +477,15 @@ export async function verifyConversationMember(
           Authorization: `Bearer ${caller.jwt}`,
           Accept: 'application/json',
         },
+        redirect: 'error',
       },
+      5_000,
+      256 * 1024,
     )
-    if (!res.ok) return false
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => undefined)
+      return false
+    }
     const rows = (await res.json().catch(() => [])) as Array<{ id?: string }>
     return Array.isArray(rows) && rows.length > 0 && typeof rows[0]?.id === 'string'
   } catch {

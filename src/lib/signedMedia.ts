@@ -30,10 +30,11 @@ const B2_PRIVATE_BUCKET_URL_RE = /\/(?:posts\/(?:college|public)|chat)\/[0-9a-f-
 const MEDIA_TTL_S = 6 * 60 * 60            // legacy Supabase media mint for 6 h
 const EXTERNAL_FALLBACK_TTL_S = 900        // fallback TTL matching Phase 2/3 default (15 min)
 const TTL_MARGIN_MS = 60 * 1000            // treat as stale 1 min before expiry
+const FAIL_COOLDOWN_MS = 60 * 1000         // backoff on failed signing to prevent HTTP 400 retry storms
 const BATCH_WINDOW_MS = 8                  // coalesce burst signing requests into 1 Edge call
 const MAX_BATCH_SIZE = 10
 
-type Entry = { url: string | null; rawUrl?: string | null; exp: number; pending?: Promise<void> }
+type Entry = { url: string | null; rawUrl?: string | null; exp: number; failedUntil?: number; pending?: Promise<void> }
 type SignedResult = { url: string; expiresIn?: number }
 
 type NativeVideoCacheBridge = {
@@ -189,6 +190,7 @@ function storageBaseUrl(): string {
 }
 
 let activeExternalSigner: ExternalMediaSigner = defaultSignExternalMedia
+let activeClock: () => number = () => Date.now()
 let sessionEpoch = 0
 let batchProbePromise: Promise<void> | null = null
 
@@ -392,6 +394,11 @@ export function setExternalMediaSignerForTest(signer?: ExternalMediaSigner): voi
   batchProbePromise = null
 }
 
+/** Override internal clock (used by local unit tests for cooldown/expiry). */
+export function setSignedMediaClockForTest(clock?: () => number): void {
+  activeClock = clock ?? (() => Date.now())
+}
+
 /** Sign one private ImageKit or Backblaze B2 media URL directly (used for ephemeral chat/view-once delivery). */
 export function signExternalMediaUrl(
   source: string,
@@ -404,8 +411,9 @@ export function signExternalMediaUrl(
 export function enqueueSignedMedia(source: string, postId?: string): Promise<void> {
   const hit = store.get(source)
   if (hit) {
-    if (hit.url && hit.exp > Date.now()) return Promise.resolve()
+    if (hit.url && hit.exp > activeClock()) return Promise.resolve()
     if (hit.pending) return hit.pending
+    if (!hit.url && hit.failedUntil && hit.failedUntil > activeClock()) return Promise.resolve()
   }
 
   const isLegacy = isSupabaseMediaBucketUrl(source)
@@ -425,7 +433,7 @@ export function enqueueSignedMedia(source: string, postId?: string): Promise<voi
         const signed = await signExternalBatched(source, postId)
         if (sessionEpoch !== myEpoch) return
         if (!signed?.url) {
-          store.set(source, { url: null, exp: 0 })
+          store.set(source, { url: null, exp: 0, failedUntil: activeClock() + FAIL_COOLDOWN_MS })
           return
         }
         const ttlMs = Math.max(10_000, (signed.expiresIn ?? EXTERNAL_FALLBACK_TTL_S) * 1000 - TTL_MARGIN_MS)
@@ -433,13 +441,13 @@ export function enqueueSignedMedia(source: string, postId?: string): Promise<voi
         // On Android APK, authorized post/reel B2 videos stream through native Media3 SimpleCache
         // keyed by canonical storage path so URL rotation reuses cached video chunks cleanly.
         const deliveryUrl = maybeProxyNativeVideoUrl(source, signed.url)
-        store.set(source, { url: deliveryUrl, rawUrl: signed.url, exp: Date.now() + ttlMs })
+        store.set(source, { url: deliveryUrl, rawUrl: signed.url, exp: activeClock() + ttlMs })
         return
       }
 
       const path = objectPathOf(source)
       if (!path || !supabase) {
-        if (sessionEpoch === myEpoch) store.set(source, { url: null, exp: 0 })
+        if (sessionEpoch === myEpoch) store.set(source, { url: null, exp: 0, failedUntil: activeClock() + FAIL_COOLDOWN_MS })
         return
       }
       const { data, error } = await supabase.storage.from('media').createSignedUrl(path, MEDIA_TTL_S)
@@ -447,7 +455,7 @@ export function enqueueSignedMedia(source: string, postId?: string): Promise<voi
       const raw = error || !data?.signedUrl ? null : data.signedUrl
       const real = raw ? (raw.startsWith('/') ? `${storageBaseUrl()}${raw}` : raw) : null
       if (!real) {
-        store.set(source, { url: null, exp: 0 })
+        store.set(source, { url: null, exp: 0, failedUntil: activeClock() + FAIL_COOLDOWN_MS })
         return
       }
       preconnectOrigin(real)
@@ -456,15 +464,15 @@ export function enqueueSignedMedia(source: string, postId?: string): Promise<voi
       if (cached) {
         store.set(source, { url: cached, exp: Number.MAX_SAFE_INTEGER })
       } else {
-        store.set(source, { url: real, exp: Date.now() + MEDIA_TTL_S * 1000 - TTL_MARGIN_MS })
+        store.set(source, { url: real, exp: activeClock() + MEDIA_TTL_S * 1000 - TTL_MARGIN_MS })
         void warmMedia(path, real)
       }
     } catch {
-      if (sessionEpoch === myEpoch) store.set(source, { url: null, exp: 0 })
+      if (sessionEpoch === myEpoch) store.set(source, { url: null, exp: 0, failedUntil: activeClock() + FAIL_COOLDOWN_MS })
     } finally {
       if (sessionEpoch === myEpoch) {
         const e = store.get(source) ?? { url: null, exp: 0 }
-        store.set(source, { url: e.url, rawUrl: e.rawUrl, exp: e.exp, pending: undefined })
+        store.set(source, { url: e.url, rawUrl: e.rawUrl, exp: e.exp, failedUntil: e.failedUntil, pending: undefined })
         notify()
       }
     }
@@ -485,7 +493,7 @@ export async function refreshSignedMedia(source: string, postId?: string): Promi
   notify()
   await enqueueSignedMedia(source, postId)
   const next = store.get(source)
-  return next?.url && next.exp > Date.now() ? next.url : null
+  return next?.url && next.exp > activeClock() ? next.url : null
 }
 
 export type SignedMedia = {
@@ -514,13 +522,13 @@ export async function resolveSignedMediaList(
   const missing = list.some(u => requiresSignedMedia(u) && !store.get(u)?.url)
   const blocked = list.some(u => {
     const e = store.get(u)
-    return requiresSignedMedia(u) && e !== undefined && (!e.url || e.exp <= Date.now()) && !e.pending
+    return requiresSignedMedia(u) && e !== undefined && (!e.url || e.exp <= activeClock()) && !e.pending
   })
   return {
     urls: list.map(u => {
       if (!requiresSignedMedia(u)) return u
       const e = store.get(u)
-      return e?.url && e.exp > Date.now() ? e.url : ''
+      return e?.url && e.exp > activeClock() ? e.url : ''
     }),
     ready: !missing || blocked,
     blocked,
@@ -577,17 +585,17 @@ export function useSignedMedia(urls: string[] | null | undefined, postId?: strin
   const missing = list.some(u => {
     if (!requiresSignedMedia(u)) return false
     const e = store.get(u)
-    return !e || (e.pending !== undefined) || (!e.url && e.exp > Date.now())
+    return !e || e.pending !== undefined
   })
   const blocked = list.some(u => {
     const e = store.get(u)
-    return requiresSignedMedia(u) && e !== undefined && e.exp <= Date.now() && !e.pending
+    return requiresSignedMedia(u) && e !== undefined && (!e.url || e.exp <= activeClock()) && !e.pending
   })
   return {
     urls: list.map(u => {
       if (!requiresSignedMedia(u)) return u
       const e = store.get(u)
-      return e?.url && e.exp > Date.now() ? e.url : ''
+      return e?.url && e.exp > activeClock() ? e.url : ''
     }),
     ready: !missing,
     blocked,
@@ -599,7 +607,7 @@ export function peekSignedMediaUrl(source: string | null | undefined): string | 
   if (!source) return null
   if (!requiresSignedMedia(source)) return source
   const hit = store.get(source)
-  return hit?.url && hit.exp > Date.now() ? hit.url : null
+  return hit?.url && hit.exp > activeClock() ? hit.url : null
 }
 
 /**
@@ -610,7 +618,7 @@ export function peekUpstreamSignedMediaUrl(source: string | null | undefined): s
   if (!source) return null
   if (!requiresSignedMedia(source)) return source
   const hit = store.get(source)
-  if (!hit || hit.exp <= Date.now()) return null
+  if (!hit || hit.exp <= activeClock()) return null
   return hit.rawUrl || hit.url || null
 }
 
@@ -642,7 +650,7 @@ export function prefetchSignedMedia(sources: string[] | null | undefined, limit 
     if (queued >= limit) break
     if (!requiresSignedMedia(source)) continue
     const hit = store.get(source)
-    if (hit && ((hit.url && hit.exp > Date.now()) || hit.pending)) continue
+    if (hit && ((hit.url && hit.exp > activeClock()) || hit.pending || (!hit.url && hit.failedUntil && hit.failedUntil > activeClock()))) continue
     void enqueueSignedMedia(source, postId)
     queued += 1
   }

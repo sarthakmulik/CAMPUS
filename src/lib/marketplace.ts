@@ -1,5 +1,26 @@
-import { supabase } from './supabase'
+import { supabase, supabaseAnonKey, supabaseUrl } from './supabase'
 import { friendlyMessage } from './db'
+import {
+  isHybridMediaEnabled,
+  prepareImageFile,
+  uploadImageMedia,
+} from '../services/mediaUploadService'
+import {
+  assertMarketplaceImagesForOwner,
+  getDefaultMarketplaceMediaOriginConfig,
+  type MarketplaceMediaOriginConfig,
+  normalizeSupabaseOrigin,
+  UUID_STRICT_RE,
+  validateMarketplaceImageFile,
+} from './marketplaceMediaAuth'
+
+export {
+  assertMarketplaceImagesForOwner,
+  MARKETPLACE_MAX_IMAGE_BYTES,
+  MARKETPLACE_MAX_IMAGES,
+  parseMarketplaceMediaUrl,
+  validateMarketplaceImageFile,
+} from './marketplaceMediaAuth'
 
 /**
  * Typed data access for Marketplace (migration 0019).
@@ -263,9 +284,230 @@ export async function listingDetail(slug: string): Promise<ListingDetail | null>
   }
 }
 
-export async function createListing(input: ListingInput, asDraft = false): Promise<string> {
-  if (!supabase) throw new Error('CAMPUS is not connected.')
-  const { data, error } = await supabase.rpc('create_listing', {
+export type MarketplaceClientLike = {
+  auth: {
+    getUser: () => Promise<{ data?: { user?: { id?: string | null } | null } | null; error?: unknown }>
+    getSession: () => Promise<{ data?: { session?: { access_token?: string | null } | null } | null; error?: unknown }>
+  }
+  rpc: (
+    fn: string,
+    params: Record<string, unknown>,
+  ) => Promise<{ data: unknown; error: { code?: string; message?: string } | null }>
+}
+
+export type MarketplaceClientDeps = {
+  client?: MarketplaceClientLike | null
+  uploadFn?: (userId: string, file: File, objectPath?: string) => Promise<{ url: string }>
+  prepareImageFn?: (file: File) => Promise<File>
+  fetchFn?: typeof fetch
+  supabaseUrl?: string
+  supabaseAnonKey?: string
+  hybridEnabled?: boolean
+  audience?: ListingAudience
+  originConfig?: MarketplaceMediaOriginConfig
+}
+
+function resolveOriginConfig(override?: MarketplaceMediaOriginConfig): MarketplaceMediaOriginConfig {
+  if (override) return override
+  const defaults = getDefaultMarketplaceMediaOriginConfig()
+  return {
+    supabaseOrigin: defaults.supabaseOrigin ?? normalizeSupabaseOrigin(supabaseUrl),
+    imagekitUrlEndpoint: defaults.imagekitUrlEndpoint,
+    allowLocalhost: defaults.allowLocalhost,
+  }
+}
+
+async function prepareListingImages(
+  images: string[],
+  client: MarketplaceClientLike,
+  originConfig: MarketplaceMediaOriginConfig,
+  audience?: ListingAudience,
+): Promise<string[]> {
+  if (!Array.isArray(images)) {
+    throw new Error('Listing images must be provided as a list.')
+  }
+  if (images.length === 0) return []
+  const { data, error } = await client.auth.getUser()
+  const callerId = data?.user?.id?.trim()
+  if (error || !callerId || !UUID_STRICT_RE.test(callerId)) {
+    throw new Error('Sign in before attaching listing images.')
+  }
+  return assertMarketplaceImagesForOwner(images, callerId, originConfig, audience).map(ref => ref.canonicalUrl)
+}
+
+function friendlyVerifyError(code?: string): string {
+  if (code === 'file_too_large' || code === 'payload_too_large') return 'Listing images must be 5 MB or smaller.'
+  if (
+    code === 'disallowed_markup' ||
+    code === 'invalid_image_content' ||
+    code === 'extension_mismatch' ||
+    code === 'image_dimensions_too_large' ||
+    code === 'gif_too_complex' ||
+    code === 'unsupported_image_type'
+  ) {
+    return 'Only valid JPEG, PNG, WebP, or GIF images are allowed.'
+  }
+  if (code === 'post_media_conflict') return 'This image cannot be reused across a post and listing.'
+  if (code === 'imagekit_requires_global_audience') return 'College-only listings must use private CAMPUS storage images.'
+  if (code === 'missing_upload_intent' || code === 'upload_intent_invalid') {
+    return 'Upload session expired — please select your listing image again.'
+  }
+  if (code === 'rate_limited') return 'Too many image uploads right now — please wait a moment and try again.'
+  if (code === 'storage_object_mutated') {
+    return 'Image changed during upload verification — please upload it again.'
+  }
+  if (code === 'decoder_unavailable' || code === 'decoder_busy' || code === 'upstream_timeout') {
+    return 'Image verification service is temporarily busy — please try again.'
+  }
+  return 'Marketplace image verification failed — please try again.'
+}
+
+export async function uploadListingImage(
+  userId: string,
+  file: File,
+  deps: MarketplaceClientDeps = {},
+): Promise<string> {
+  const client = deps.client === undefined ? (supabase as unknown as MarketplaceClientLike | null) : deps.client
+  if (!client) throw new Error('CAMPUS is not connected.')
+
+  const { data: userData, error: userError } = await client.auth.getUser()
+  const authenticatedUserId = userData?.user?.id?.trim()
+  if (userError || !authenticatedUserId || !UUID_STRICT_RE.test(authenticatedUserId)) {
+    throw new Error('Sign in before uploading listing images.')
+  }
+  if (authenticatedUserId.toLowerCase() !== userId.trim().toLowerCase()) {
+    throw new Error('Listing images must belong to your own uploads.')
+  }
+
+  const { data: sessionData, error: sessionError } = await client.auth.getSession()
+  const accessToken = sessionData?.session?.access_token?.trim()
+  if (sessionError || !accessToken) {
+    throw new Error('Sign in again before uploading listing images.')
+  }
+
+  const baseUrl = (deps.supabaseUrl ?? supabaseUrl).trim().replace(/\/+$/, '')
+  const apikey = (deps.supabaseAnonKey ?? supabaseAnonKey).trim()
+  if (!baseUrl || !apikey) {
+    throw new Error('CAMPUS is not connected.')
+  }
+
+  const fileProblem = validateMarketplaceImageFile(file)
+  if (fileProblem) throw new Error(fileProblem)
+
+  const originConfig = resolveOriginConfig(deps.originConfig)
+  const audience: ListingAudience = deps.audience ?? 'college'
+  const useHybrid = deps.hybridEnabled ?? isHybridMediaEnabled()
+  const doFetch = deps.fetchFn ?? fetch
+  const verifyEndpoint = `${baseUrl}/functions/v1/marketplace-media-verify`
+
+  let verifyRes: Response
+  const prepared = await (deps.prepareImageFn ?? (f => prepareImageFile(f, 'marketplace', { maxEdge: 1600, quality: 0.82 })))(file)
+  const preparedProblem = validateMarketplaceImageFile(prepared)
+  if (preparedProblem) throw new Error(preparedProblem)
+
+  if (useHybrid && audience === 'global') {
+    const form = new FormData()
+    form.append('file', prepared, prepared.name || 'listing.jpg')
+    form.append('audience', 'global')
+    verifyRes = await doFetch(verifyEndpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        apikey,
+      },
+      body: form,
+    })
+  } else {
+    const extHint = prepared.name.split('.').pop()?.trim().toLowerCase() ?? ''
+    const intentRes = await doFetch(verifyEndpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`,
+        apikey,
+      },
+      body: JSON.stringify({
+        action: 'init_supabase_upload',
+        contentType: prepared.type,
+        ...(extHint ? { ext: extHint } : {}),
+      }),
+    })
+    const intentPayload = (await intentRes.json().catch(() => null)) as {
+      ok?: boolean
+      error?: string
+      intentId?: string
+      objectKey?: string
+      canonicalUrl?: string
+    } | null
+    if (!intentRes.ok || !intentPayload?.ok || !intentPayload.intentId || !intentPayload.objectKey) {
+      throw new Error(friendlyVerifyError(intentPayload?.error))
+    }
+
+    const uploader = deps.uploadFn ?? ((uid: string, f: File, objectPath?: string) =>
+      uploadImageMedia(uid, f, { purpose: 'marketplace', audience: 'public', hybridEnabled: false, objectPath }))
+    const uploaded = await uploader(authenticatedUserId, prepared, intentPayload.objectKey)
+    if (!uploaded?.url || typeof uploaded.url !== 'string') {
+      throw new Error('Listing image upload did not return a valid URL.')
+    }
+    const [preVerifiedRef] = assertMarketplaceImagesForOwner(
+      [uploaded.url],
+      authenticatedUserId,
+      originConfig,
+      audience,
+    )
+    verifyRes = await doFetch(verifyEndpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`,
+        apikey,
+      },
+      body: JSON.stringify({
+        action: 'verify_supabase',
+        intentId: intentPayload.intentId,
+        mediaUrl: preVerifiedRef.canonicalUrl,
+      }),
+    })
+  }
+
+  const verifyPayload = (await verifyRes.json().catch(() => null)) as {
+    ok?: boolean
+    error?: string
+    assetId?: string
+    canonicalUrl?: string
+  } | null
+
+  if (!verifyRes.ok) {
+    throw new Error(friendlyVerifyError(verifyPayload?.error))
+  }
+  if (
+    !verifyPayload?.ok ||
+    typeof verifyPayload.assetId !== 'string' ||
+    !UUID_STRICT_RE.test(verifyPayload.assetId.trim()) ||
+    typeof verifyPayload.canonicalUrl !== 'string'
+  ) {
+    throw new Error('Could not verify marketplace image registration.')
+  }
+
+  const [verifiedRef] = assertMarketplaceImagesForOwner(
+    [verifyPayload.canonicalUrl],
+    authenticatedUserId,
+    originConfig,
+    audience,
+  )
+  return verifiedRef.canonicalUrl
+}
+
+export async function createListing(
+  input: ListingInput,
+  asDraft = false,
+  deps: MarketplaceClientDeps = {},
+): Promise<string> {
+  const client = deps.client === undefined ? (supabase as unknown as MarketplaceClientLike | null) : deps.client
+  if (!client) throw new Error('CAMPUS is not connected.')
+  const originConfig = resolveOriginConfig(deps.originConfig)
+  const validatedImages = await prepareListingImages(input.images, client, originConfig, input.audience)
+  const { data, error } = await client.rpc('create_listing', {
     p_title: input.title,
     p_description: input.description,
     p_category: input.category,
@@ -279,19 +521,29 @@ export async function createListing(input: ListingInput, asDraft = false): Promi
     p_budget_max: input.budgetMax,
     p_exchange_for: input.exchangeFor,
     p_exchange_cash: input.exchangeCash,
-    p_images: input.images,
+    p_images: validatedImages,
     p_audience: input.audience,
     p_handover: input.handover,
     p_handover_spot: input.handoverSpot || null,
     p_status: asDraft ? 'draft' : 'active',
   })
   if (error) throw new Error(friendlyMessage(error))
-  return data as string
+  if (typeof data !== 'string' || !data.trim()) {
+    throw new Error('The listing could not be created.')
+  }
+  return data
 }
 
-export async function updateListing(id: string, input: ListingInput): Promise<void> {
-  if (!supabase) throw new Error('CAMPUS is not connected.')
-  const { error } = await supabase.rpc('update_listing', {
+export async function updateListing(
+  id: string,
+  input: ListingInput,
+  deps: MarketplaceClientDeps = {},
+): Promise<void> {
+  const client = deps.client === undefined ? (supabase as unknown as MarketplaceClientLike | null) : deps.client
+  if (!client) throw new Error('CAMPUS is not connected.')
+  const originConfig = resolveOriginConfig(deps.originConfig)
+  const validatedImages = await prepareListingImages(input.images, client, originConfig, input.audience)
+  const { error } = await client.rpc('update_listing', {
     p_id: id,
     p_title: input.title,
     p_description: input.description,
@@ -306,7 +558,7 @@ export async function updateListing(id: string, input: ListingInput): Promise<vo
     p_budget_max: input.budgetMax,
     p_exchange_for: input.exchangeFor,
     p_exchange_cash: input.exchangeCash,
-    p_images: input.images,
+    p_images: validatedImages,
     p_audience: input.audience,
     p_handover: input.handover,
     p_handover_spot: input.handoverSpot || null,

@@ -1,0 +1,811 @@
+import { useCallback, useEffect, useState } from 'react'
+import {
+  AlertTriangle,
+  BadgeCheck,
+  Clock,
+  ExternalLink,
+  FileText,
+  History,
+  Info,
+  ShieldAlert,
+  ShieldCheck,
+  Trash2,
+  Upload,
+} from 'lucide-react'
+import {
+  ORG_TYPE_LABELS,
+  ORG_TYPES,
+  ORG_VERIFICATION_LABELS,
+  ORG_VERIFICATION_REQUEST_LABELS,
+  canManageOrg,
+  deleteOrgVerificationDoc,
+  fetchOrgVerificationStatus,
+  getSignedOrgVerificationDocUrl,
+  peekOrgVerificationStatus,
+  submitOrgVerification,
+  updateOrgVerificationDraft,
+  uploadOrgVerificationDoc,
+  validateOrgVerificationInput,
+  validateVerificationDocFile,
+  withdrawOrgVerification,
+  type OrgType,
+  type OrgVerificationDocRef,
+  type OrgVerificationStatusPayload,
+  type Organization,
+} from '../../lib/organizations'
+
+const DOC_TYPES = [
+  { value: 'registration_certificate', label: 'Registration / Incorporation Certificate' },
+  { value: 'official_letterhead', label: 'Official Authorization Letter' },
+  { value: 'institutional_id', label: 'College / Faculty Endorsement' },
+  { value: 'supporting_document', label: 'Other Supporting Document' },
+] as const
+
+const ACTION_LABELS: Record<string, string> = {
+  draft_saved: 'Saved verification draft',
+  submitted: 'Submitted verification request',
+  resubmitted: 'Resubmitted updated request',
+  withdrawn: 'Withdrew verification request',
+  marked_under_review: 'Reviewer started evaluation',
+  info_requested: 'Reviewer requested more information',
+  approved: 'Organization verified',
+  rejected: 'Verification rejected',
+  org_suspended: 'Verified status suspended',
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+function formatShortDate(iso: string | null | undefined): string {
+  if (!iso) return ''
+  try {
+    return new Date(iso).toLocaleString(undefined, {
+      dateStyle: 'medium',
+      timeStyle: 'short',
+    })
+  } catch {
+    return iso
+  }
+}
+
+export type OrgVerificationPanelProps = {
+  organization: Organization
+  currentUserId: string | null
+  onRefreshOrganizations: () => Promise<void>
+  flash: (msg: string) => void
+}
+
+export function OrgVerificationPanel({
+  organization,
+  currentUserId,
+  onRefreshOrganizations,
+  flash,
+}: OrgVerificationPanelProps) {
+  const canManage = canManageOrg(organization.my_role)
+
+  const [payload, setPayload] = useState<OrgVerificationStatusPayload | null>(() =>
+    canManage ? peekOrgVerificationStatus(organization.id) : null,
+  )
+  const [loading, setLoading] = useState(false)
+  const [loadError, setLoadError] = useState<string | null>(null)
+
+  const [legalName, setLegalName] = useState(organization.name)
+  const [orgType, setOrgType] = useState<OrgType>(organization.org_type)
+  const [officialWebsite, setOfficialWebsite] = useState(organization.website_url ?? '')
+  const [officialEmail, setOfficialEmail] = useState(organization.contact_email ?? '')
+  const [contactName, setContactName] = useState('')
+  const [contactRole, setContactRole] = useState('')
+  const [contactEmail, setContactEmail] = useState(organization.contact_email ?? '')
+  const [contactPhone, setContactPhone] = useState('')
+  const [regNumber, setRegNumber] = useState('')
+  const [description, setDescription] = useState(organization.description ?? '')
+  const [docs, setDocs] = useState<OrgVerificationDocRef[]>([])
+  const [docType, setDocType] = useState<string>('registration_certificate')
+
+  const [uploading, setUploading] = useState(false)
+  const [busyAction, setBusyAction] = useState<'draft' | 'submit' | 'withdraw' | null>(null)
+  const [confirmSubmit, setConfirmSubmit] = useState(false)
+  const [confirmWithdraw, setConfirmWithdraw] = useState(false)
+  const [formError, setFormError] = useState<string | null>(null)
+  const [openingDocPath, setOpeningDocPath] = useState<string | null>(null)
+
+  const syncFormFromPayload = useCallback(
+    (next: OrgVerificationStatusPayload | null) => {
+      const req = next?.latest_request
+      if (req) {
+        setLegalName(req.legal_name || organization.name)
+        setOrgType(req.organization_type || organization.org_type)
+        setOfficialWebsite(req.official_website ?? organization.website_url ?? '')
+        setOfficialEmail(req.official_email ?? organization.contact_email ?? '')
+        setContactName(req.contact_person_name ?? '')
+        setContactRole(req.contact_person_role ?? '')
+        setContactEmail(req.contact_email || organization.contact_email || '')
+        setContactPhone(req.contact_phone ?? '')
+        setRegNumber(req.registration_number ?? '')
+        setDescription(req.description ?? organization.description ?? '')
+        setDocs(Array.isArray(req.document_references) ? req.document_references : [])
+      } else {
+        setLegalName(organization.name)
+        setOrgType(organization.org_type)
+        setOfficialWebsite(organization.website_url ?? '')
+        setOfficialEmail(organization.contact_email ?? '')
+        setContactName('')
+        setContactRole('')
+        setContactEmail(organization.contact_email ?? '')
+        setContactPhone('')
+        setRegNumber('')
+        setDescription(organization.description ?? '')
+        setDocs([])
+      }
+      setConfirmSubmit(false)
+      setConfirmWithdraw(false)
+      setFormError(null)
+    },
+    [organization],
+  )
+
+  const loadStatus = useCallback(
+    async (force = false) => {
+      if (!canManage) return
+      const cached = peekOrgVerificationStatus(organization.id)
+      if (cached && !force) {
+        setPayload(cached)
+        syncFormFromPayload(cached)
+      }
+      setLoading(!cached || force)
+      setLoadError(null)
+      try {
+        const res = await fetchOrgVerificationStatus(organization.id, force)
+        setPayload(res)
+        syncFormFromPayload(res)
+      } catch (err) {
+        setLoadError(err instanceof Error ? err.message : 'Could not load verification status.')
+      } finally {
+        setLoading(false)
+      }
+    },
+    [canManage, organization.id, syncFormFromPayload],
+  )
+
+  useEffect(() => {
+    void loadStatus(false)
+  }, [loadStatus])
+
+  if (!canManage) {
+    return (
+      <div style={{ marginTop: 14 }} className="org-stack">
+        <div className="org-verif-info-box">
+          <ShieldCheck size={16} />
+          <div>
+            <b>Status: {ORG_VERIFICATION_LABELS[organization.verification_status]}</b>
+            <p className="org-muted">
+              Only organization owners and admins can submit or inspect verification documents.
+              Organization verification confirms authentic entities on CAMPUS and stays separate
+              from student accounts and platform staff permissions.
+            </p>
+          </div>
+        </div>
+      </div>
+    )
+  }
+
+  const verifStatus = payload?.verification_status ?? organization.verification_status
+  const latestReq = payload?.latest_request ?? null
+  const reqStatus = latestReq?.status ?? null
+  const history = payload?.history ?? []
+
+  const isLockedInReview = reqStatus === 'pending' || reqStatus === 'under_review'
+  const isVerified = verifStatus === 'verified'
+  const isSuspended = verifStatus === 'suspended'
+  const canEditForm =
+    organization.status === 'active' &&
+    !isVerified &&
+    !isSuspended &&
+    !isLockedInReview
+
+  const canWithdraw =
+    reqStatus === 'draft' ||
+    reqStatus === 'pending' ||
+    reqStatus === 'additional_information_required'
+
+  const handleUploadFile = async (file: File | null) => {
+    if (!file) return
+    if (!currentUserId) {
+      setFormError('Sign in to upload verification documents.')
+      return
+    }
+    const issue = validateVerificationDocFile(file)
+    if (issue) {
+      setFormError(issue)
+      return
+    }
+    if (docs.length >= 8) {
+      setFormError('You can attach up to 8 supporting documents.')
+      return
+    }
+    setUploading(true)
+    setFormError(null)
+    try {
+      const ref = await uploadOrgVerificationDoc(organization.id, currentUserId, file, docType)
+      setDocs(prev => [...prev, ref])
+      flash(`Uploaded "${ref.name}". Save draft or submit to include it.`)
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Document upload failed.')
+    } finally {
+      setUploading(false)
+    }
+  }
+
+  const handleRemoveDoc = async (doc: OrgVerificationDocRef) => {
+    if (!canEditForm) return
+    setFormError(null)
+    const isSubmittedDoc =
+      reqStatus === 'additional_information_required' &&
+      Boolean(latestReq?.document_references?.some(d => d.path === doc.path))
+    try {
+      if (!isSubmittedDoc) {
+        await deleteOrgVerificationDoc(doc.path)
+      }
+      setDocs(prev => prev.filter(d => d.path !== doc.path))
+      flash(`Removed "${doc.name}" from this draft.`)
+    } catch {
+      // Even if storage lock preserves evidence file, detaching it from next submission works cleanly
+      setDocs(prev => prev.filter(d => d.path !== doc.path))
+    }
+  }
+
+  const handleOpenDoc = async (docPath: string) => {
+    setOpeningDocPath(docPath)
+    try {
+      const url = await getSignedOrgVerificationDocUrl(docPath, 180)
+      window.open(url, '_blank', 'noopener,noreferrer')
+    } catch (err) {
+      flash(err instanceof Error ? err.message : 'Could not open document link.')
+    } finally {
+      setOpeningDocPath(null)
+    }
+  }
+
+  const buildPayload = () => ({
+    organization_id: organization.id,
+    legal_name: legalName,
+    organization_type: orgType,
+    official_website: officialWebsite || null,
+    official_email: officialEmail || null,
+    contact_person_name: contactName,
+    contact_person_role: contactRole,
+    contact_email: contactEmail,
+    contact_phone: contactPhone || null,
+    registration_number: regNumber || null,
+    description,
+    document_references: docs,
+  })
+
+  const handleSaveDraft = async () => {
+    const formPayload = buildPayload()
+    const issues = validateOrgVerificationInput(formPayload, 'draft')
+    if (issues.length > 0) {
+      setFormError(issues[0])
+      return
+    }
+    setBusyAction('draft')
+    setFormError(null)
+    try {
+      await updateOrgVerificationDraft(formPayload)
+      await loadStatus(true)
+      flash('Verification draft saved.')
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Could not save verification draft.')
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const handleSubmitVerification = async () => {
+    const formPayload = buildPayload()
+    const issues = validateOrgVerificationInput(formPayload, 'submit')
+    if (issues.length > 0) {
+      setFormError(issues[0])
+      setConfirmSubmit(false)
+      return
+    }
+    if (!confirmSubmit) {
+      setFormError(null)
+      setConfirmSubmit(true)
+      return
+    }
+    setBusyAction('submit')
+    setFormError(null)
+    try {
+      await submitOrgVerification(formPayload)
+      setConfirmSubmit(false)
+      await Promise.all([loadStatus(true), onRefreshOrganizations()])
+      flash('Verification request submitted for CAMPUS staff review.')
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Could not submit verification request.')
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const handleWithdraw = async () => {
+    if (!confirmWithdraw) {
+      setConfirmWithdraw(true)
+      return
+    }
+    setBusyAction('withdraw')
+    setFormError(null)
+    try {
+      await withdrawOrgVerification(organization.id)
+      setConfirmWithdraw(false)
+      await Promise.all([loadStatus(true), onRefreshOrganizations()])
+      flash('Verification request withdrawn.')
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Could not withdraw verification request.')
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const stepIndex = isVerified
+    ? 4
+    : reqStatus === 'under_review' || reqStatus === 'additional_information_required'
+      ? 2
+      : reqStatus === 'pending'
+        ? 1
+        : reqStatus === 'rejected'
+          ? 3
+          : 0
+
+  return (
+    <div style={{ marginTop: 14 }} className="org-stack">
+      <div className="org-verif-info-box">
+        <Info size={16} style={{ flexShrink: 0, marginTop: 2 }} />
+        <div>
+          <b>What CAMPUS Organization Verification does</b>
+          <p className="org-muted">
+            Verification confirms that an organization workspace officially represents a real
+            college, club, placement cell, company, or organizer. It never modifies student signup
+            and never grants CAMPUS staff console permissions.
+          </p>
+        </div>
+      </div>
+
+      {loadError && (
+        <div className="org-error-banner" role="alert">
+          <span>{loadError}</span>
+        </div>
+      )}
+
+      {loading && !payload && <p className="org-muted">Loading verification records…</p>}
+
+      {isVerified && (
+        <div className="org-verif-banner verified">
+          <BadgeCheck size={18} />
+          <div>
+            <b>Verified Organization</b>
+            <p className="org-muted">
+              Verified on {formatShortDate(payload?.verified_at ?? organization.verified_at)}.
+              Supporting documents remain private in encrypted storage and accessible only to
+              organization owners/admins and authorized reviewers.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {isSuspended && (
+        <div className="org-verif-banner danger">
+          <ShieldAlert size={18} />
+          <div>
+            <b>Verification Suspended</b>
+            <p className="org-muted">
+              This organization&apos;s verified status was suspended by CAMPUS staff. Review the
+              audit timeline below or contact CAMPUS administration.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {reqStatus === 'additional_information_required' && latestReq && (
+        <div className="org-verif-banner warn">
+          <AlertTriangle size={18} />
+          <div>
+            <b>Additional Information Requested</b>
+            <p className="org-muted">
+              {latestReq.review_notes || 'Please update your details and supporting documents below.'}
+            </p>
+          </div>
+        </div>
+      )}
+
+      {verifStatus === 'rejected' && latestReq?.status === 'rejected' && (
+        <div className="org-verif-banner danger">
+          <AlertTriangle size={18} />
+          <div>
+            <b>Verification Request Rejected — Corrections Allowed</b>
+            <p className="org-muted">
+              Reason: {latestReq.rejection_reason || 'Details could not be verified.'}
+              {latestReq.review_notes ? ` (${latestReq.review_notes})` : ''}
+            </p>
+            <p className="org-muted">
+              Update the fields or supporting files below and resubmit. Previous decisions remain in
+              the audit trail.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {!isVerified && !isSuspended && reqStatus && reqStatus !== 'draft' && reqStatus !== 'withdrawn' && (
+        <div className="org-verif-stepper" aria-label="Verification review progress">
+          {['Details', 'Submitted', 'In Review', 'Decision'].map((label, idx) => (
+            <div
+              key={label}
+              className={`org-verif-step${stepIndex >= idx + 1 ? ' done' : ''}${
+                stepIndex === idx + 1 ? ' current' : ''
+              }`}
+            >
+              <span>{idx + 1}</span>
+              <small>{label}</small>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {isLockedInReview && latestReq && (
+        <div className="org-verif-info-box">
+          <Clock size={16} />
+          <div style={{ flex: 1 }}>
+            <b>
+              Current Request: {ORG_VERIFICATION_REQUEST_LABELS[latestReq.status]}
+            </b>
+            <p className="org-muted">
+              Submitted {formatShortDate(latestReq.submitted_at || latestReq.created_at)} for{' '}
+              <b>{latestReq.legal_name}</b>. Editing is paused while CAMPUS reviewers evaluate your
+              documents.
+            </p>
+          </div>
+          {canWithdraw && (
+            <div className="org-btn-row">
+              {confirmWithdraw ? (
+                <>
+                  <button
+                    type="button"
+                    className="org-btn-danger"
+                    disabled={busyAction === 'withdraw'}
+                    onClick={() => void handleWithdraw()}
+                  >
+                    {busyAction === 'withdraw' ? 'Withdrawing…' : 'Confirm Withdraw'}
+                  </button>
+                  <button
+                    type="button"
+                    className="org-btn-secondary"
+                    onClick={() => setConfirmWithdraw(false)}
+                  >
+                    Cancel
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  className="org-btn-secondary"
+                  onClick={() => setConfirmWithdraw(true)}
+                >
+                  Withdraw Request
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      <div className="org-form">
+        {formError && (
+          <div className="org-error-banner" role="alert">
+            <span>{formError}</span>
+          </div>
+        )}
+
+        <div className="org-section-label">1. Official Organization Identity</div>
+        <div className="org-form-grid">
+          <div className="org-field">
+            <label htmlFor="verif-legal-name">Official / Registered Legal Name</label>
+            <input
+              id="verif-legal-name"
+              disabled={!canEditForm || busyAction !== null}
+              value={legalName}
+              onChange={e => setLegalName(e.target.value)}
+              placeholder="e.g. COEP Technological University Robotics Society"
+            />
+          </div>
+          <div className="org-field">
+            <label htmlFor="verif-org-type">Organization Category</label>
+            <select
+              id="verif-org-type"
+              disabled={!canEditForm || busyAction !== null}
+              value={orgType}
+              onChange={e => setOrgType(e.target.value as OrgType)}
+            >
+              {ORG_TYPES.map(t => (
+                <option key={t} value={t}>
+                  {ORG_TYPE_LABELS[t]}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="org-field">
+            <label htmlFor="verif-reg-no">Registration / Affiliation Number (optional)</label>
+            <input
+              id="verif-reg-no"
+              disabled={!canEditForm || busyAction !== null}
+              value={regNumber}
+              onChange={e => setRegNumber(e.target.value)}
+              placeholder="CIN / Trust / AISHE / Society ID"
+            />
+          </div>
+          <div className="org-field">
+            <label htmlFor="verif-website">Official Website</label>
+            <input
+              id="verif-website"
+              type="url"
+              disabled={!canEditForm || busyAction !== null}
+              value={officialWebsite}
+              onChange={e => setOfficialWebsite(e.target.value)}
+              placeholder="https://organization.edu"
+            />
+          </div>
+          <div className="org-field">
+            <label htmlFor="verif-official-email">Official Organization Domain Email (optional)</label>
+            <input
+              id="verif-official-email"
+              type="email"
+              disabled={!canEditForm || busyAction !== null}
+              value={officialEmail}
+              onChange={e => setOfficialEmail(e.target.value)}
+              placeholder="office@organization.edu"
+            />
+          </div>
+        </div>
+
+        <div className="org-field">
+          <label htmlFor="verif-desc">Verification Statement &amp; Activity Summary</label>
+          <textarea
+            id="verif-desc"
+            rows={3}
+            disabled={!canEditForm || busyAction !== null}
+            value={description}
+            onChange={e => setDescription(e.target.value)}
+            placeholder="Describe your organization, campus affiliation, and purpose on CAMPUS."
+          />
+        </div>
+
+        <div className="org-section-label">2. Authorized Contact Person</div>
+        <div className="org-form-grid">
+          <div className="org-field">
+            <label htmlFor="verif-contact-name">Contact Person Full Name</label>
+            <input
+              id="verif-contact-name"
+              disabled={!canEditForm || busyAction !== null}
+              value={contactName}
+              onChange={e => setContactName(e.target.value)}
+              placeholder="Full legal name"
+            />
+          </div>
+          <div className="org-field">
+            <label htmlFor="verif-contact-role">Role / Designation</label>
+            <input
+              id="verif-contact-role"
+              disabled={!canEditForm || busyAction !== null}
+              value={contactRole}
+              onChange={e => setContactRole(e.target.value)}
+              placeholder="e.g. Faculty Advisor, Placement Officer, Founder"
+            />
+          </div>
+          <div className="org-field">
+            <label htmlFor="verif-contact-email">Direct Contact Email</label>
+            <input
+              id="verif-contact-email"
+              type="email"
+              disabled={!canEditForm || busyAction !== null}
+              value={contactEmail}
+              onChange={e => setContactEmail(e.target.value)}
+              placeholder="contact@organization.edu"
+            />
+          </div>
+          <div className="org-field">
+            <label htmlFor="verif-contact-phone">Direct Phone (optional)</label>
+            <input
+              id="verif-contact-phone"
+              disabled={!canEditForm || busyAction !== null}
+              value={contactPhone}
+              onChange={e => setContactPhone(e.target.value)}
+              placeholder="+91 98XXXXXXXX"
+            />
+          </div>
+        </div>
+
+        <div className="org-section-label">3. Supporting Verification Documents (Private)</div>
+        <p className="org-muted" style={{ marginTop: -6 }}>
+          Stored in a private bucket accessible only to your organization&apos;s admins and CAMPUS
+          reviewers via expiring signed links (PDF, PNG, JPEG, or WebP, max 10 MB each).
+        </p>
+
+        {canEditForm && (
+          <div className="org-form-grid" style={{ alignItems: 'end' }}>
+            <div className="org-field">
+              <label htmlFor="verif-doc-type">Document Type</label>
+              <select
+                id="verif-doc-type"
+                value={docType}
+                onChange={e => setDocType(e.target.value)}
+                disabled={uploading || busyAction !== null}
+              >
+                {DOC_TYPES.map(dt => (
+                  <option key={dt.value} value={dt.value}>
+                    {dt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="org-field">
+              <label htmlFor="verif-doc-upload">Upload Document ({docs.length}/8)</label>
+              <label className="org-btn-secondary" style={{ justifyContent: 'center' }}>
+                <Upload size={14} />
+                <span>{uploading ? 'Uploading…' : 'Choose PDF or Image'}</span>
+                <input
+                  id="verif-doc-upload"
+                  type="file"
+                  accept="application/pdf,image/jpeg,image/png,image/webp"
+                  disabled={uploading || busyAction !== null || docs.length >= 8}
+                  style={{ display: 'none' }}
+                  onChange={e => {
+                    const f = e.target.files?.[0] ?? null
+                    e.target.value = ''
+                    void handleUploadFile(f)
+                  }}
+                />
+              </label>
+            </div>
+          </div>
+        )}
+
+        {docs.length === 0 ? (
+          <p className="org-muted">No verification documents uploaded yet.</p>
+        ) : (
+          <div className="org-list">
+            {docs.map(doc => (
+              <div className="org-list-row" key={doc.path}>
+                <div className="org-list-user">
+                  <span className="ws-avatar">
+                    <FileText size={15} />
+                  </span>
+                  <div className="org-list-user-copy">
+                    <b>{doc.name}</b>
+                    <small>
+                      {doc.doc_type.replace(/_/g, ' ')} · {formatBytes(doc.size_bytes)}
+                    </small>
+                  </div>
+                </div>
+                <div className="org-btn-row">
+                  <button
+                    type="button"
+                    className="org-btn-secondary"
+                    disabled={openingDocPath === doc.path}
+                    onClick={() => void handleOpenDoc(doc.path)}
+                  >
+                    <ExternalLink size={13} />
+                    <span>{openingDocPath === doc.path ? 'Opening…' : 'View'}</span>
+                  </button>
+                  {canEditForm && (
+                    <button
+                      type="button"
+                      className="org-btn-danger"
+                      onClick={() => void handleRemoveDoc(doc)}
+                      title="Remove document"
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {canEditForm && (
+          <div className="org-stack" style={{ marginTop: 6 }}>
+            {confirmSubmit && (
+              <div className="org-verif-banner warn">
+                <ShieldCheck size={17} />
+                <div style={{ flex: 1 }}>
+                  <b>Confirm Submission</b>
+                  <p className="org-muted">
+                    Confirm that all legal details and uploaded documents accurately represent{' '}
+                    <b>{organization.name}</b>. Editing locks while staff review your request.
+                  </p>
+                </div>
+              </div>
+            )}
+            <div className="org-btn-row">
+              <button
+                type="button"
+                className="org-btn-secondary"
+                disabled={busyAction !== null || uploading}
+                onClick={() => void handleSaveDraft()}
+              >
+                {busyAction === 'draft' ? 'Saving Draft…' : 'Save Draft'}
+              </button>
+              <button
+                type="button"
+                className="org-btn-primary"
+                disabled={busyAction !== null || uploading}
+                onClick={() => void handleSubmitVerification()}
+              >
+                {busyAction === 'submit'
+                  ? 'Submitting…'
+                  : confirmSubmit
+                    ? 'Confirm & Submit Verification'
+                    : verifStatus === 'rejected' || reqStatus === 'additional_information_required'
+                      ? 'Resubmit for Verification'
+                      : 'Submit for Verification'}
+              </button>
+              {confirmSubmit && (
+                <button
+                  type="button"
+                  className="org-btn-secondary"
+                  disabled={busyAction !== null}
+                  onClick={() => setConfirmSubmit(false)}
+                >
+                  Cancel
+                </button>
+              )}
+              {reqStatus === 'additional_information_required' && canWithdraw && (
+                <button
+                  type="button"
+                  className="org-btn-secondary"
+                  disabled={busyAction !== null}
+                  onClick={() => void handleWithdraw()}
+                >
+                  {confirmWithdraw ? 'Confirm Withdraw' : 'Withdraw Request'}
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+
+      <div style={{ marginTop: 8 }}>
+        <div className="org-section-label">
+          <History size={13} style={{ verticalAlign: 'middle', marginRight: 5 }} />
+          Verification History ({history.length})
+        </div>
+        {history.length === 0 ? (
+          <p className="org-muted">No verification activity recorded yet.</p>
+        ) : (
+          <div className="org-list">
+            {history.map(item => (
+              <div className="org-list-row" key={item.id}>
+                <div className="org-list-user-copy">
+                  <b>{ACTION_LABELS[item.action] ?? item.action}</b>
+                  <small>
+                    {item.actor_name || (item.actor_username ? `@${item.actor_username}` : item.actor_kind)}
+                    {' · '}
+                    {formatShortDate(item.created_at)}
+                    {item.new_org_status && item.previous_org_status !== item.new_org_status
+                      ? ` · Status: ${item.previous_org_status ?? '—'} → ${item.new_org_status}`
+                      : ''}
+                  </small>
+                  {item.notes && <small style={{ color: 'var(--ink)' }}>Note: {item.notes}</small>}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
+
+export default OrgVerificationPanel

@@ -7,6 +7,7 @@ import {
 import * as ev from '../lib/events'
 import * as db from '../lib/db'
 import * as cm from '../lib/communities'
+import * as orgsApi from '../lib/organizations'
 import { friendlyMessage, College } from '../lib/db'
 
 type Props = {
@@ -14,6 +15,7 @@ type Props = {
   colleges: College[]
   myCollegeId: string | null
   identityId: string
+  defaultOrganizationId?: string | null
   notify: (message: string) => void
   onClose: () => void
   onDone: (slug: string | null, title: string, published: boolean) => void
@@ -61,6 +63,7 @@ const emptyState = {
   regType: 'registration' as ev.EventRegType,
   format: 'offline' as ev.EventFormat,
   clubId: '' as string,
+  organizationId: '' as string,
   venue: '',
   venueAddress: '',
   city: '',
@@ -83,7 +86,7 @@ const emptyState = {
 }
 
 export default function CreateEventWizard({
-  editing, colleges, myCollegeId, identityId, notify, onClose, onDone,
+  editing, colleges, myCollegeId, identityId, defaultOrganizationId = null, notify, onClose, onDone,
 }: Props) {
   // fixed dialog — lock the page behind it so backdrop drags don't scroll
   // the events page / feed underneath (same rule as CreateListingWizard)
@@ -91,16 +94,22 @@ export default function CreateEventWizard({
   const [step, setStep] = useState(0)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [state, setState] = useState({ ...emptyState })
+  const [state, setState] = useState(() => ({
+    ...emptyState,
+    organizationId: defaultOrganizationId ?? '',
+  }))
   const [detailSnapshot, setDetailSnapshot] = useState<Snapshot | null>(null)
   const [managed, setManaged] = useState<ManagedCommunity[]>([])
+  const [managedOrgs, setManagedOrgs] = useState<orgsApi.Organization[]>([])
   const [coverBusy, setCoverBusy] = useState(false)
 
-  // 0062: group / campus scopes come from the caller's OWN college row — the
+  const selectedOrg = managedOrgs.find(o => o.id === state.organizationId) ?? null
+  const activeCollegeId = selectedOrg?.college_id ?? myCollegeId
+  // 0062: group / campus scopes come from the active college row — the
   // database re-derives them (colleges.institution_group_id, campus sets) and
   // refuses an event whose college has neither, so nothing here can overstate
   // reach.
-  const myCollegeRow = colleges.find(c => c.id === myCollegeId) ?? null
+  const myCollegeRow = colleges.find(c => c.id === activeCollegeId) ?? null
   const myGroup = myCollegeRow?.group_name?.trim() || null
   const myCampus = myCollegeRow?.locality?.trim() || null
 
@@ -126,6 +135,7 @@ export default function CreateEventWizard({
           coverUrl: detail.cover_url,
           collegeId: detail.audience === 'college' ? detail.college_id : null,
           clubId: detail.club_id,
+          organizationId: detail.organization_id ?? null,
           audience: detail.audience,
           regEligibility: detail.reg_eligibility,
           regType: detail.reg_type,
@@ -164,6 +174,7 @@ export default function CreateEventWizard({
           regType: snap.regType,
           format: snap.format,
           clubId: snap.clubId ?? '',
+          organizationId: snap.organizationId ?? '',
           venue: snap.venue ?? '',
           venueAddress: snap.venueAddress ?? '',
           city: snap.city ?? '',
@@ -190,19 +201,27 @@ export default function CreateEventWizard({
     return () => { cancelled = true }
   }, [editing])
 
-  /* Communities the organizer may act for — real membership roles only. */
+  /* Communities & Organizations the organizer may act for — real roles only. */
   useEffect(() => {
     if (!identityId) return
     let cancelled = false
     void (async () => {
       try {
-        const rows = await cm.listCommunities({ membership: 'member', limit: 60 })
+        const [clubRows, orgRows] = await Promise.all([
+          cm.listCommunities({ membership: 'member', limit: 60 }).catch(() => []),
+          orgsApi.fetchMyOrganizations().catch(() => []),
+        ])
         if (cancelled) return
-        setManaged(rows
+        setManaged(clubRows
           .filter(c => c.my_role === 'owner' || c.my_role === 'moderator')
           .map(c => ({ id: c.id, name: c.name })))
+        setManagedOrgs(orgRows.filter(
+          o => o.status === 'active'
+            && o.verification_status !== 'suspended'
+            && orgsApi.canManageOrgEvents(o.my_role),
+        ))
       } catch {
-        if (!cancelled) setManaged([])
+        if (!cancelled) { setManaged([]); setManagedOrgs([]) }
       }
     })()
     return () => { cancelled = true }
@@ -233,11 +252,11 @@ export default function CreateEventWizard({
     }
     if (index === 3) {
       if (state.audience === 'community' && !state.clubId) return 'Choose the community this event belongs to — only ones you own or moderate can host.'
-      if (state.audience === 'college' && !myCollegeId) return 'Add your college on your profile first — college events need a declared college.'
-      if (state.audience === 'group' && !myCollegeId) return 'Add your college on your profile first — a group event is posted from your college.'
-      if (state.audience === 'group' && !myGroup) return 'Your college is not part of an institution group, so a group-wide event is not possible.'
-      if (state.audience === 'campus' && !myCollegeId) return 'Add your college on your profile first — a campus event is posted from your college.'
-      if (state.audience === 'campus' && !myCampus) return 'Your college has no verified campus, so a campus-wide event is not possible.'
+      if (state.audience === 'college' && !activeCollegeId) return 'Add your college on your profile (or link your organization to a college) first.'
+      if (state.audience === 'group' && !activeCollegeId) return 'A group event needs an associated college.'
+      if (state.audience === 'group' && !myGroup) return 'The associated college is not part of an institution group, so a group-wide event is not possible.'
+      if (state.audience === 'campus' && !activeCollegeId) return 'A campus event needs an associated college.'
+      if (state.audience === 'campus' && !myCampus) return 'The associated college has no verified campus, so a campus-wide event is not possible.'
       return null
     }
     if (index === 4) {
@@ -284,8 +303,9 @@ export default function CreateEventWizard({
     category: state.category,
     tags: state.tags.split(',').map(tag => tag.trim()).filter(Boolean),
     coverUrl: state.coverUrl || null,
-    collegeId: ['college', 'group', 'campus'].includes(state.audience) ? myCollegeId : null,
+    collegeId: ['college', 'group', 'campus'].includes(state.audience) ? activeCollegeId : null,
     clubId: state.audience === 'community' ? state.clubId : null,
+    organizationId: state.organizationId || null,
     audience: state.audience,
     regEligibility: state.audience === 'community' ? 'community' : (state.audience === 'group' || state.audience === 'campus' ? 'everyone' : state.regEligibility),
     regType: state.regType,
@@ -534,6 +554,35 @@ export default function CreateEventWizard({
 
           {step === 3 && (
             <div className="form-stack">
+              {managedOrgs.length > 0 && (
+                <label className="form-field">
+                  <span>Host identity (Student personal event vs Official Organization)</span>
+                  <select
+                    value={state.organizationId}
+                    onChange={e => {
+                      const nextOrg = e.target.value
+                      setState(prev => ({
+                        ...prev,
+                        organizationId: nextOrg,
+                        clubId: nextOrg ? '' : prev.clubId,
+                        audience: nextOrg && prev.audience === 'community' ? 'public' : prev.audience,
+                      }))
+                    }}
+                  >
+                    <option value="">Personal student event</option>
+                    {managedOrgs.map(org => (
+                      <option key={org.id} value={org.id}>
+                        {org.name} ({org.verification_status === 'verified' ? 'Verified Official' : 'Draft only until verified'})
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+              {selectedOrg && selectedOrg.verification_status !== 'verified' && (
+                <p className="form-note">
+                  <Lock size={13}/> <b>{selectedOrg.name}</b> is currently <b>{selectedOrg.verification_status}</b>. You can save drafts now, and publish once CAMPUS verification is approved.
+                </p>
+              )}
               <div className="form-field">
                 <span>Audience — who can discover it *</span>
                 <div className="scope-grid">
@@ -542,15 +591,17 @@ export default function CreateEventWizard({
                     <span>Eligible CAMPUS students everywhere can discover this event.</span>
                   </button>
                   <button className={`scope-card${state.audience === 'college' ? ' on' : ''}`} onClick={() => set('audience', 'college')}>
-                    <Lock size={16}/><b>My college</b>
-                    <span>{myCollegeId
-                      ? `Only students of ${colleges.find(c => c.id === myCollegeId)?.short_name ?? 'your college'}.`
-                      : 'Set your college on your profile first.'}</span>
+                    <Lock size={16}/><b>{selectedOrg ? 'Organization college' : 'My college'}</b>
+                    <span>{activeCollegeId
+                      ? `Only students of ${colleges.find(c => c.id === activeCollegeId)?.short_name ?? 'the linked college'}.`
+                      : 'Link a college on your profile or organization first.'}</span>
                   </button>
-                  <button className={`scope-card${state.audience === 'community' ? ' on' : ''}`} onClick={() => set('audience', 'community')}>
-                    <Users size={16}/><b>Community</b>
-                    <span>Members of one of your communities only.</span>
-                  </button>
+                  {!state.organizationId && (
+                    <button className={`scope-card${state.audience === 'community' ? ' on' : ''}`} onClick={() => set('audience', 'community')}>
+                      <Users size={16}/><b>Community</b>
+                      <span>Members of one of your communities only.</span>
+                    </button>
+                  )}
                   {myGroup && (
                     <button className={`scope-card${state.audience === 'group' ? ' on' : ''}`} onClick={() => set('audience', 'group')}>
                       <Building2 size={16}/><b>{myGroup} group</b>
@@ -580,9 +631,9 @@ export default function CreateEventWizard({
                   )}
                 </label>
               )}
-              {state.audience === 'college' && myCollegeId && (
+              {state.audience === 'college' && activeCollegeId && (
                 <p className="form-note">
-                  <Lock size={13}/> Students of {colleges.find(c => c.id === myCollegeId)?.name ?? myCollegeId} will discover this event; registration eligibility stays a separate choice on the next step.
+                  <Lock size={13}/> Students of {colleges.find(c => c.id === activeCollegeId)?.name ?? activeCollegeId} will discover this event; registration eligibility stays a separate choice on the next step.
                 </p>
               )}
             </div>
@@ -679,11 +730,22 @@ export default function CreateEventWizard({
                 }{state.format === 'hybrid' ? ' + online' : ''}
               </p>
               <p className="review-line">
+                {selectedOrg ? (
+                  <>
+                    <Building2 size={13}/> Hosted officially by <b>{selectedOrg.name}</b>
+                    {selectedOrg.verification_status !== 'verified' ? ' (unverified — draft only)' : ' (Verified)'}
+                    {' · '}
+                  </>
+                ) : null}
                 {state.audience === 'public'
                   ? <><Globe2 size={13}/> Public — everyone can discover it.</>
                   : state.audience === 'college'
-                    ? <><Lock size={13}/> College-only — {colleges.find(c => c.id === myCollegeId)?.short_name ?? 'your college'} students can discover it.</>
-                    : <><Users size={13}/> Community-only — {managed.find(c => c.id === state.clubId)?.name ?? 'the chosen community'} members.</>}
+                    ? <><Lock size={13}/> College-only — {colleges.find(c => c.id === activeCollegeId)?.short_name ?? 'linked college'} students can discover it.</>
+                    : state.audience === 'group'
+                      ? <><Building2 size={13}/> {myGroup || 'Institution group'} — group-wide event.</>
+                      : state.audience === 'campus'
+                        ? <><MapPin size={13}/> {myCampus || 'Shared campus'} — campus-wide event.</>
+                        : <><Users size={13}/> Community-only — {managed.find(c => c.id === state.clubId)?.name ?? 'the chosen community'} members.</>}
               </p>
               <p className="review-line">
                 {state.regType === 'registration'
@@ -697,7 +759,11 @@ export default function CreateEventWizard({
               )}
               {!editingMode && (
                 <div className="publish-row">
-                  <button className="primary-button" disabled={busy} onClick={() => void submit(true)}>
+                  <button
+                    className="primary-button"
+                    disabled={busy || Boolean(selectedOrg && selectedOrg.verification_status !== 'verified')}
+                    onClick={() => void submit(true)}
+                  >
                     {busy ? <Loader2 size={15} className="spin"/> : <CalendarDays size={15}/>} Publish event
                   </button>
                   <button className="secondary-button" disabled={busy} onClick={() => void submit(false)}>

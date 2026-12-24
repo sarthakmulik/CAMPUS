@@ -27,10 +27,12 @@ import {
   clearSignedMediaSession,
   isPrivateB2VideoUrl,
   isRestrictedExternalMediaUrl,
+  peekSignedMediaUrl,
   refreshSignedMedia,
   requiresSignedMedia,
   resolveSignedMediaList,
   setExternalMediaSignerForTest,
+  setSignedMediaClockForTest,
   signExternalMediaUrl,
 } from '../../src/lib/signedMedia.ts'
 
@@ -341,6 +343,8 @@ test('cancellation aborts cleanly with AbortError and validation rejects bad MIM
 
 test('signedMedia signs BOTH public and college private B2 videos via get-media-url and handles expiry refresh cleanly', async () => {
   clearSignedMediaSession()
+  let now = 1_766_000_000_000
+  setSignedMediaClockForTest(() => now)
   const signedRequests: string[] = []
   let generation = 1
   let revokePublic = false
@@ -393,9 +397,15 @@ test('signedMedia signs BOTH public and college private B2 videos via get-media-
     revokePublic = true
     const afterDelete = await refreshSignedMedia(publicB2InPrivateBucket)
     assert.equal(afterDelete, null)
+    // Within the 60s QA-002 failed-signing cooldown, immediate resolve returns blocked without another HTTP retry storm
     const afterDeleteList = await resolveSignedMediaList([publicB2InPrivateBucket])
     assert.equal(afterDeleteList.blocked, true)
     assert.equal(afterDeleteList.urls[0], '')
+    assert.equal(signedRequests.length, 6)
+
+    // Once the 60s cooldown expires, retrying re-authorizes cleanly against backend state
+    now += 61_000
+    await resolveSignedMediaList([publicB2InPrivateBucket])
     assert.equal(signedRequests.length, 7)
 
     // Session clear purges memory cache immediately so next resolve re-authorizes
@@ -409,6 +419,7 @@ test('signedMedia signs BOTH public and college private B2 videos via get-media-
     assert.equal(denied.blocked, true)
     assert.equal(denied.urls[0], '')
   } finally {
+    setSignedMediaClockForTest(undefined)
     setExternalMediaSignerForTest(undefined)
     clearSignedMediaSession()
   }
@@ -476,5 +487,45 @@ test('uploadChatMedia routes images to private ImageKit, videos/voice/docs to pr
     assert.deepEqual(seenOpts, { chatMessageId: MSG_ID, ttlSeconds: 120 })
   } finally {
     setExternalMediaSignerForTest(undefined)
+  }
+})
+
+test('Pass 7 / executable P6-09 concurrency check: clearSignedMediaSession discards in-flight signing results across account switches', async () => {
+  clearSignedMediaSession()
+  const staleB2 = `${B2_ENDPOINT}/campus-reels-private/posts/college/${UID}/stale-inflight.mp4`
+  let releaseInFlight!: (val: { url: string; expiresIn: number } | null) => void
+  let callIndex = 0
+
+  setExternalMediaSignerForTest(source => {
+    callIndex += 1
+    if (callIndex === 1) {
+      return new Promise(resolve => { releaseInFlight = resolve })
+    }
+    return Promise.resolve({ url: `${source}?fresh=2`, expiresIn: 900 })
+  })
+
+  try {
+    // 1. User A starts signing request (remains in flight)
+    const inflightPromise = resolveSignedMediaList([staleB2])
+    await new Promise(r => setTimeout(r, 10))
+    assert.equal(callIndex, 1)
+
+    // 2. Session switches / clears while User A's signer is still in flight
+    clearSignedMediaSession()
+
+    // 3. Stale User A signer resolves AFTER clearSignedMediaSession()
+    releaseInFlight({ url: `${staleB2}?userA_secret=1`, expiresIn: 900 })
+    await inflightPromise
+
+    // 4. Stale User A URL MUST NOT enter the new session's store
+    assert.equal(peekSignedMediaUrl(staleB2), null)
+
+    // 5. Fresh request after clear authorizes under the new session cleanly
+    const fresh = await resolveSignedMediaList([staleB2])
+    assert.equal(fresh.urls[0], `${staleB2}?fresh=2`)
+    assert.equal(peekSignedMediaUrl(staleB2), `${staleB2}?fresh=2`)
+  } finally {
+    setExternalMediaSignerForTest(undefined)
+    clearSignedMediaSession()
   }
 })

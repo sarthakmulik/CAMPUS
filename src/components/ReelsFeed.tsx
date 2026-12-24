@@ -20,6 +20,7 @@ import { useSavedFlag } from '../lib/bookmarks'
 import { getCachedMediaDims, recordMediaDims } from '../lib/mediaAspect'
 import { prefetchReelsWindow } from '../lib/feedPrefetcher'
 import {
+  peekSignedMediaUrl,
   useSignedMedia,
   useSignedMediaUrl,
 } from '../lib/signedMedia'
@@ -735,7 +736,7 @@ function ReelSlide({
             }}
           />
         )}
-        {src && !videoFailed
+        {src && !videoFailed && !mediaSigned.blocked
           ? <video
               ref={videoRef}
               className={`reel-slide-video${frameReady ? ' ready' : ''}${isLandscape ? ' landscape' : ''}`}
@@ -759,9 +760,12 @@ function ReelSlide({
               onPause={() => { setPlaying(false); setBuffering(false) }}
               onClick={onVideoTap}
               onError={() => {
-                if (!retriedRef.current && post.media?.[0]) {
+                const source = post.media?.[0]
+                if (!retriedRef.current && source) {
                   retriedRef.current = true
-                  void mediaSigned.refresh(post.media[0])
+                  void mediaSigned.refresh(source).then(() => {
+                    if (!peekSignedMediaUrl(source)) setVideoFailed(true)
+                  })
                 } else {
                   setVideoFailed(true)
                 }

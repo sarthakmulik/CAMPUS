@@ -22,8 +22,7 @@ type Props = {
 
 type Photo = { url: string; state: 'uploading' | 'done' | 'error'; message?: string }
 
-const MAX_IMAGES = 8
-const MAX_IMAGE_BYTES = 5 * 1024 * 1024
+const MAX_IMAGES = mk.MARKETPLACE_MAX_IMAGES
 
 const STEPS = ['Item', 'Price', 'Photos', 'Audience', 'Handover', 'Preview'] as const
 
@@ -111,18 +110,15 @@ export default function CreateListingWizard({
     const room = MAX_IMAGES - photos.filter(p => p.state !== 'error').length
     const accepted = Array.from(files).slice(0, room)
     for (const file of accepted) {
-      if (!file.type.startsWith('image/')) {
-        setPhotos(prev => [...prev, { url: '', state: 'error', message: `"${file.name}" is not an image file.` }])
-        continue
-      }
-      if (file.size > MAX_IMAGE_BYTES) {
-        setPhotos(prev => [...prev, { url: '', state: 'error', message: `"${file.name}" is over 5 MB — please use a smaller image.` }])
+      const fileProblem = mk.validateMarketplaceImageFile(file)
+      if (fileProblem) {
+        setPhotos(prev => [...prev, { url: '', state: 'error', message: fileProblem }])
         continue
       }
       const photo: Photo = { url: '', state: 'uploading' }
       setPhotos(prev => [...prev, photo])
       try {
-        const url = await db.uploadMedia(identity.id, file)
+        const url = await mk.uploadListingImage(identity.id, file, { audience: input.audience })
         setPhotos(prev => prev.map(p => (p === photo ? { url, state: 'done' } : p)))
       } catch (err) {
         setPhotos(prev => prev.map(p => (p === photo

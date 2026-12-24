@@ -34,9 +34,11 @@
   "devDependencies": {
     "@capacitor/assets": "^4.0.0",
     "@capacitor/cli": "^8.6.0",
+    "@cf-wasm/photon": "^0.4.2",
     "@types/react": "^18.3.12",
     "@types/react-dom": "^18.3.1",
     "@vitejs/plugin-react": "^4.3.4",
+    "modern-gif": "^2.1.0",
     "typescript": "^5.7.2",
     "vite": "^6.0.5"
   }

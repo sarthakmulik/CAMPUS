@@ -42,6 +42,8 @@ export type CampusView = {
   ctab?: string | null
   /** open event detail slug */
   event?: string | null
+  /** open opportunity detail slug or id */
+  opportunity?: string | null
   /** open marketplace listing slug */
   listing?: string | null
   /** Home subview: the dedicated Confessions feed page is open */
@@ -82,6 +84,7 @@ function normaliseView(view: CampusView): CampusView {
   if (view.community) next.community = view.community
   if (view.ctab) next.ctab = view.ctab
   if (view.event) next.event = view.event
+  if (view.opportunity) next.opportunity = view.opportunity
   if (view.listing) next.listing = view.listing
   if (view.conf && view.nav === 'Home') next.conf = true
   if (view.q) next.q = view.q
@@ -225,6 +228,7 @@ export function viewCoreKey(view: CampusView): string {
     nav: view.nav,
     community: view.community ?? null,
     event: view.event ?? null,
+    opportunity: view.opportunity ?? null,
     listing: view.listing ?? null,
     conf: view.conf ?? null,
     q: view.q ?? null,

@@ -6,9 +6,12 @@ import {
   Ban, RotateCcw, Crown, Search, UserCog, AlertCircle, Clock,
   Flag, AlertTriangle, EyeOff, Eye, Check, X, Sparkles, SlidersHorizontal,
   FileSearch, Image as ImageIcon, Download, Trash2, RefreshCw, ChevronRight,
-  Activity, BellRing, Cpu, Layers,
+  Activity, BellRing, Cpu, Layers, BadgeCheck, CreditCard,
 } from 'lucide-react'
 import { AdsAdmin } from './AdsAdmin'
+import { StaffOrgVerificationTab } from './organizations/StaffOrgVerificationTab'
+import { StaffFinanceTab } from './organizations/StaffFinanceTab'
+import { listOrgVerificationRequests } from '../lib/organizations'
 import AvatarImage from './AvatarImage'
 import { useSignedMedia } from '../lib/signedMedia'
 import * as telemetry from '../lib/telemetry'
@@ -35,6 +38,8 @@ const TABS = [
   { key: 'moderation', label: 'Moderation', icon: Flag },
   { key: 'people', label: 'People', icon: Users },
   { key: 'colleges', label: 'Colleges', icon: Building2 },
+  { key: 'org_verification', label: 'Organization Verification', icon: BadgeCheck },
+  { key: 'finance', label: 'Finance & Billing', icon: CreditCard },
   { key: 'pulse', label: 'Pulse Studio', icon: Sparkles },
   { key: 'algorithm', label: 'Algorithm & AI', icon: SlidersHorizontal },
   { key: 'advertising', label: 'Advertising', icon: Megaphone },
@@ -70,7 +75,16 @@ function initialsFor(name: string | null, fallback: string): string {
   return fallback.slice(0, 2).toUpperCase() || 'CM'
 }
 
-type StaffOps = { ads: boolean; suspend: boolean; provision: boolean; warn: boolean; act: boolean; pulse: boolean }
+type StaffOps = {
+  ads: boolean
+  suspend: boolean
+  provision: boolean
+  warn: boolean
+  act: boolean
+  pulse: boolean
+  orgVerify: boolean
+  finance: boolean
+}
 
 export function StaffConsole({ flash }: { flash: (message: string) => void }) {
   const [tab, setTab] = useState<TabKey>('dashboard')
@@ -78,6 +92,7 @@ export function StaffConsole({ flash }: { flash: (message: string) => void }) {
   const [audit, setAudit] = useState<StaffAuditRow[] | null>(null)
   const [ops, setOps] = useState<StaffOps | null>(null)
   const [openReportsCount, setOpenReportsCount] = useState<number>(0)
+  const [pendingOrgVerifCount, setPendingOrgVerifCount] = useState<number>(0)
   const [loadingShell, setLoadingShell] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
@@ -92,7 +107,7 @@ export function StaffConsole({ flash }: { flash: (message: string) => void }) {
       setLoadingShell(true)
       setError(null)
       try {
-        const [rosterRows, auditRows, adsOp, suspendOp, provisionOp, warnOp, actOp, pulseOp, reportCounts] = await Promise.all([
+        const [rosterRows, auditRows, adsOp, suspendOp, provisionOp, warnOp, actOp, pulseOp, orgVerifyOp, financeOp, reportCounts] = await Promise.all([
           loadStaffRoster(),
           loadStaffAudit(80),
           staffRpc('has_op', { p_op: 'ads.view' }),
@@ -101,14 +116,33 @@ export function StaffConsole({ flash }: { flash: (message: string) => void }) {
           staffRpc('has_op', { p_op: 'moderation.warn' }),
           staffRpc('has_op', { p_op: 'moderation.act' }),
           staffRpc('has_op', { p_op: 'pulse.admin' }),
+          staffRpc('can_review_org_verification', {}).catch(() => false),
+          staffRpc('can_access_staff_finance', { p_op: 'finance.read' }).catch(() => false),
           loadStaffReportCounts().catch(() => null),
         ])
         if (cancelled) return
+        const canVerifyOrgs = orgVerifyOp === true
         setRoster(rosterRows)
         setAudit(auditRows)
-        setOps({ ads: adsOp === true, suspend: suspendOp === true, provision: provisionOp === true, warn: warnOp === true, act: actOp === true, pulse: pulseOp === true })
+        setOps({
+          ads: adsOp === true,
+          suspend: suspendOp === true,
+          provision: provisionOp === true,
+          warn: warnOp === true,
+          act: actOp === true,
+          pulse: pulseOp === true,
+          orgVerify: canVerifyOrgs,
+          finance: financeOp === true,
+        })
         if (reportCounts && typeof reportCounts.open === 'number') {
           setOpenReportsCount(reportCounts.open)
+        }
+        if (canVerifyOrgs) {
+          void listOrgVerificationRequests('pending', '', 50)
+            .then(list => { if (!cancelled) setPendingOrgVerifCount(list.length) })
+            .catch(() => {})
+        } else {
+          setPendingOrgVerifCount(0)
         }
       } catch (err) {
         if (cancelled) return
@@ -163,6 +197,9 @@ export function StaffConsole({ flash }: { flash: (message: string) => void }) {
             {key === 'moderation' && openReportsCount > 0 && (
               <span className="staff-tab-badge">{openReportsCount}</span>
             )}
+            {key === 'org_verification' && pendingOrgVerifCount > 0 && (
+              <span className="staff-tab-badge">{pendingOrgVerifCount}</span>
+            )}
           </button>
         ))}
       </nav>
@@ -198,6 +235,20 @@ export function StaffConsole({ flash }: { flash: (message: string) => void }) {
         <AlgorithmAdminTab busy={busy} setBusy={setBusy} flash={flash}/>
       )}
       {tab === 'colleges' && <CollegesTab flash={flash}/>}
+      {tab === 'org_verification' && (ops?.orgVerify
+        ? <StaffOrgVerificationTab
+            busy={busy}
+            setBusy={setBusy}
+            flash={flash}
+            bump={() => setRefreshTick(t => t + 1)}
+          />
+        : <div className="staff-empty">Your staff scopes do not include organization verification review.</div>)}
+      {tab === 'finance' && (ops?.finance
+        ? <StaffFinanceTab
+            flash={flash}
+            bump={() => setRefreshTick(t => t + 1)}
+          />
+        : <div className="staff-empty">Your staff scopes do not include financial administration.</div>)}
       {tab === 'staff' && (
         <>
           {(ops?.provision || ops) && (

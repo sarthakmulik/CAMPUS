@@ -91,6 +91,9 @@ export function createGetImageKitAuthHandler(deps: GetImageKitAuthDeps) {
     const purpose = typeof body.purpose === 'string' && body.purpose
       ? body.purpose.trim().toLowerCase()
       : 'post'
+    if (purpose === 'marketplace') {
+      return jsonResponse(400, { error: 'marketplace_requires_verified_upload' }, env)
+    }
     if (!ALLOWED_PURPOSES.has(purpose)) {
       return jsonResponse(400, { error: 'invalid_purpose' }, env)
     }
