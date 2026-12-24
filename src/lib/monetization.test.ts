@@ -9,10 +9,22 @@ import { renderToStaticMarkup as renderHtml } from 'react-dom/server.browser'
 
 ;(globalThis as { React?: unknown }).React = React
 
-import { calculateCommissionSplit, formatMinorInr } from './monetization'
+import {
+  calculateCommissionSplit,
+  formatMinorInr,
+  isPaymentsEnabled,
+  startSubscriptionOrder,
+  requestOpportunityPromotion,
+  startPaidCampaignOrder,
+  requestPaymentRefund,
+  createProviderCheckoutSession,
+  issueRefundViaEdge,
+} from './monetization'
+import { isMarketplaceMediaEnabled } from './marketplace'
 import { OrgBillingPanel } from '../components/organizations/OrgBillingPanel'
 import { StaffFinanceTab } from '../components/organizations/StaffFinanceTab'
 import { MyTicketsView, EventTicketingBox } from '../components/EventTicketsPanel'
+import { PaymentCheckoutSheet } from '../components/organizations/PaymentCheckoutSheet'
 import type { Organization } from './organizations'
 
 const ROOT = process.cwd()
@@ -143,4 +155,70 @@ test('Pass 6 monetization panels render safely under SSR without crashes', () =>
     }),
   )
   assert.match(ticketBoxHtml, /Organizer Ticketing/)
+
+  const checkoutSheetHtml = renderHtml(
+    createElement(PaymentCheckoutSheet, {
+      order: {
+        id: 'ord-1',
+        order_number: 'ORD-1',
+        payer_user_id: 'user-1',
+        organization_id: null,
+        order_kind: 'event_ticket',
+        target_id: 'tgt-1',
+        provider: 'unconfigured',
+        provider_order_id: null,
+        provider_payment_id: null,
+        amount_minor: 50000,
+        currency: 'INR',
+        status: 'created',
+        failure_reason: null,
+        expires_at: '2099-01-01T00:00:00Z',
+        paid_at: null,
+        metadata: {},
+        created_at: '2026-12-24T00:00:00Z',
+      },
+      onClose: () => undefined,
+      onVerified: () => undefined,
+      notify: () => undefined,
+    }),
+  )
+  assert.doesNotMatch(checkoutSheetHtml, /Pay with Razorpay/)
+})
+
+test('Pilot launch defaults keep payments/Razorpay/settlements & unverified Marketplace photo upload disabled while enforcing offline-deal notice', async () => {
+  assert.equal(isPaymentsEnabled(), false)
+  assert.equal(isMarketplaceMediaEnabled(), false)
+
+  await assert.rejects(
+    startSubscriptionOrder('org-1', 'starter_org', 'monthly'),
+    /disabled for the initial CAMPUS release/i,
+  )
+  await assert.rejects(
+    requestOpportunityPromotion({ opportunityId: 'opp-1', placementType: 'featured', durationDays: 7 }),
+    /disabled for the initial CAMPUS release/i,
+  )
+  await assert.rejects(
+    startPaidCampaignOrder({ campaignId: 'camp-1', orgId: 'org-1', budgetMinor: 50000 }),
+    /disabled for the initial CAMPUS release/i,
+  )
+  await assert.rejects(
+    requestPaymentRefund({ paymentOrderId: 'ord-1', reason: 'cancelled' }),
+    /disabled for the initial CAMPUS release/i,
+  )
+  await assert.rejects(
+    createProviderCheckoutSession('ord-1'),
+    /disabled for the initial CAMPUS release/i,
+  )
+  await assert.rejects(
+    issueRefundViaEdge('ref-1'),
+    /disabled for the initial CAMPUS release/i,
+  )
+
+  const listingDetailSrc = fs.readFileSync(path.join(ROOT, 'src/components/ListingDetail.tsx'), 'utf8')
+  const wizardSrc = fs.readFileSync(path.join(ROOT, 'src/components/CreateListingWizard.tsx'), 'utf8')
+  const appSrc = fs.readFileSync(path.join(ROOT, 'src/App.tsx'), 'utf8')
+  const offlineNotice = 'Meet the seller, inspect the product and complete your deal offline. CAMPUS does not collect or process payments.'
+  assert.equal(listingDetailSrc.includes(offlineNotice), true)
+  assert.equal(wizardSrc.includes(offlineNotice), true)
+  assert.equal(appSrc.includes(offlineNotice), true)
 })

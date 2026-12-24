@@ -6,6 +6,7 @@ import {
   type MediaCaller,
   type MediaViewerVerifier,
   RateLimiter,
+  type RequestIpMeta,
   UUID_RE,
   clientRateKey,
   handlePreflight,
@@ -290,7 +291,7 @@ export function createGetMediaUrlHandler(deps: GetMediaUrlDeps) {
     nowMs = () => Date.now(),
   } = deps
 
-  return async function handleGetMediaUrl(req: Request): Promise<Response> {
+  return async function handleGetMediaUrl(req: Request, requestMeta?: RequestIpMeta): Promise<Response> {
     const preflight = handlePreflight(req, env)
     if (preflight) return preflight
 
@@ -308,7 +309,7 @@ export function createGetMediaUrlHandler(deps: GetMediaUrlDeps) {
 
     const body = await parseJsonBody(req)
     if (!body) {
-      if (!rateLimiter.allow(clientRateKey(req, caller, 'media-get'), maxPerMin, 60_000, nowMs())) {
+      if (!rateLimiter.allow(clientRateKey(req, caller, 'media-get', env, requestMeta), maxPerMin, 60_000, nowMs())) {
         return jsonResponse(429, { error: 'rate_limited' }, env, { 'Retry-After': '60' })
       }
       return jsonResponse(400, { error: 'bad_json' }, env)
@@ -317,19 +318,19 @@ export function createGetMediaUrlHandler(deps: GetMediaUrlDeps) {
     const isBatch = body.items !== undefined
     if (isBatch) {
       if (!Array.isArray(body.items) || body.items.length === 0 || body.items.length > MAX_BATCH_ITEMS) {
-        if (!rateLimiter.allow(clientRateKey(req, caller, 'media-get'), maxPerMin, 60_000, nowMs())) {
+        if (!rateLimiter.allow(clientRateKey(req, caller, 'media-get', env, requestMeta), maxPerMin, 60_000, nowMs())) {
           return jsonResponse(429, { error: 'rate_limited' }, env, { 'Retry-After': '60' })
         }
         return jsonResponse(400, { error: 'invalid_batch' }, env)
       }
-      const rateKey = clientRateKey(req, caller, 'media-get')
+      const rateKey = clientRateKey(req, caller, 'media-get', env, requestMeta)
       const nowTick = nowMs()
       for (let i = 0; i < body.items.length; i++) {
         if (!rateLimiter.allow(rateKey, maxPerMin, 60_000, nowTick)) {
           return jsonResponse(429, { error: 'rate_limited' }, env, { 'Retry-After': '60' })
         }
       }
-    } else if (!rateLimiter.allow(clientRateKey(req, caller, 'media-get'), maxPerMin, 60_000, nowMs())) {
+    } else if (!rateLimiter.allow(clientRateKey(req, caller, 'media-get', env, requestMeta), maxPerMin, 60_000, nowMs())) {
       return jsonResponse(429, { error: 'rate_limited' }, env, { 'Retry-After': '60' })
     }
 

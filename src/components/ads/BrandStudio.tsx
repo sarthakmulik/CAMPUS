@@ -50,7 +50,7 @@ import AdMediaPlayer from './AdMediaPlayer'
 import QrCodeCard from './QrCodeCard'
 import { PaymentCheckoutSheet } from '../organizations/PaymentCheckoutSheet'
 import { fetchMyOrganizations, canManageOrg, type Organization } from '../../lib/organizations'
-import { startPaidCampaignOrder, type PaymentOrderRecord } from '../../lib/monetization'
+import { isPaymentsEnabled, startPaidCampaignOrder, type PaymentOrderRecord } from '../../lib/monetization'
 
 type StudioTab = 'overview' | 'brand' | 'campaigns' | 'qr'
 
@@ -876,7 +876,7 @@ export function BrandStudio({
                         >
                           <Send size={13}/> Submit for review
                         </button>
-                        {myOrgs.length > 0 && (
+                        {isPaymentsEnabled() && myOrgs.length > 0 && (
                           <button
                             type="button"
                             className="ad-action"
@@ -1068,7 +1068,7 @@ export function BrandStudio({
         </div>
       )}
 
-      {fundTargetCampaign && (
+      {isPaymentsEnabled() && fundTargetCampaign && (
         <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Fund Sponsored Campaign">
           <form
             className="org-card careers-checkout-modal careers-editor-form"
@@ -1122,16 +1122,18 @@ export function BrandStudio({
         </div>
       )}
 
-      <PaymentCheckoutSheet
-        order={fundCheckoutOrder}
-        title="Campaign Budget Checkout"
-        onClose={() => setFundCheckoutOrder(null)}
-        onVerified={() => {
-          setFundCheckoutOrder(null)
-          void refresh()
-        }}
-        notify={flash}
-      />
+      {isPaymentsEnabled() && (
+        <PaymentCheckoutSheet
+          order={fundCheckoutOrder}
+          title="Campaign Budget Checkout"
+          onClose={() => setFundCheckoutOrder(null)}
+          onVerified={() => {
+            setFundCheckoutOrder(null)
+            void refresh()
+          }}
+          notify={flash}
+        />
+      )}
     </section>
   )
 }

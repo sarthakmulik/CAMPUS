@@ -14,6 +14,7 @@ import { useOverlayBackGuard } from '../../lib/navHistory'
 import {
   createProviderCheckoutSession,
   formatMinorInr,
+  isPaymentsEnabled,
   verifyProviderCheckoutPayment,
   type PaymentOrderRecord,
   type ProviderCheckoutResponse,
@@ -84,8 +85,15 @@ export function PaymentCheckoutSheet({
   const orderAmount = order?.amount_minor ?? null
   const orderStatus = order?.status ?? null
 
+  const paymentsEnabled = isPaymentsEnabled()
+
   const initCheckout = useCallback(async () => {
     if (!orderId) return
+    if (!paymentsEnabled) {
+      setPhase('unconfigured')
+      setError('Online payments are disabled for the initial CAMPUS release.')
+      return
+    }
     setPhase('initializing')
     setError(null)
     try {
@@ -121,7 +129,7 @@ export function PaymentCheckoutSheet({
       : order.order_number
 
   const launchRazorpay = async () => {
-    if (!session || session.status !== 'ready' || !session.checkoutKeyId) return
+    if (!paymentsEnabled || !session || session.status !== 'ready' || !session.checkoutKeyId) return
     const loaded = await loadRazorpayScript()
     if (!loaded || !window.Razorpay) {
       setError('Could not load Razorpay Checkout SDK. Check your connection and retry.')

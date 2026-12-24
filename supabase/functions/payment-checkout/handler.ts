@@ -64,6 +64,17 @@ export function createPaymentCheckoutHandler(deps: PaymentCheckoutDeps) {
       return jsonResponse(401, { error: 'unauthorized' }, deps.env)
     }
 
+    if ((deps.env('PAYMENTS_ENABLED') ?? '').trim().toLowerCase() !== 'true') {
+      return jsonResponse(
+        503,
+        {
+          error: 'payments_disabled',
+          message: 'Online payments and settlements are disabled for the initial CAMPUS release.',
+        },
+        deps.env,
+      )
+    }
+
     const db = getServiceDbContext(deps.env, fetcher)
     if (!db) {
       return jsonResponse(503, { error: 'server_misconfigured' }, deps.env)

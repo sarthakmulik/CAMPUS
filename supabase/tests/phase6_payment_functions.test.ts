@@ -53,7 +53,21 @@ test('payment-checkout handler blocks unauthorized callers, returns honest 503 u
   const envBase = {
     SUPABASE_URL: 'https://proj.supabase.co',
     SUPABASE_SERVICE_ROLE_KEY: 'srv_key',
+    PAYMENTS_ENABLED: 'true',
   }
+
+  const disabledHandler = createPaymentCheckoutHandler({
+    env: makeEnv({ SUPABASE_URL: 'https://proj.supabase.co', SUPABASE_SERVICE_ROLE_KEY: 'srv_key' }),
+    verifyAuth: async () => ({ id: 'user-1', jwt: 'jwt', apikey: 'anon' }),
+  })
+  const disabledRes = await disabledHandler(
+    new Request('https://fn.local/payment-checkout', {
+      method: 'POST',
+      body: JSON.stringify({ action: 'create_order', orderId: '11111111-1111-4111-8111-111111111111' }),
+    }),
+  )
+  assert.equal(disabledRes.status, 503)
+  assert.equal(((await disabledRes.json()) as { error: string }).error, 'payments_disabled')
 
   const unauthHandler = createPaymentCheckoutHandler({
     env: makeEnv(envBase),

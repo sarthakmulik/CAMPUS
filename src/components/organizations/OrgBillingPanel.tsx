@@ -18,6 +18,7 @@ import {
   fetchOrgRefunds,
   fetchSubscriptionPlans,
   formatMinorInr,
+  isPaymentsEnabled,
   requestPaymentRefund,
   startSubscriptionOrder,
   type BillingCycle,
@@ -39,6 +40,7 @@ export type OrgBillingPanelProps = {
 
 export function OrgBillingPanel({ organization, notify }: OrgBillingPanelProps) {
   const isAdmin = canManageOrg(organization.my_role)
+  const paymentsOn = isPaymentsEnabled()
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [cycle, setCycle] = useState<BillingCycle>('monthly')
@@ -197,6 +199,13 @@ export function OrgBillingPanel({ organization, notify }: OrgBillingPanelProps) 
       </div>
 
       {/* Plan comparison */}
+      {!paymentsOn && (
+        <div className="org-card" role="status">
+          <p className="org-muted">
+            Paid plans, online payments, commissions, and settlements are disabled for the initial CAMPUS release. Free organization tools remain active.
+          </p>
+        </div>
+      )}
       <div className="org-card careers-editor-form">
         <div className="org-section-head">
           <h4><Sparkles size={15} /> Compare Organization Plans</h4>
@@ -243,7 +252,7 @@ export function OrgBillingPanel({ organization, notify }: OrgBillingPanelProps) 
                   <button
                     type="button"
                     className={isCurrent ? 'org-btn-secondary' : 'org-btn-primary'}
-                    disabled={busyPlan === plan.id || isCurrent}
+                    disabled={busyPlan === plan.id || isCurrent || (price > 0 && !paymentsOn)}
                     onClick={() => void handleSelectPlan(plan.id)}
                   >
                     {busyPlan === plan.id
@@ -252,7 +261,9 @@ export function OrgBillingPanel({ organization, notify }: OrgBillingPanelProps) 
                         ? 'Active Plan'
                         : price === 0
                           ? 'Switch to Free'
-                          : `Upgrade (${formatMinorInr(price)})`}
+                          : !paymentsOn
+                            ? 'Disabled in Pilot'
+                            : `Upgrade (${formatMinorInr(price)})`}
                   </button>
                 )}
               </article>
@@ -280,7 +291,7 @@ export function OrgBillingPanel({ organization, notify }: OrgBillingPanelProps) 
                       </p>
                     </div>
                     <div className="org-btn-row">
-                      {['created', 'pending'].includes(ord.status) && ord.amount_minor > 0 && (
+                      {paymentsOn && ['created', 'pending'].includes(ord.status) && ord.amount_minor > 0 && (
                         <button
                           type="button"
                           className="org-btn-primary"
@@ -289,7 +300,7 @@ export function OrgBillingPanel({ organization, notify }: OrgBillingPanelProps) 
                           Pay Now
                         </button>
                       )}
-                      {ord.status === 'captured' && ord.amount_minor > 0 && (
+                      {paymentsOn && ord.status === 'captured' && ord.amount_minor > 0 && (
                         <button
                           type="button"
                           className="org-btn-secondary"
@@ -368,16 +379,18 @@ export function OrgBillingPanel({ organization, notify }: OrgBillingPanelProps) 
         </>
       )}
 
-      <PaymentCheckoutSheet
-        order={checkoutOrder}
-        title="Organization Plan Checkout"
-        onClose={() => setCheckoutOrder(null)}
-        onVerified={() => {
-          setCheckoutOrder(null)
-          void load()
-        }}
-        notify={notify}
-      />
+      {paymentsOn && (
+        <PaymentCheckoutSheet
+          order={checkoutOrder}
+          title="Organization Plan Checkout"
+          onClose={() => setCheckoutOrder(null)}
+          onVerified={() => {
+            setCheckoutOrder(null)
+            void load()
+          }}
+          notify={notify}
+        />
+      )}
     </div>
   )
 }

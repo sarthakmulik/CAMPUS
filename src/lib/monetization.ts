@@ -1,6 +1,20 @@
 import { supabase } from './supabase'
 import { friendlyMessage } from './db'
 
+export function isPaymentsEnabled(): boolean {
+  try {
+    return (import.meta as { env?: Record<string, string | undefined> }).env?.VITE_PAYMENTS_ENABLED === 'true'
+  } catch {
+    return false
+  }
+}
+
+function assertPaymentsEnabled(actionLabel = 'Online payments'): void {
+  if (!isPaymentsEnabled()) {
+    throw new Error(`${actionLabel} are disabled for the initial CAMPUS release.`)
+  }
+}
+
 export type MonetizationStreamKey =
   | 'subscription'
   | 'job_promotion'
@@ -319,6 +333,9 @@ export async function startSubscriptionOrder(
   planId: SubscriptionPlanId,
   billingCycle: BillingCycle,
 ): Promise<PaymentOrderRecord> {
+  if (planId !== 'free') {
+    assertPaymentsEnabled('Paid organization subscriptions')
+  }
   return rpc<PaymentOrderRecord>(
     'start_subscription_order',
     { p_org_id: orgId, p_plan_id: planId, p_billing_cycle: billingCycle },
@@ -387,6 +404,7 @@ export async function requestPaymentRefund(params: {
   amountMinor?: number | null
   reason: string
 }): Promise<PaymentRefundRecord> {
+  assertPaymentsEnabled('In-app payment refunds')
   return rpc<PaymentRefundRecord>(
     'request_payment_refund',
     {
@@ -403,6 +421,7 @@ export async function requestOpportunityPromotion(params: {
   placementType: PromotionPlacementType
   durationDays: 7 | 14 | 30
 }): Promise<{ promotion: OpportunityPromotionRecord; order: PaymentOrderRecord }> {
+  assertPaymentsEnabled('Paid job promotions')
   return rpc<{ promotion: OpportunityPromotionRecord; order: PaymentOrderRecord }>(
     'request_opportunity_promotion',
     {
@@ -464,6 +483,10 @@ export async function upsertEventTicketType(params: {
   saleEndsAt?: string | null
   isActive?: boolean
 }): Promise<EventTicketTypeRecord> {
+  const safePrice = Math.max(0, Math.trunc(params.priceMinor))
+  if (safePrice > 0) {
+    assertPaymentsEnabled('Paid event tickets')
+  }
   return rpc<EventTicketTypeRecord>(
     'upsert_event_ticket_type',
     {
@@ -471,7 +494,7 @@ export async function upsertEventTicketType(params: {
       p_ticket_type_id: params.ticketTypeId ?? null,
       p_name: params.name.trim(),
       p_description: params.description?.trim() ?? '',
-      p_price_minor: Math.max(0, Math.trunc(params.priceMinor)),
+      p_price_minor: safePrice,
       p_quantity_total: params.quantityTotal ?? null,
       p_max_per_user: params.maxPerUser ?? 2,
       p_sale_starts_at: params.saleStartsAt ?? null,
@@ -485,7 +508,11 @@ export async function upsertEventTicketType(params: {
 export async function reserveEventTicketOrder(
   ticketTypeId: string,
   quantity: number,
+  opts?: { isFreeTier?: boolean },
 ): Promise<{ ticket_order: unknown; order: PaymentOrderRecord | null; free_issued: boolean }> {
+  if (!opts?.isFreeTier) {
+    assertPaymentsEnabled('Paid event tickets')
+  }
   return rpc(
     'reserve_event_ticket_order',
     { p_ticket_type_id: ticketTypeId, p_quantity: quantity },
@@ -538,6 +565,7 @@ export async function startPaidCampaignOrder(params: {
   orgId: string
   budgetMinor: number
 }): Promise<PaymentOrderRecord> {
+  assertPaymentsEnabled('Paid campaign budgets')
   return rpc<PaymentOrderRecord>(
     'start_paid_campaign_order',
     {
@@ -568,6 +596,7 @@ async function extractEdgeErrorPayload(error: unknown): Promise<Record<string, u
 export async function createProviderCheckoutSession(
   orderId: string,
 ): Promise<ProviderCheckoutResponse> {
+  assertPaymentsEnabled('Payment checkout')
   if (!supabase) throw new Error('CAMPUS is not connected.')
   const { data, error } = await supabase.functions.invoke('payment-checkout', {
     body: { action: 'create_order', orderId },
@@ -600,6 +629,7 @@ export async function verifyProviderCheckoutPayment(params: {
   providerPaymentId: string
   signature: string
 }): Promise<{ verified: boolean; settlement?: unknown }> {
+  assertPaymentsEnabled('Payment verification')
   if (!supabase) throw new Error('CAMPUS is not connected.')
   const { data, error } = await supabase.functions.invoke('payment-checkout', {
     body: { action: 'verify_payment', ...params },
@@ -613,6 +643,7 @@ export async function verifyProviderCheckoutPayment(params: {
 }
 
 export async function issueRefundViaEdge(refundId: string): Promise<{ refunded: boolean }> {
+  assertPaymentsEnabled('Provider refunds')
   if (!supabase) throw new Error('CAMPUS is not connected.')
   const { data, error } = await supabase.functions.invoke('payment-checkout', {
     body: { action: 'issue_refund', refundId },
@@ -640,6 +671,7 @@ export async function reviewOpportunityPromotion(
   approve: boolean,
   note?: string,
 ): Promise<OpportunityPromotionRecord> {
+  assertPaymentsEnabled('Paid promotion moderation')
   return rpc<OpportunityPromotionRecord>(
     'staff_review_opportunity_promotion',
     { p_promotion_id: promotionId, p_approve: approve, p_note: note ?? null },
@@ -654,6 +686,7 @@ export async function updateCommissionRule(params: {
   fixedFeeMinor: number
   baseUnitPriceMinor: number
 }): Promise<CommissionRule> {
+  assertPaymentsEnabled('Commission rule updates')
   return rpc<CommissionRule>(
     'staff_update_commission_rule',
     {
@@ -671,6 +704,7 @@ export async function rejectPaymentRefund(
   refundId: string,
   reason: string,
 ): Promise<PaymentRefundRecord> {
+  assertPaymentsEnabled('Refund administration')
   return rpc<PaymentRefundRecord>(
     'staff_reject_payment_refund',
     { p_refund_id: refundId, p_reason: reason.trim() },

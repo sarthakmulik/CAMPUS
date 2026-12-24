@@ -2238,6 +2238,7 @@ function CAMPUSApp() {
       setChatAutoSeq(n => n + 1)
       setChatDraft(`Hi, I'm interested in your listing: ${listingTitle}. Is it still available?`)
       navigate('Chats')
+      flash('Meet the seller, inspect the product and complete your deal offline. CAMPUS does not collect or process payments.')
     } catch (error) {
       flash(db.friendlyMessage(error))
     }

@@ -332,6 +332,10 @@ export default function ListingDetail({
             <button className="ghost-button" onClick={() => setReportOpen(true)}><Flag size={14} /> Report</button>
           </div>
 
+          <p className="mk-honesty">
+            Meet the seller, inspect the product and complete your deal offline. CAMPUS does not collect or process payments.
+          </p>
+
           {owner && (
             <div className="mk-owner-tools">
               <h3>Manage listing</h3>
@@ -403,8 +407,7 @@ export default function ListingDetail({
           )}
         </div>
         <p className="mk-honesty">
-          CAMPUS connects you with the seller — it does not verify items, process payments or guarantee
-          transactions. Meet in a public campus spot and inspect the item before paying.
+          Meet the seller, inspect the product and complete your deal offline. CAMPUS does not collect or process payments.
         </p>
       </section>
 

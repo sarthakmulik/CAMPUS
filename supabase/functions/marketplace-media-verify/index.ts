@@ -6,6 +6,7 @@ import { initPhoton, PhotonImage } from 'npm:@cf-wasm/photon@0.4.2/others'
 import { decodeFrames } from 'npm:modern-gif@2.1.0'
 import {
   DecoderUnavailableError,
+  sanitizeGifMetadataBytes,
   type RasterDecodeFn,
   type RasterFormat,
 } from '../_shared/imageValidation.ts'
@@ -33,7 +34,9 @@ async function ensurePhotonInitialized(): Promise<void> {
 
 const denoRasterDecoder: RasterDecodeFn = async (bytes: Uint8Array, format: RasterFormat) => {
   if (format === 'gif') {
-    const frames = decodeFrames(bytes)
+    // Ensure a standalone ArrayBuffer view when bytes is a zero-copy multipart subarray (`bytes.byteOffset > 0`)
+    const gifSource = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength ? bytes : bytes.slice()
+    const frames = decodeFrames(gifSource)
     let totalPixels = 0
     for (const f of frames) {
       const w = Number(f.width ?? 0)
@@ -46,11 +49,13 @@ const denoRasterDecoder: RasterDecodeFn = async (bytes: Uint8Array, format: Rast
       }
       totalPixels += w * h
     }
+    const canonicalBytes = sanitizeGifMetadataBytes(bytes) ?? undefined
     return {
       width: Number(frames[0]?.width ?? 0),
       height: Number(frames[0]?.height ?? 0),
       frameCount: frames.length,
       totalPixels,
+      ...(canonicalBytes ? { canonicalBytes } : {}),
     }
   }
 

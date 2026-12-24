@@ -106,7 +106,7 @@ export default function CreateListingWizard({
   const back = () => { setError(null); setStep(s => Math.max(s - 1, 0)) }
 
   const addFiles = async (files: FileList | null) => {
-    if (!files || !identity) return
+    if (!files || !identity || !mk.isMarketplaceMediaEnabled()) return
     const room = MAX_IMAGES - photos.filter(p => p.state !== 'error').length
     const accepted = Array.from(files).slice(0, room)
     for (const file of accepted) {
@@ -356,10 +356,17 @@ export default function CreateListingWizard({
 
           {step === 2 && (
             <div className="form-stack">
-              <p className="mk-honesty">
-                Upload up to {MAX_IMAGES} images (max 5 MB each). The first photo is the cover.
-                Photos are public — never upload pictures with personal documents or faces of others.
-              </p>
+              {!mk.isMarketplaceMediaEnabled() ? (
+                <p className="mk-honesty">
+                  Listing photo uploads are temporarily paused while the server media security upgrade is rolled out.
+                  You can continue publishing text listings, editing details, and dealing offline today.
+                </p>
+              ) : (
+                <p className="mk-honesty">
+                  Upload up to {MAX_IMAGES} images (max 5 MB each). The first photo is the cover.
+                  Photos are public — never upload pictures with personal documents or faces of others.
+                </p>
+              )}
               <div className="mk-photo-grid">
                 {photos.map((p, i) => (
                   <div key={i} className={`mk-photo ${p.state}`}>
@@ -380,7 +387,7 @@ export default function CreateListingWizard({
                     )}
                   </div>
                 ))}
-                {photos.length < MAX_IMAGES && (
+                {mk.isMarketplaceMediaEnabled() && photos.length < MAX_IMAGES && (
                   <button type="button" className="mk-photo-add" onClick={() => fileRef.current?.click()}>
                     <ImagePlus size={18} /><span>Add photo</span>
                     <input
@@ -479,6 +486,9 @@ export default function CreateListingWizard({
                   <span>Some photos are still uploading or failed — only uploaded photos are kept.</span>
                 </p>
               )}
+              <p className="mk-honesty">
+                Meet the seller, inspect the product and complete your deal offline. CAMPUS does not collect or process payments.
+              </p>
               <p className="mk-honesty">
                 Prohibited items are not allowed: no illegal goods, stolen or counterfeit items, weapons,
                 drugs, alcohol, nicotine, or academic cheating services. Listings that break the rules are

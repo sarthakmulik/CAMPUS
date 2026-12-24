@@ -57,6 +57,7 @@ export type VerifiedImageFormat = {
   byteLength: number
   frameCount: number
   canonicalBytes?: Uint8Array
+  hasUntrustedMetadata?: boolean
 }
 
 export type ImageValidationErrorCode =
@@ -179,6 +180,7 @@ type ContainerProbe =
       ext: VerifiedImageFormat['ext']
       width: number
       height: number
+      hasUntrustedMetadata: boolean
     }
   | { kind: 'budget_error'; error: 'image_dimensions_too_large' | 'gif_too_complex'; detail: string }
   | { kind: 'no_match' }
@@ -200,6 +202,7 @@ function probePngContainer(bytes: Uint8Array, maxDim: number, maxPixels: number)
   let pos = 8
   let sawIdat = false
   let sawIend = false
+  let hasUntrustedMetadata = false
   while (pos + 12 <= bytes.length) {
     const chunkLen = readUint32BE(bytes, pos)
     if (chunkLen > 0x7fffffff || pos + 12 + chunkLen > bytes.length) {
@@ -210,6 +213,9 @@ function probePngContainer(bytes: Uint8Array, maxDim: number, maxPixels: number)
     const actualCrc = crc32(bytes, pos + 4, 4 + chunkLen)
     if (expectedCrc !== actualCrc) {
       return { kind: 'no_match' }
+    }
+    if (chunkType === 'tEXt' || chunkType === 'zTXt' || chunkType === 'iTXt' || chunkType === 'eXIf') {
+      hasUntrustedMetadata = true
     }
     if (chunkType === 'IDAT') sawIdat = true
     pos += 12 + chunkLen
@@ -223,7 +229,7 @@ function probePngContainer(bytes: Uint8Array, maxDim: number, maxPixels: number)
   if (!sawIdat || !sawIend || pos !== bytes.length) {
     return { kind: 'no_match' }
   }
-  return { kind: 'match', format: 'png', mime: 'image/png', ext: 'png', width, height }
+  return { kind: 'match', format: 'png', mime: 'image/png', ext: 'png', width, height, hasUntrustedMetadata }
 }
 
 function skipGifSubBlocks(bytes: Uint8Array, pos: number): number {
@@ -236,6 +242,86 @@ function skipGifSubBlocks(bytes: Uint8Array, pos: number): number {
     if (cursor > bytes.length) return -1
   }
   return -1
+}
+
+function isAllowedGifLoopAppExt(bytes: Uint8Array, pos: number, subEnd: number): boolean {
+  if (subEnd - pos !== 17) return false
+  if (bytes[pos] !== 11) return false
+  const appId = readAscii(bytes, pos + 1, 11)
+  if (appId !== 'NETSCAPE2.0' && appId !== 'ANIMEXTS1.0') return false
+  return bytes[pos + 12] === 3 && bytes[pos + 13] === 1 && bytes[pos + 16] === 0
+}
+
+/**
+ * Losslessly strips Comment (`0x21 0xFE`), PlainText (`0x21 0x01`), and
+ * non-animation-loop Application Extensions (`0x21 0xFF`) from a valid GIF
+ * container so untrusted SVG/HTML/XMP metadata never survives (`F10-01`).
+ */
+export function sanitizeGifMetadataBytes(bytes: Uint8Array): Uint8Array | null {
+  if (bytes.length < 14) return null
+  const header = readAscii(bytes, 0, 6)
+  if (header !== 'GIF87a' && header !== 'GIF89a') return null
+  const packed = bytes[10]
+  let pos = 13
+  if ((packed & 0x80) !== 0) {
+    pos += 3 * (1 << ((packed & 0x07) + 1))
+    if (pos >= bytes.length) return null
+  }
+  const kept: Uint8Array[] = [bytes.subarray(0, pos)]
+  let total = pos
+  let sawTrailer = false
+
+  while (pos < bytes.length) {
+    const start = pos
+    const intro = bytes[pos++]
+    if (intro === 0x3b) {
+      kept.push(bytes.subarray(start, pos))
+      total += 1
+      sawTrailer = true
+      break
+    }
+    if (intro === 0x21) {
+      if (pos >= bytes.length) return null
+      const label = bytes[pos++]
+      const subEnd = skipGifSubBlocks(bytes, pos)
+      if (subEnd === -1) return null
+      if (label === 0xf9 || (label === 0xff && isAllowedGifLoopAppExt(bytes, pos, subEnd))) {
+        const slice = bytes.subarray(start, subEnd)
+        kept.push(slice)
+        total += slice.byteLength
+      }
+      pos = subEnd
+      continue
+    }
+    if (intro === 0x2c) {
+      if (pos + 9 > bytes.length) return null
+      const imgPacked = bytes[pos + 8]
+      pos += 9
+      if ((imgPacked & 0x80) !== 0) {
+        pos += 3 * (1 << ((imgPacked & 0x07) + 1))
+        if (pos >= bytes.length) return null
+      }
+      if (pos >= bytes.length) return null
+      pos += 1
+      const subEnd = skipGifSubBlocks(bytes, pos)
+      if (subEnd === -1) return null
+      const slice = bytes.subarray(start, subEnd)
+      kept.push(slice)
+      total += slice.byteLength
+      pos = subEnd
+      continue
+    }
+    return null
+  }
+
+  if (!sawTrailer || pos !== bytes.length) return null
+  const out = new Uint8Array(total)
+  let off = 0
+  for (const s of kept) {
+    out.set(s, off)
+    off += s.byteLength
+  }
+  return out
 }
 
 function probeGifContainer(
@@ -266,6 +352,7 @@ function probeGifContainer(
   let frameCount = 0
   let totalPixels = 0
   let sawTrailer = false
+  let hasUntrustedMetadata = false
 
   while (pos < bytes.length) {
     const intro = bytes[pos]
@@ -277,9 +364,14 @@ function probeGifContainer(
     if (intro === 0x21) {
       // Extension block: label byte + sub-blocks
       if (pos >= bytes.length) return { kind: 'no_match' }
+      const label = bytes[pos]
       pos += 1
-      pos = skipGifSubBlocks(bytes, pos)
-      if (pos === -1) return { kind: 'no_match' }
+      const subEnd = skipGifSubBlocks(bytes, pos)
+      if (subEnd === -1) return { kind: 'no_match' }
+      if (!(label === 0xf9 || (label === 0xff && isAllowedGifLoopAppExt(bytes, pos, subEnd)))) {
+        hasUntrustedMetadata = true
+      }
+      pos = subEnd
       continue
     }
     if (intro === 0x2c) {
@@ -316,7 +408,7 @@ function probeGifContainer(
     return { kind: 'no_match' }
   }
 
-  return { kind: 'match', format: 'gif', mime: 'image/gif', ext: 'gif', width: lsdWidth, height: lsdHeight }
+  return { kind: 'match', format: 'gif', mime: 'image/gif', ext: 'gif', width: lsdWidth, height: lsdHeight, hasUntrustedMetadata }
 }
 
 function probeWebpContainer(bytes: Uint8Array, maxDim: number, maxPixels: number): ContainerProbe {
@@ -355,7 +447,12 @@ function probeWebpContainer(bytes: Uint8Array, maxDim: number, maxPixels: number
 
   // Walk RIFF subchunks to ensure intact framing up to exact EOF
   let pos = 12
+  let hasUntrustedMetadata = false
   while (pos + 8 <= bytes.length) {
+    const fourCc = readAscii(bytes, pos, 4)
+    if (fourCc === 'EXIF' || fourCc === 'XMP ') {
+      hasUntrustedMetadata = true
+    }
     const chunkLen = readUint32LE(bytes, pos + 4)
     const padded = chunkLen + (chunkLen & 1)
     if (chunkLen > bytes.length || pos + 8 + padded > bytes.length) {
@@ -367,7 +464,7 @@ function probeWebpContainer(bytes: Uint8Array, maxDim: number, maxPixels: number
     return { kind: 'no_match' }
   }
 
-  return { kind: 'match', format: 'webp', mime: 'image/webp', ext: 'webp', width, height }
+  return { kind: 'match', format: 'webp', mime: 'image/webp', ext: 'webp', width, height, hasUntrustedMetadata }
 }
 
 type JpegHuffTable = {
@@ -423,6 +520,7 @@ function probeJpegContainer(bytes: Uint8Array, maxDim: number, maxPixels: number
   let sawSof = false
   let sawSos = false
   let sawEoi = false
+  let hasUntrustedMetadata = false
   let restartInterval = 0
   const comps: JpegComp[] = []
   let maxH = 1
@@ -456,6 +554,9 @@ function probeJpegContainer(bytes: Uint8Array, maxDim: number, maxPixels: number
     // Disallow post-SOS metadata injection (`APPn` / `COM` after entropy scan)
     if (sawSos && ((marker >= 0xe0 && marker <= 0xef) || marker === 0xfe)) {
       return { kind: 'no_match' }
+    }
+    if (!sawSos && ((marker >= 0xe1 && marker <= 0xef) || marker === 0xfe)) {
+      hasUntrustedMetadata = true
     }
 
     if (pos + 2 > bytes.length) return { kind: 'no_match' }
@@ -869,7 +970,7 @@ function probeJpegContainer(bytes: Uint8Array, maxDim: number, maxPixels: number
   if (!isProgressive && seenCompIdsInNonProg.size < totalCompsExpected) {
     return { kind: 'no_match' }
   }
-  return { kind: 'match', format: 'jpeg', mime: 'image/jpeg', ext: 'jpg', width, height }
+  return { kind: 'match', format: 'jpeg', mime: 'image/jpeg', ext: 'jpg', width, height, hasUntrustedMetadata }
 }
 
 /**
@@ -1039,6 +1140,7 @@ export async function inspectMarketplaceImageBytes(
       byteLength: bytes.byteLength,
       frameCount,
       ...(decoded.canonicalBytes ? { canonicalBytes: decoded.canonicalBytes } : {}),
+      ...(matched.hasUntrustedMetadata ? { hasUntrustedMetadata: true } : {}),
     },
   }
 }

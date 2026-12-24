@@ -112,6 +112,7 @@ import { PaymentCheckoutSheet } from './PaymentCheckoutSheet'
 import {
   fetchOrgOpportunityPromotions,
   formatMinorInr,
+  isPaymentsEnabled,
   requestOpportunityPromotion,
   type OpportunityPromotionRecord,
   type PaymentOrderRecord,
@@ -1278,7 +1279,7 @@ export function OrgCareersPanel({
                         </button>
                       )}
 
-                      {job.publication_status === 'published' && canPublish && (
+                      {isPaymentsEnabled() && job.publication_status === 'published' && canPublish && (
                         <button
                           type="button"
                           className="org-btn-secondary"
@@ -2040,7 +2041,7 @@ export function OrgCareersPanel({
         <OrgPlacementPanel organization={organization} notify={notify} />
       )}
 
-      {promoteJobId && canManage && (
+      {isPaymentsEnabled() && promoteJobId && canManage && (
         <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Promote Opportunity">
           <form
             className="org-card careers-checkout-modal careers-editor-form"
@@ -2108,16 +2109,18 @@ export function OrgCareersPanel({
         </div>
       )}
 
-      <PaymentCheckoutSheet
-        order={promoCheckoutOrder}
-        title="Promoted Listing Checkout"
-        onClose={() => setPromoCheckoutOrder(null)}
-        onVerified={() => {
-          setPromoCheckoutOrder(null)
-          void loadJobs(true)
-        }}
-        notify={notify}
-      />
+      {isPaymentsEnabled() && (
+        <PaymentCheckoutSheet
+          order={promoCheckoutOrder}
+          title="Promoted Listing Checkout"
+          onClose={() => setPromoCheckoutOrder(null)}
+          onVerified={() => {
+            setPromoCheckoutOrder(null)
+            void loadJobs(true)
+          }}
+          notify={notify}
+        />
+      )}
     </div>
   )
 }

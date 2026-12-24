@@ -15,6 +15,7 @@ import {
   fetchEventTicketTypes,
   fetchMyEventTickets,
   formatMinorInr,
+  isPaymentsEnabled,
   requestPaymentRefund,
   reserveEventTicketOrder,
   upsertEventTicketType,
@@ -37,6 +38,8 @@ export function MyTicketsView({
   onOpenEvent: (slug: string) => void
   notify: (msg: string) => void
 }) {
+  const paymentsOn = isPaymentsEnabled()
+
   const [loading, setLoading] = useState(true)
   const [tickets, setTickets] = useState<MyEventTicketRow[]>([])
   const [error, setError] = useState<string | null>(null)
@@ -154,7 +157,7 @@ export function MyTicketsView({
               >
                 <QrCode size={14} /> {qrTicketId === t.id ? 'Hide QR Pass' : 'Show QR Pass'}
               </button>
-              {t.status === 'valid' && t.price_minor > 0 && t.payment_order_id && (
+              {paymentsOn && t.status === 'valid' && t.price_minor > 0 && t.payment_order_id && (
                 <button
                   type="button"
                   className="org-btn-secondary"
@@ -221,6 +224,7 @@ export function EventTicketingBox({
   onPurchased: () => void
   notify: (msg: string) => void
 }) {
+  const paymentsOn = isPaymentsEnabled()
   const [tiers, setTiers] = useState<EventTicketTypeRecord[]>([])
   const [qtyByTier, setQtyByTier] = useState<Record<string, number>>({})
   const [reservingTierId, setReservingTierId] = useState<string | null>(null)
@@ -229,7 +233,7 @@ export function EventTicketingBox({
   // Organizer ticket tier creation & QR check-in
   const [tierFormOpen, setTierFormOpen] = useState(false)
   const [tierName, setTierName] = useState('')
-  const [tierPriceRupees, setTierPriceRupees] = useState('199')
+  const [tierPriceRupees, setTierPriceRupees] = useState(paymentsOn ? '199' : '0')
   const [tierCapacity, setTierCapacity] = useState('100')
   const [savingTier, setSavingTier] = useState(false)
 
@@ -256,15 +260,19 @@ export function EventTicketingBox({
       onRequireAuth()
       return
     }
+    if (tier.price_minor > 0 && !paymentsOn) {
+      notify('Paid event tickets are disabled for the initial CAMPUS release.')
+      return
+    }
     const qty = Math.max(1, Math.min(tier.max_per_user, qtyByTier[tier.id] ?? 1))
     setReservingTierId(tier.id)
     try {
-      const res = await reserveEventTicketOrder(tier.id, qty)
+      const res = await reserveEventTicketOrder(tier.id, qty, { isFreeTier: tier.price_minor === 0 })
       if (res.free_issued) {
         notify('Free ticket(s) issued to My Tickets.')
         await load()
         onPurchased()
-      } else if (res.order) {
+      } else if (res.order && paymentsOn) {
         setCheckoutOrder(res.order)
       }
     } catch (err) {
@@ -278,7 +286,7 @@ export function EventTicketingBox({
     e.preventDefault()
     setSavingTier(true)
     try {
-      const pricePaise = Math.max(0, Math.round(Number(tierPriceRupees || '0') * 100))
+      const pricePaise = paymentsOn ? Math.max(0, Math.round(Number(tierPriceRupees || '0') * 100)) : 0
       const cap = tierCapacity.trim() ? Number(tierCapacity.trim()) : null
       await upsertEventTicketType({
         eventId,
@@ -355,18 +363,22 @@ export function EventTicketingBox({
                       <option key={n} value={n}>{n}</option>
                     ))}
                   </select>
-                  <button
-                    type="button"
-                    className="org-btn-primary"
-                    disabled={reservingTierId === tier.id || (remaining !== null && remaining <= 0)}
-                    onClick={() => void handleBuyTier(tier)}
-                  >
-                    {remaining !== null && remaining <= 0
-                      ? 'Sold Out'
-                      : tier.price_minor === 0
-                        ? 'Claim Ticket'
-                        : 'Reserve & Pay'}
-                  </button>
+                  {tier.price_minor > 0 && !paymentsOn ? (
+                    <span className="careers-pill">Paid tickets paused</span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="org-btn-primary"
+                      disabled={reservingTierId === tier.id || (remaining !== null && remaining <= 0)}
+                      onClick={() => void handleBuyTier(tier)}
+                    >
+                      {remaining !== null && remaining <= 0
+                        ? 'Sold Out'
+                        : tier.price_minor === 0
+                          ? 'Claim Ticket'
+                          : 'Reserve & Pay'}
+                    </button>
+                  )}
                 </div>
               </div>
             )
@@ -406,7 +418,8 @@ export function EventTicketingBox({
                     type="number"
                     min={0}
                     step="1"
-                    value={tierPriceRupees}
+                    value={paymentsOn ? tierPriceRupees : '0'}
+                    disabled={!paymentsOn}
                     onChange={e => setTierPriceRupees(e.target.value)}
                   />
                 </label>
@@ -442,17 +455,19 @@ export function EventTicketingBox({
         </div>
       )}
 
-      <PaymentCheckoutSheet
-        order={checkoutOrder}
-        title="Event Ticket Checkout"
-        onClose={() => setCheckoutOrder(null)}
-        onVerified={() => {
-          setCheckoutOrder(null)
-          void load()
-          onPurchased()
-        }}
-        notify={notify}
-      />
+      {paymentsOn && (
+        <PaymentCheckoutSheet
+          order={checkoutOrder}
+          title="Event Ticket Checkout"
+          onClose={() => setCheckoutOrder(null)}
+          onVerified={() => {
+            setCheckoutOrder(null)
+            void load()
+            onPurchased()
+          }}
+          notify={notify}
+        />
+      )}
     </section>
   )
 }

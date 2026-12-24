@@ -295,6 +295,14 @@ export type MarketplaceClientLike = {
   ) => Promise<{ data: unknown; error: { code?: string; message?: string } | null }>
 }
 
+export function isMarketplaceMediaEnabled(): boolean {
+  try {
+    return (import.meta as { env?: Record<string, string | undefined> }).env?.VITE_MARKETPLACE_MEDIA_ENABLED === 'true'
+  } catch {
+    return false
+  }
+}
+
 export type MarketplaceClientDeps = {
   client?: MarketplaceClientLike | null
   uploadFn?: (userId: string, file: File, objectPath?: string) => Promise<{ url: string }>
@@ -303,6 +311,7 @@ export type MarketplaceClientDeps = {
   supabaseUrl?: string
   supabaseAnonKey?: string
   hybridEnabled?: boolean
+  mediaEnabled?: boolean
   audience?: ListingAudience
   originConfig?: MarketplaceMediaOriginConfig
 }
@@ -383,6 +392,10 @@ export async function uploadListingImage(
   const accessToken = sessionData?.session?.access_token?.trim()
   if (sessionError || !accessToken) {
     throw new Error('Sign in again before uploading listing images.')
+  }
+
+  if (deps.mediaEnabled === false || (deps.fetchFn === undefined && deps.mediaEnabled !== true && !isMarketplaceMediaEnabled())) {
+    throw new Error('Listing photo uploads are paused until verified server media (0123) is deployed.')
   }
 
   const baseUrl = (deps.supabaseUrl ?? supabaseUrl).trim().replace(/\/+$/, '')

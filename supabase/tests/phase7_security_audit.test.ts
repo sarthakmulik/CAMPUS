@@ -52,6 +52,7 @@ test('payment-checkout issue_refund enforces staff finance RBAC and atomic proce
   const envBase = {
     SUPABASE_URL: 'https://proj.supabase.co',
     SUPABASE_SERVICE_ROLE_KEY: 'srv_key',
+    PAYMENTS_ENABLED: 'true',
     RAZORPAY_KEY_ID: 'rzp_test_1',
     RAZORPAY_KEY_SECRET: 'rzp_sec_1',
     RAZORPAY_WEBHOOK_SECRET: 'wh_sec_1',

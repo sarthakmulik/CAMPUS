@@ -14,8 +14,11 @@ import { encode as encodeGif } from 'modern-gif'
 import {
   inspectMarketplaceImageBytes,
   MARKETPLACE_MAX_IMAGE_BYTES,
+  sanitizeGifMetadataBytes,
 } from '../functions/_shared/imageValidation.ts'
+import { clientRateKey, extractTrustedClientIp } from '../functions/_shared/mediaSecurity.ts'
 import { nodeRasterDecoder } from '../functions/_shared/nodeImageDecoder.ts'
+import { createGetMediaUrlHandler } from '../functions/get-media-url/handler.ts'
 import { createMarketplaceMediaVerifyHandler } from '../functions/marketplace-media-verify/handler.ts'
 
 const ROOT = resolve(import.meta.dirname, '../..')
@@ -1760,4 +1763,166 @@ test('Pass 10 / P9-02 P9-04 P9-05 close all upload failure cleanup gaps, malform
   assert.equal(intentState.claimToken, tokensToIssue[1])
   assert.equal(intentState.claimedAt, fakeNowMs)
   void slowFetchBackup
+})
+
+test('Pilot Launch / F10-01 F10-02 strip untrusted GIF comments across ImageKit & Supabase verify paths and eliminate anon IP header spoofing', async () => {
+  // 1. F10-01: Valid animated GIF with NETSCAPE2.0 loop + SVG Comment Extension (0x21 0xFE) + XMP App Extension (0x21 0xFF)
+  const validGif = await encodeGif({
+    width: 8,
+    height: 8,
+    looped: true,
+    frames: [
+      { data: makeRgba(8, 8, [255, 0, 0, 255]), delay: 100 },
+      { data: makeRgba(8, 8, [0, 0, 255, 255]), delay: 100 },
+    ],
+  })
+  const gifArr = new Uint8Array(validGif)
+  const commentBytes = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>')
+  const xmpHeader = new TextEncoder().encode('XMP DataXMP')
+  const xmpBody = new TextEncoder().encode('<x:xmpmeta><script>evil()</script></x:xmpmeta>')
+  const injectedGif = new Uint8Array([
+    ...gifArr.subarray(0, gifArr.length - 1),
+    0x21, 0xfe, commentBytes.length, ...commentBytes, 0x00,
+    0x21, 0xff, xmpHeader.length, ...xmpHeader, xmpBody.length, ...xmpBody, 0x00,
+    0x3b,
+  ])
+
+  const inspected = await inspectMarketplaceImageBytes(injectedGif, 'gif', { decodeRaster: nodeRasterDecoder })
+  assert.equal(inspected.ok, true)
+  if (inspected.ok) {
+    assert.equal(inspected.image.hasUntrustedMetadata, true)
+    assert.ok(inspected.image.canonicalBytes)
+    const strippedText = new TextDecoder('latin1').decode(inspected.image.canonicalBytes)
+    assert.equal(strippedText.includes('<svg'), false)
+    assert.equal(strippedText.includes('<script'), false)
+    assert.equal(strippedText.includes('XMP Data'), false)
+    assert.equal(strippedText.includes('NETSCAPE2.0'), true)
+    const rechecked = await inspectMarketplaceImageBytes(inspected.image.canonicalBytes!, 'gif', { decodeRaster: nodeRasterDecoder })
+    assert.equal(rechecked.ok, true)
+    if (rechecked.ok) {
+      assert.equal(rechecked.image.frameCount, 2)
+      assert.equal(rechecked.image.hasUntrustedMetadata ?? false, false)
+    }
+  }
+  assert.ok(sanitizeGifMetadataBytes(injectedGif))
+
+  // 2. F10-01 on ImageKit proxy AND verify_supabase Storage rewrite
+  const alice = '11111111-1111-4111-8111-111111111111'
+  const intentId = '22222222-2222-4222-8222-222222222222'
+  const gifKey = `${alice}/marketplace/33333333-3333-4333-8333-333333333333.gif`
+  const gifUrl = `https://proj.supabase.co/storage/v1/object/public/media/${gifKey}`
+  let uploadedIkBytes: Uint8Array | null = null
+  let putSanitizedStorageBytes: Uint8Array | null = null
+  let currentEtag = 'etag-dirty'
+
+  const sanitizeHandler = createMarketplaceMediaVerifyHandler({
+    env: k => ({
+      SUPABASE_URL: 'https://proj.supabase.co',
+      SUPABASE_ANON_KEY: 'anon',
+      SUPABASE_SERVICE_ROLE_KEY: 'sr-key',
+      IMAGEKIT_URL_ENDPOINT: 'https://ik.imagekit.io/campustest',
+      IMAGEKIT_PRIVATE_KEY: 'ik_priv',
+    })[k],
+    verifyAuth: async () => ({ id: alice, jwt: 'jwt', apikey: 'anon' }),
+    decodeRaster: nodeRasterDecoder,
+    fetchFn: async (input, init) => {
+      const u = String(input)
+      if (u.endsWith('/consume_marketplace_rate_limit')) return new Response('true', { status: 200 })
+      if (u.includes('upload.imagekit.io')) {
+        const fd = init?.body as FormData
+        const f = fd.get('file') as File
+        uploadedIkBytes = new Uint8Array(await f.arrayBuffer())
+        return new Response(JSON.stringify({
+          fileId: 'ik_gif_clean_1',
+          filePath: `/campus/public/marketplace/${alice}/${String(fd.get('fileName'))}`,
+          size: uploadedIkBytes.byteLength,
+          fileType: 'image',
+        }), { status: 200 })
+      }
+      if (u.endsWith('/admin_check_marketplace_object_conflicts')) return new Response('false', { status: 200 })
+      if (u.endsWith('/admin_claim_marketplace_upload_intent')) return new Response(JSON.stringify('44444444-4444-4444-8444-444444444444'), { status: 200 })
+      if (u.endsWith('/admin_get_marketplace_storage_object_meta')) {
+        return new Response(JSON.stringify([{
+          object_exists: true,
+          owner_text: alice,
+          mime_type: 'image/gif',
+          byte_size: putSanitizedStorageBytes ? putSanitizedStorageBytes.byteLength : injectedGif.byteLength,
+          etag: currentEtag,
+        }]), { status: 200 })
+      }
+      if (u.includes('/storage/v1/object/media/') && (init?.method ?? 'GET') === 'GET') {
+        return new Response(injectedGif, { status: 200 })
+      }
+      if (u.includes('/storage/v1/object/media/') && init?.method === 'PUT') {
+        putSanitizedStorageBytes = init.body instanceof Uint8Array ? init.body : new Uint8Array(await new Response(init.body).arrayBuffer())
+        currentEtag = 'etag-clean'
+        return new Response('{}', { status: 200 })
+      }
+      if (u.endsWith('/admin_register_verified_marketplace_asset')) {
+        const b = JSON.parse(String(init?.body)) as { p_provider: string; p_verified_bytes: number; p_expected_etag: string | null }
+        if (b.p_provider === 'supabase') {
+          assert.equal(b.p_expected_etag, 'etag-clean')
+          if (putSanitizedStorageBytes) assert.equal(b.p_verified_bytes, putSanitizedStorageBytes.byteLength)
+        }
+        return new Response(JSON.stringify('55555555-5555-4555-8555-555555555555'), { status: 200 })
+      }
+      return new Response('[]', { status: 200 })
+    },
+  })
+
+  const ikForm = new FormData()
+  ikForm.append('audience', 'global')
+  ikForm.append('file', new Blob([injectedGif], { type: 'image/gif' }), 'anim.gif')
+  const ikRes = await sanitizeHandler(new Request('https://edge.local', { method: 'POST', body: ikForm }))
+  assert.equal(ikRes.status, 200)
+  assert.ok(uploadedIkBytes)
+  assert.equal(new TextDecoder('latin1').decode(uploadedIkBytes!).includes('<svg'), false)
+
+  const supaRes = await sanitizeHandler(new Request('https://edge.local', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'verify_supabase', intentId, mediaUrl: gifUrl }),
+  }))
+  assert.equal(supaRes.status, 200)
+  assert.ok(putSanitizedStorageBytes)
+  assert.equal(new TextDecoder('latin1').decode(putSanitizedStorageBytes!).includes('<svg'), false)
+
+  // 3. F10-02: Anonymous clientRateKey & extractTrustedClientIp cannot be spoofed via x-forwarded-for / unconfigured cf-connecting-ip
+  const spoofReqA = new Request('https://edge.local', {
+    method: 'POST',
+    headers: { 'x-forwarded-for': '203.0.113.10', 'cf-connecting-ip': '203.0.113.11' },
+    body: JSON.stringify({ mediaUrl: 'https://unknown.example/x.mp4' }),
+  })
+  const spoofReqB = new Request('https://edge.local', {
+    method: 'POST',
+    headers: { 'x-forwarded-for': '203.0.113.20', 'cf-connecting-ip': '203.0.113.21' },
+    body: JSON.stringify({ mediaUrl: 'https://unknown.example/x.mp4' }),
+  })
+  const anonCaller = { role: 'anon' as const, id: null, jwt: 'anon', apikey: 'anon' }
+  assert.equal(clientRateKey(spoofReqA, anonCaller, 'media-get'), 'media-get:anon:shared')
+  assert.equal(clientRateKey(spoofReqB, anonCaller, 'media-get'), 'media-get:anon:shared')
+  assert.equal(extractTrustedClientIp(spoofReqA, undefined, { remoteIp: '198.51.100.77' }), '198.51.100.77')
+
+  const gmu = createGetMediaUrlHandler({
+    env: k => ({
+      SUPABASE_URL: 'https://proj.supabase.co',
+      SUPABASE_ANON_KEY: 'anon',
+      MEDIA_ANON_RATE_LIMIT_PER_MIN: '10',
+    })[k],
+    verifyAuth: async () => anonCaller,
+  })
+  // Even rotating spoofed x-forwarded-for across 11 requests trips the shared/trusted anon bucket!
+  let saw429 = false
+  for (let i = 0; i < 11; i++) {
+    const r = await gmu(
+      new Request('https://edge.local', {
+        method: 'POST',
+        headers: { 'x-forwarded-for': `203.0.113.${i + 1}` },
+        body: JSON.stringify({ mediaUrl: 'https://unknown.example/a.mp4' }),
+      }),
+      { remoteIp: null },
+    )
+    if (r.status === 429) saw429 = true
+  }
+  assert.equal(saw429, true)
 })

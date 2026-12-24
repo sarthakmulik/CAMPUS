@@ -299,13 +299,21 @@ async function verifyAnonJwtWithProjectGateway(token: string, env: EnvReader): P
   try {
     // Public directory table HEAD/GET verifies both `apikey` and Bearer JWT
     // signature at Supabase gateway; role === 'anon' above blocks service_role.
-    const res = await fetch(`${supabaseUrl}/rest/v1/colleges?select=id&limit=1`, {
-      method: 'GET',
-      headers: {
-        apikey: token,
-        Authorization: `Bearer ${token}`,
+    const res = await fetchWithTimeout(
+      fetch,
+      `${supabaseUrl}/rest/v1/colleges?select=id&limit=1`,
+      {
+        method: 'GET',
+        headers: {
+          apikey: token,
+          Authorization: `Bearer ${token}`,
+        },
+        redirect: 'error',
       },
-    })
+      5_000,
+      64 * 1024,
+    )
+    await res.body?.cancel().catch(() => undefined)
     return res.ok
   } catch {
     return false
@@ -376,18 +384,62 @@ export async function verifyMediaViewer(req: Request, env: EnvReader): Promise<M
   return null
 }
 
+const VALID_IPV4_RE = /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/
+const VALID_IPV6_RE = /^[0-9a-f:]{2,45}$/i
+const ALLOWED_TRUSTED_IP_HEADERS = new Set(['cf-connecting-ip', 'x-real-ip'])
+
+export type RequestIpMeta = {
+  remoteIp?: string | null
+}
+
+function normalizeValidatedIp(raw: string | null | undefined): string | null {
+  if (!raw) return null
+  const clean = raw.trim().slice(0, 64)
+  if (!clean) return null
+  if (VALID_IPV4_RE.test(clean)) return clean
+  if (clean.includes(':') && VALID_IPV6_RE.test(clean)) return clean.toLowerCase()
+  return null
+}
+
+/**
+ * Extracts client IP ONLY from a verified socket (`meta.remoteIp`) or an explicit
+ * operator-configured header (`MEDIA_TRUSTED_IP_HEADER` / `MARKETPLACE_TRUSTED_IP_HEADER`
+ * set to `cf-connecting-ip` or `x-real-ip`). Never trusts spoofable `x-forwarded-for`.
+ */
+export function extractTrustedClientIp(
+  req: Request,
+  env?: EnvReader,
+  meta?: RequestIpMeta,
+): string | null {
+  const configured = (
+    env?.('MEDIA_TRUSTED_IP_HEADER') ??
+    env?.('MARKETPLACE_TRUSTED_IP_HEADER') ??
+    ''
+  ).trim().toLowerCase()
+  if (configured && ALLOWED_TRUSTED_IP_HEADERS.has(configured)) {
+    const fromHeader = normalizeValidatedIp(req.headers.get(configured))
+    if (fromHeader) return fromHeader
+  }
+  return normalizeValidatedIp(meta?.remoteIp)
+}
+
 /**
  * Rate-limit key helper: bounds signed-in users by user UUID and anonymous
- * visitors by client IP so neither can exhaust signing capacity.
+ * visitors ONLY by trusted platform IP (falling back to a shared bounded bucket
+ * so callers cannot mint unlimited buckets by spoofing `x-forwarded-for`, `F10-02`).
  */
-export function clientRateKey(req: Request, caller: MediaCaller, prefix: string): string {
+export function clientRateKey(
+  req: Request,
+  caller: MediaCaller,
+  prefix: string,
+  env?: EnvReader,
+  meta?: RequestIpMeta,
+): string {
   if (caller.role === 'authenticated' && caller.id) {
     return `${prefix}:user:${caller.id}`
   }
-  const cfIp = (req.headers.get('cf-connecting-ip') ?? '').trim()
-  const xff = (req.headers.get('x-forwarded-for') ?? '').split(',')[0]?.trim() ?? ''
-  const rawIp = (cfIp || xff || 'unknown').slice(0, 64)
-  return `${prefix}:anon:${rawIp}`
+  const trustedIp = extractTrustedClientIp(req, env, meta)
+  return `${prefix}:anon:${trustedIp ?? 'shared'}`
 }
 
 export async function parseJsonBody(

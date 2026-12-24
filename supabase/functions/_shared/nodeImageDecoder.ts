@@ -5,11 +5,13 @@
  */
 import { PhotonImage } from '@cf-wasm/photon'
 import { decodeFrames } from 'modern-gif'
-import type { RasterDecodeFn, RasterFormat } from './imageValidation.ts'
+import { sanitizeGifMetadataBytes, type RasterDecodeFn, type RasterFormat } from './imageValidation.ts'
 
 export const nodeRasterDecoder: RasterDecodeFn = async (bytes: Uint8Array, format: RasterFormat) => {
   if (format === 'gif') {
-    const frames = decodeFrames(bytes)
+    // Ensure a standalone ArrayBuffer view when bytes is a zero-copy multipart subarray (`bytes.byteOffset > 0`)
+    const gifSource = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength ? bytes : bytes.slice()
+    const frames = decodeFrames(gifSource)
     let totalPixels = 0
     for (const f of frames) {
       const w = Number(f.width ?? 0)
@@ -22,11 +24,13 @@ export const nodeRasterDecoder: RasterDecodeFn = async (bytes: Uint8Array, forma
       }
       totalPixels += w * h
     }
+    const canonicalBytes = sanitizeGifMetadataBytes(bytes) ?? undefined
     return {
       width: Number(frames[0]?.width ?? 0),
       height: Number(frames[0]?.height ?? 0),
       frameCount: frames.length,
       totalPixels,
+      ...(canonicalBytes ? { canonicalBytes } : {}),
     }
   }
 

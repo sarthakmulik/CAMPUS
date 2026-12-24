@@ -1500,6 +1500,60 @@ export function createMarketplaceMediaVerifyHandler(deps: MarketplaceVerifyDeps)
       }, env)
     }
 
+    let finalVerifiedBytes = check.image.byteLength
+    let finalExpectedEtag = expectedEtag
+    if (
+      check.image.hasUntrustedMetadata &&
+      check.image.canonicalBytes &&
+      check.image.canonicalBytes.byteLength > 0 &&
+      check.image.canonicalBytes.byteLength <= MARKETPLACE_MAX_IMAGE_BYTES
+    ) {
+      // Strip untrusted metadata/comments (e.g., pre-SOS JPEG COM/APPn, PNG tEXt, GIF 0x21 0xFE)
+      // inside private Storage while the intent lock is held (`F10-01`).
+      let overwriteRes: Response
+      try {
+        overwriteRes = await fetchWithTimeout(
+          fetchFn,
+          `${rawSupabaseUrl}/storage/v1/object/media/${objectKey.split('/').map(encodeURIComponent).join('/')}`,
+          {
+            method: 'PUT',
+            headers: {
+              apikey: serviceRoleKey,
+              Authorization: `Bearer ${serviceRoleKey}`,
+              'Content-Type': check.image.mime,
+              'x-upsert': 'true',
+            },
+            body: check.image.canonicalBytes as Uint8Array<ArrayBuffer>,
+            redirect: 'error',
+          },
+          upstreamTimeoutMs,
+          64 * 1024,
+        )
+        await overwriteRes.body?.cancel().catch(() => undefined)
+      } catch (err) {
+        await releaseIntent(false)
+        if (err instanceof UpstreamTimeoutError) {
+          return jsonResponse(504, { error: 'upstream_timeout' }, env)
+        }
+        return jsonResponse(502, { error: 'storage_sanitize_failed' }, env)
+      }
+      if (!overwriteRes.ok) {
+        await releaseIntent(false)
+        return jsonResponse(502, { error: 'storage_sanitize_failed' }, env)
+      }
+      const postMeta = await fetchStorageObjectMeta({
+        supabaseUrl: rawSupabaseUrl,
+        serviceRoleKey,
+        objectKey,
+      })
+      if (!postMeta.ok || !postMeta.exists || !postMeta.etag) {
+        await releaseIntent(false)
+        return jsonResponse(!postMeta.ok ? postMeta.status : 502, { error: 'storage_meta_check_failed' }, env)
+      }
+      finalVerifiedBytes = check.image.canonicalBytes.byteLength
+      finalExpectedEtag = postMeta.etag
+    }
+
     const regRes = await registerVerifiedAsset({
       supabaseUrl: rawSupabaseUrl,
       serviceRoleKey,
@@ -1508,11 +1562,11 @@ export function createMarketplaceMediaVerifyHandler(deps: MarketplaceVerifyDeps)
       objectKey,
       canonicalUrl,
       verifiedMime: check.image.mime,
-      verifiedBytes: check.image.byteLength,
+      verifiedBytes: finalVerifiedBytes,
       verificationMethod: 'edge_storage_inspect',
       externalFileId: null,
       storageIntentId: intentId,
-      expectedEtag,
+      expectedEtag: finalExpectedEtag,
       claimToken,
     })
     if (!regRes.ok) {
@@ -1533,7 +1587,7 @@ export function createMarketplaceMediaVerifyHandler(deps: MarketplaceVerifyDeps)
       provider: 'supabase',
       canonicalUrl,
       verifiedMime: check.image.mime,
-      byteSize: check.image.byteLength,
+      byteSize: finalVerifiedBytes,
       width: check.image.width,
       height: check.image.height,
     }, env)

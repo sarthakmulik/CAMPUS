@@ -15,6 +15,7 @@ import {
   fetchCommissionRules,
   fetchStaffFinanceOverview,
   formatMinorInr,
+  isPaymentsEnabled,
   issueRefundViaEdge,
   rejectPaymentRefund,
   reviewOpportunityPromotion,
@@ -29,6 +30,7 @@ export type StaffFinanceTabProps = {
 }
 
 export function StaffFinanceTab({ flash, bump }: StaffFinanceTabProps) {
+  const paymentsOn = isPaymentsEnabled()
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [overview, setOverview] = useState<StaffFinanceOverview | null>(null)
@@ -168,7 +170,9 @@ export function StaffFinanceTab({ flash, bump }: StaffFinanceTabProps) {
           <div>
             <h3><CreditCard size={16} /> Financial Administration & Billing</h3>
             <p className="org-muted">
-              Audited platform ledger, refund queue, promotion moderation, and commission configuration.
+              {paymentsOn
+                ? 'Audited platform ledger, refund queue, promotion moderation, and commission configuration.'
+                : 'Read-only view: online payment collection, seller settlements, commissions, and provider refunds are disabled for the initial release.'}
             </p>
           </div>
           <button type="button" className="org-btn-secondary" onClick={() => void load()}>
@@ -219,7 +223,7 @@ export function StaffFinanceTab({ flash, bump }: StaffFinanceTabProps) {
                   <button
                     type="button"
                     className="org-btn-primary"
-                    disabled={busyId === p.id}
+                    disabled={!paymentsOn || busyId === p.id}
                     onClick={() => void handlePromoReview(p.id, true)}
                   >
                     <Check size={13} /> Approve
@@ -227,7 +231,7 @@ export function StaffFinanceTab({ flash, bump }: StaffFinanceTabProps) {
                   <button
                     type="button"
                     className="org-btn-danger"
-                    disabled={busyId === p.id}
+                    disabled={!paymentsOn || busyId === p.id}
                     onClick={() => void handlePromoReview(p.id, false)}
                   >
                     <X size={13} /> Reject
@@ -257,7 +261,7 @@ export function StaffFinanceTab({ flash, bump }: StaffFinanceTabProps) {
                   <button
                     type="button"
                     className="org-btn-primary"
-                    disabled={busyId === r.id}
+                    disabled={!paymentsOn || busyId === r.id}
                     onClick={() => void handleApproveRefund(r.id)}
                   >
                     Issue via Provider
@@ -265,7 +269,7 @@ export function StaffFinanceTab({ flash, bump }: StaffFinanceTabProps) {
                   <button
                     type="button"
                     className="org-btn-danger"
-                    disabled={busyId === r.id}
+                    disabled={!paymentsOn || busyId === r.id}
                     onClick={() => void handleRejectRefund(r.id)}
                   >
                     Reject
@@ -292,6 +296,7 @@ export function StaffFinanceTab({ flash, bump }: StaffFinanceTabProps) {
             <button
               type="button"
               className="org-btn-secondary"
+              disabled={!paymentsOn}
               onClick={() => {
                 setEditingRule(rule)
                 setCommBps(rule.commission_bps)
