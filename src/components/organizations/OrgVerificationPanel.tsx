@@ -5,8 +5,11 @@ import {
   Clock,
   ExternalLink,
   FileText,
+  HelpCircle,
   History,
   Info,
+  MessageSquareMore,
+  Send,
   ShieldAlert,
   ShieldCheck,
   Trash2,
@@ -22,6 +25,7 @@ import {
   fetchOrgVerificationStatus,
   getSignedOrgVerificationDocUrl,
   peekOrgVerificationStatus,
+  sendOrgVerificationMessage,
   submitOrgVerification,
   updateOrgVerificationDraft,
   uploadOrgVerificationDoc,
@@ -111,6 +115,8 @@ export function OrgVerificationPanel({
   const [confirmWithdraw, setConfirmWithdraw] = useState(false)
   const [formError, setFormError] = useState<string | null>(null)
   const [openingDocPath, setOpeningDocPath] = useState<string | null>(null)
+  const [queryDraft, setQueryDraft] = useState('')
+  const [sendingQuery, setSendingQuery] = useState(false)
 
   const syncFormFromPayload = useCallback(
     (next: OrgVerificationStatusPayload | null) => {
@@ -269,6 +275,26 @@ export function OrgVerificationPanel({
     }
   }
 
+  const handleSendQuery = async () => {
+    if (!latestReq?.id) return
+    const cleaned = queryDraft.trim()
+    if (cleaned.length < 2) {
+      flash('Enter a question or clarification (at least 2 characters).')
+      return
+    }
+    setSendingQuery(true)
+    try {
+      await sendOrgVerificationMessage(latestReq.id, cleaned, organization.id)
+      setQueryDraft('')
+      await loadStatus(true)
+      flash('Message sent to CAMPUS verification reviewers.')
+    } catch (err) {
+      flash(err instanceof Error ? err.message : 'Could not send clarification message.')
+    } finally {
+      setSendingQuery(false)
+    }
+  }
+
   const buildPayload = () => ({
     organization_id: organization.id,
     legal_name: legalName,
@@ -359,6 +385,56 @@ export function OrgVerificationPanel({
         : reqStatus === 'rejected'
           ? 3
           : 0
+
+  const stageGuide: { label: string; summary: string; nextAction: string } = (() => {
+    if (isVerified) {
+      return {
+        label: 'Level 4 — Verified & Active',
+        summary: 'Your organization is officially verified on CAMPUS and displays the verified badge.',
+        nextAction: 'You can now publish official campus events and manage recruitment seamlessly.',
+      }
+    }
+    if (isSuspended) {
+      return {
+        label: 'Verification Suspended',
+        summary: 'Verified privileges are paused while CAMPUS staff review a policy or compliance flag.',
+        nextAction: 'Check the history notes below or contact CAMPUS reviewers via the clarification box.',
+      }
+    }
+    if (reqStatus === 'additional_information_required') {
+      return {
+        label: 'Level 3 — Changes Requested by Reviewer',
+        summary: 'A reviewer inspected your request and asked for updated details or supporting proof.',
+        nextAction: 'Read the orange reviewer note below, update fields or attach new files, then tap Resubmit.',
+      }
+    }
+    if (reqStatus === 'under_review') {
+      return {
+        label: 'Level 3 — Under Active Reviewer Inspection',
+        summary: 'A CAMPUS reviewer is actively verifying your organization identity and documents.',
+        nextAction: 'No action needed right now — you will receive a notification once decided or if info is needed.',
+      }
+    }
+    if (reqStatus === 'pending') {
+      return {
+        label: 'Level 2 — Processing in Review Queue',
+        summary: 'Your application and documents are safely queued for an available CAMPUS reviewer.',
+        nextAction: 'Hold tight! You will get an alert when it moves to Under Review, Approved, or Needs Changes.',
+      }
+    }
+    if (verifStatus === 'rejected' || reqStatus === 'rejected') {
+      return {
+        label: 'Level 4 — Declined (Corrections Allowed)',
+        summary: 'The previous submission could not be verified based on the details or proof provided.',
+        nextAction: 'Address the exact rejection reason shown below, ask any question in Clarification Thread, and resubmit.',
+      }
+    }
+    return {
+      label: 'Level 1 — Prepare Application & Proof',
+      summary: 'Complete your official organization details, primary contact, and at least one supporting document.',
+      nextAction: 'Upload your registration letter, college endorsement, or letterhead and tap Submit for Verification.',
+    }
+  })()
 
   return (
     <div style={{ marginTop: 14 }} className="org-stack">
@@ -453,6 +529,16 @@ export function OrgVerificationPanel({
           ))}
         </div>
       )}
+
+      <div className="org-verif-info-box">
+        <Info size={16} style={{ flexShrink: 0, marginTop: 2 }} />
+        <div>
+          <b>{stageGuide.label}</b>
+          <p className="org-muted" style={{ marginTop: 3 }}>
+            {stageGuide.summary} <b>Next step:</b> {stageGuide.nextAction}
+          </p>
+        </div>
+      </div>
 
       {isLockedInReview && latestReq && (
         <div className="org-verif-info-box">
@@ -774,6 +860,82 @@ export function OrgVerificationPanel({
             </div>
           </div>
         )}
+      </div>
+
+      {latestReq?.id && (
+        <div style={{ marginTop: 8 }}>
+          <div className="org-section-label">
+            <MessageSquareMore size={13} style={{ verticalAlign: 'middle', marginRight: 5 }} />
+            Questions &amp; Reviewer Clarification ({payload?.messages?.length ?? 0})
+          </div>
+          <p className="org-muted" style={{ marginTop: 2 }}>
+            Need help with document requirements or explaining an update? Message CAMPUS reviewers directly here.
+          </p>
+          <div className="org-list" style={{ marginTop: 6 }}>
+            {(!payload?.messages || payload.messages.length === 0) ? (
+              <p className="org-muted">No messages yet. Ask a question anytime and get notified when staff reply.</p>
+            ) : (
+              payload.messages.map(msg => (
+                <div className="org-list-row" key={msg.id}>
+                  <div className="org-list-user-copy">
+                    <b>
+                      {msg.sender_kind === 'staff' ? 'CAMPUS Reviewer' : msg.sender_name || 'Your Team'}{' '}
+                      {msg.sender_username ? `(@${msg.sender_username})` : ''}
+                    </b>
+                    <small>{formatShortDate(msg.created_at)}</small>
+                    <p style={{ margin: '4px 0 0', fontSize: 13.5, lineHeight: 1.45 }}>{msg.message}</p>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+          <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+            <input
+              type="text"
+              maxLength={2000}
+              disabled={sendingQuery || busyAction !== null}
+              value={queryDraft}
+              onChange={e => setQueryDraft(e.target.value)}
+              placeholder="Ask a question about documents, stage status, or feedback…"
+              style={{ flex: 1 }}
+            />
+            <button
+              type="button"
+              className="org-btn-primary"
+              disabled={sendingQuery || busyAction !== null || queryDraft.trim().length < 2}
+              onClick={() => void handleSendQuery()}
+            >
+              <Send size={13} /> {sendingQuery ? 'Sending…' : 'Send Query'}
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div style={{ marginTop: 8 }}>
+        <div className="org-section-label">
+          <HelpCircle size={13} style={{ verticalAlign: 'middle', marginRight: 5 }} />
+          Verification Guide &amp; Common Questions
+        </div>
+        <div className="org-stack" style={{ marginTop: 6, gap: 6 }}>
+          <details className="org-verif-info-box">
+            <summary style={{ cursor: 'pointer', fontWeight: 700, fontSize: 13 }}>
+              What documents are accepted?
+            </summary>
+            <p className="org-muted" style={{ marginTop: 6 }}>
+              Upload PDF, JPEG, PNG, or WebP files (up to 10 MB): student club/committee faculty advisor letters,
+              official college recognition PDFs, company registration/CIN/GST certificates, or letterhead authorization.
+            </p>
+          </details>
+          <details className="org-verif-info-box">
+            <summary style={{ cursor: 'pointer', fontWeight: 700, fontSize: 13 }}>
+              What notifications will I receive?
+            </summary>
+            <p className="org-muted" style={{ marginTop: 6 }}>
+              You receive instant in-app and Android notifications when your submission starts processing, moves
+              Under Review, when reviewers request specific changes, when approved or declined, and on every reviewer reply.
+            </p>
+          </details>
+        </div>
       </div>
 
       <div style={{ marginTop: 8 }}>

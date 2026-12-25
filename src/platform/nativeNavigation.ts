@@ -132,6 +132,8 @@ const ID_PATTERNS: Record<string, RegExp> = {
   community: /^[a-z0-9-]+$/i,
   listing: /^[a-z0-9-]+$/i,
   game: /^(?:td\/[a-z0-9]{7}|td-invite\/[0-9a-f-]{32,36}|[a-z0-9-]{4,36})$/i,
+  'org-verif': /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+  'staff-verif': /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?$/i,
 }
 
 const HASH_PREFIX: Record<string, string> = {
@@ -142,6 +144,8 @@ const HASH_PREFIX: Record<string, string> = {
   community: '#c/',
   listing: '#m/',
   game: '#game/',
+  'org-verif': '#org-verif/',
+  'staff-verif': '#staff-verif/',
 }
 
 function deepLinkHash(raw: string): string | null {
@@ -149,9 +153,10 @@ function deepLinkHash(raw: string): string | null {
     const url = new URL(raw)
     if (url.protocol === 'campus:') {
       const kind = url.hostname.toLowerCase()
-      // the Pulse / Games hubs are valid without a resource identifier
+      // the Pulse / Games / Staff Verification hubs are valid without a resource identifier
       if (kind === 'pulse') return '#pulse'
       if (kind === 'games') return '#games'
+      if (kind === 'staff-verif' && !url.pathname.replace(/^\/|\/$/g, '')) return '#staff-verif'
       const id = url.pathname.replace(/^\//, '').replace(/\/+$/, '')
       const pattern = ID_PATTERNS[kind]
       if (!pattern || !pattern.test(id)) return null

@@ -327,3 +327,64 @@ test('Pass 2 preserves student onboarding, staff separation, and excludes Pass 3
   assert.equal(/Post Job|Publish Official Event|Stripe|Razorpay|Billing Plan/i.test(verifPanelSrc), false)
   assert.equal(/staff_accounts[\s\S]*insert into public\.staff_accounts/i.test(MIGRATION_0118), false)
 })
+
+test('Migration 0124 wires all verification lifecycle notifications, Q&A messaging, deep links & clear 42P17 guidance', () => {
+  const m0124 = fs.readFileSync(
+    path.join(ROOT, 'supabase/migrations/0124_org_verification_notifications_and_queries.sql'),
+    'utf8',
+  )
+  for (const typeName of [
+    'org_verification_submitted',
+    'org_verification_staff_queue',
+    'org_verification_under_review',
+    'org_verification_info_requested',
+    'org_verification_approved',
+    'org_verification_rejected',
+    'org_verification_suspended',
+    'org_verification_message',
+    'org_verification_user_query',
+  ]) {
+    assert.ok(m0124.includes(`'${typeName}'`), `0124 missing notification type ${typeName}`)
+  }
+
+  assert.match(m0124, /create table if not exists public\.organization_verification_messages/)
+  assert.match(m0124, /create or replace function public\.send_org_verification_message/)
+  assert.match(m0124, /grant execute on function public\.send_org_verification_message\(uuid, text\) to authenticated/)
+  assert.match(m0124, /when 'organization' then \(select o\.slug from public\.organizations o/)
+  assert.match(m0124, /revoke all on function public\.notify_org_verification_event/i)
+  assert.match(m0124, /revoke all on function public\.notify_org_verification_staff/i)
+  assert.match(m0124, /revoke all on function public\.list_notifications\(text, int, int\) from public, anon/i)
+  assert.match(m0124, /System\/account actor \(null\)/)
+  assert.match(m0124, /when p_request_id is not null then '#staff-verif\/' \|\| p_request_id::text/)
+
+  const notifCenterSrc = fs.readFileSync(path.join(ROOT, 'src/components/NotificationCenter.tsx'), 'utf8')
+  assert.match(notifCenterSrc, /org_verification_info_requested/)
+  assert.match(notifCenterSrc, /org_verification_user_query/)
+  assert.match(notifCenterSrc, /case 'org_verif':/)
+  assert.match(notifCenterSrc, /case 'staff_verif':/)
+
+  const nativeNavSrc = fs.readFileSync(path.join(ROOT, 'src/platform/nativeNavigation.ts'), 'utf8')
+  assert.match(nativeNavSrc, /'org-verif':/)
+  assert.match(nativeNavSrc, /'staff-verif':/)
+
+  const appSrc = fs.readFileSync(path.join(ROOT, 'src/App.tsx'), 'utf8')
+  assert.match(appSrc, /#org-verif/)
+  assert.match(appSrc, /#staff-verif/)
+  assert.match(appSrc, /onOpenOrgVerification/)
+  assert.match(appSrc, /onOpenStaffVerification/)
+
+  const dbSrc = fs.readFileSync(path.join(ROOT, 'src/lib/db.ts'), 'utf8')
+  assert.match(dbSrc, /DatabaseInvalidObjectDefinition/)
+  assert.match(dbSrc, /migration 0123/)
+
+  const panelHtml = renderHtml(
+    createElement(OrgVerificationPanel, {
+      organization: makeOrg({ verification_status: 'pending' }),
+      currentUserId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+      onRefreshOrganizations: async () => {},
+      flash: () => {},
+    }),
+  )
+  assert.match(panelHtml, /Verification Guide/)
+  assert.match(panelHtml, /What notifications will I receive/)
+})

@@ -86,8 +86,28 @@ type StaffOps = {
   finance: boolean
 }
 
-export function StaffConsole({ flash }: { flash: (message: string) => void }) {
-  const [tab, setTab] = useState<TabKey>('dashboard')
+export function StaffConsole({
+  flash,
+  initialRoute = null,
+  onConsumeRoute,
+}: {
+  flash: (message: string) => void
+  initialRoute?: { tab?: TabKey; verifRequestId?: string | null } | null
+  onConsumeRoute?: () => void
+}) {
+  const [tab, setTab] = useState<TabKey>(initialRoute?.tab ?? 'dashboard')
+  const [pendingVerifRequestId, setPendingVerifRequestId] = useState<string | null>(
+    initialRoute?.verifRequestId ?? null,
+  )
+
+  useEffect(() => {
+    if (!initialRoute) return
+    if (initialRoute.tab) setTab(initialRoute.tab)
+    if (initialRoute.verifRequestId !== undefined) {
+      setPendingVerifRequestId(initialRoute.verifRequestId)
+    }
+    onConsumeRoute?.()
+  }, [initialRoute, onConsumeRoute])
   const [roster, setRoster] = useState<StaffAccountRow[] | null>(null)
   const [audit, setAudit] = useState<StaffAuditRow[] | null>(null)
   const [ops, setOps] = useState<StaffOps | null>(null)
@@ -241,6 +261,8 @@ export function StaffConsole({ flash }: { flash: (message: string) => void }) {
             setBusy={setBusy}
             flash={flash}
             bump={() => setRefreshTick(t => t + 1)}
+            initialRequestId={pendingVerifRequestId}
+            onConsumeInitialRequest={() => setPendingVerifRequestId(null)}
           />
         : <div className="staff-empty">Your staff scopes do not include organization verification review.</div>)}
       {tab === 'finance' && (ops?.finance

@@ -179,6 +179,18 @@ export type OrgVerificationHistoryEntry = {
   created_at: string
 }
 
+export type OrgVerificationMessage = {
+  id: string
+  organization_id: string
+  request_id: string
+  sender_id: string
+  sender_kind: 'org_member' | 'staff'
+  sender_name?: string | null
+  sender_username?: string | null
+  message: string
+  created_at: string
+}
+
 export type OrgVerificationStatusPayload = {
   organization_id: string
   verification_status: OrgVerificationStatus
@@ -186,6 +198,7 @@ export type OrgVerificationStatusPayload = {
   lifecycle_status: OrgStatus
   latest_request: OrgVerificationRequest | null
   history: OrgVerificationHistoryEntry[]
+  messages?: OrgVerificationMessage[]
 }
 
 export type OrgVerificationFormInput = {
@@ -249,6 +262,7 @@ export type StaffOrgVerificationDetails = {
     reviewer_username: string | null
   }
   history: OrgVerificationHistoryEntry[]
+  messages?: OrgVerificationMessage[]
 }
 
 export type Organization = {
@@ -1104,6 +1118,26 @@ export async function withdrawOrgVerification(orgId: string): Promise<OrgVerific
   )
   void clientCache.invalidatePrefix(`orgs:verif:${orgId}`, getCacheScope() || 'public')
   invalidateOrgCaches(orgId)
+  return res
+}
+
+export async function sendOrgVerificationMessage(
+  requestId: string,
+  message: string,
+  organizationId?: string | null,
+): Promise<OrgVerificationMessage> {
+  const res = await callRpc<OrgVerificationMessage>(
+    'send_org_verification_message',
+    {
+      p_request_id: requestId,
+      p_message: message.trim(),
+    },
+    'Could not send clarification message.',
+  )
+  const oid = organizationId || res?.organization_id
+  if (oid) {
+    void clientCache.invalidatePrefix(`orgs:verif:${oid}`, getCacheScope() || 'public')
+  }
   return res
 }
 

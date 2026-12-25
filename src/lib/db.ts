@@ -250,6 +250,9 @@ export function friendlyMessage(error: unknown): string {
     // which is what honest diagnosis of RLS failures needs
     return raw
   }
+  if (/DatabaseInvalidObjectDefinition|42P17|schema is invalid or incompatible|infinite recursion/i.test(raw)) {
+    return 'Private file signing is waiting on a pending database security update (migration 0123 / 42P17). Apply migration 0123 in Supabase SQL Editor to restore document links.'
+  }
   if (/PGRST203|could not choose the best candidate function/i.test(raw)) {
     return 'A database function has duplicate versions (PGRST203) — apply the latest migration or reload the API schema.'
   }

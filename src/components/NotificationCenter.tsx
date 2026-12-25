@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
-  AtSign, Bell, BriefcaseBusiness, CalendarDays, Check, Flame, Gamepad2, Heart, Loader2, MessageCircle, MessageSquareText,
-  Repeat2, Settings2, ShieldCheck, Sparkles, Store, Tag, UserPlus, Users, X,
+  AtSign, BadgeCheck, Bell, BriefcaseBusiness, Building2, CalendarDays, Check, Clock, Flame, Gamepad2, Heart, Loader2, MessageCircle, MessageSquareText,
+  Repeat2, Settings2, ShieldAlert, ShieldCheck, Sparkles, Store, Tag, UserPlus, Users, X,
 } from 'lucide-react'
 import * as db from '../lib/db'
 import type { NotificationFilter, NotificationItem } from '../lib/db'
@@ -43,6 +43,10 @@ type Props = {
   onOpenGame?: (roomCodeOrId: string) => void
   /** Opportunity/career notifications open the Careers role detail view */
   onOpenOpportunity?: (slugOrId: string) => void
+  /** Organization verification updates open Org Studio -> Verification directly */
+  onOpenOrgVerification?: (orgId: string) => void
+  /** Staff verification queue / query notifications open Staff Console -> Org Verification */
+  onOpenStaffVerification?: (requestId?: string | null) => void
 }
 
 const FILTERS: { key: NotificationFilter; label: string }[] = [
@@ -58,7 +62,7 @@ const FILTERS: { key: NotificationFilter; label: string }[] = [
 const PAGE_SIZE = 50
 
 type Destination = {
-  action: 'post' | 'chat' | 'community' | 'event' | 'opportunity' | 'listing' | 'profile' | 'pulse' | 'game' | 'none'
+  action: 'post' | 'chat' | 'community' | 'event' | 'opportunity' | 'listing' | 'profile' | 'pulse' | 'game' | 'org_verif' | 'staff_verif' | 'none'
   param: string | null
   flow: boolean
 }
@@ -109,6 +113,25 @@ function destination(item: NotificationItem): Destination {
       return {
         action: 'game',
         param: (item.metadata.roomCode as string) || (item.metadata.roomId as string) || item.entityId || null,
+        flow: false,
+      }
+    case 'org_verification_submitted':
+    case 'org_verification_under_review':
+    case 'org_verification_info_requested':
+    case 'org_verification_approved':
+    case 'org_verification_rejected':
+    case 'org_verification_suspended':
+    case 'org_verification_message':
+      return {
+        action: 'org_verif',
+        param: (item.metadata.organization_id as string) || item.entityId || null,
+        flow: false,
+      }
+    case 'org_verification_user_query':
+    case 'org_verification_staff_queue':
+      return {
+        action: 'staff_verif',
+        param: (item.metadata.request_id as string) || (item.metadata.organization_id as string) || item.entityId || 'queue',
         flow: false,
       }
     default:
@@ -268,6 +291,19 @@ function rowText(
         title: `New message from ${(item.metadata.sender_label as string) || lead}`,
         detail: (item.metadata.opportunity_title as string) || 'Open Opportunities to reply.',
       }
+    case 'org_verification_submitted':
+    case 'org_verification_under_review':
+    case 'org_verification_info_requested':
+    case 'org_verification_approved':
+    case 'org_verification_rejected':
+    case 'org_verification_suspended':
+    case 'org_verification_message':
+    case 'org_verification_user_query':
+    case 'org_verification_staff_queue':
+      return {
+        title: (item.metadata.title as string) || `Verification update for ${entityTitle || 'your organization'}`,
+        detail: (item.metadata.detail as string) || 'Tap to view review stage, instructions, and reply.',
+      }
     default:
       return { title: 'Important update about your account', detail: entityTitle ?? null }
   }
@@ -303,6 +339,15 @@ function typeIcon(type: string) {
     case 'pulse_quiz': case 'pulse_nudge': case 'game_invite': case 'game_started': return <Gamepad2 size={18}/>
     case 'pulse_trending': case 'pulse_trending_post': return <Flame size={18}/>
     case 'pulse_recap': return <Sparkles size={18}/>
+    case 'org_verification_approved': return <BadgeCheck size={18}/>
+    case 'org_verification_info_requested': case 'org_verification_rejected': case 'org_verification_suspended':
+      return <ShieldAlert size={18}/>
+    case 'org_verification_under_review': case 'org_verification_submitted':
+      return <Clock size={18}/>
+    case 'org_verification_message': case 'org_verification_user_query':
+      return <MessageSquareText size={18}/>
+    case 'org_verification_staff_queue':
+      return <Building2 size={18}/>
     default: return <Tag size={18}/>
   }
 }
@@ -325,7 +370,7 @@ type Suggestion = {
  * never notification records.
  */
 export default function NotificationCenter({
-  identity, configured, notify, collegeId, unreadCount, liveTick, onCountsChanged, onOpenChat, onOpenProfile, onOpenPulse, onOpenGame, onOpenOpportunity,
+  identity, configured, notify, collegeId, unreadCount, liveTick, onCountsChanged, onOpenChat, onOpenProfile, onOpenPulse, onOpenGame, onOpenOpportunity, onOpenOrgVerification, onOpenStaffVerification,
 }: Props) {
   const userId = identity.id.trim()
   const [filter, setFilter] = useState<NotificationFilter>('all')
@@ -479,6 +524,14 @@ export default function NotificationCenter({
       case 'game':
         if (onOpenGame) onOpenGame(destination.param)
         else window.location.hash = `#game/${destination.param}`
+        break
+      case 'org_verif':
+        if (onOpenOrgVerification) onOpenOrgVerification(destination.param)
+        else window.location.hash = `#org-verif/${destination.param}`
+        break
+      case 'staff_verif':
+        if (onOpenStaffVerification) onOpenStaffVerification(destination.param === 'queue' ? null : destination.param)
+        else window.location.hash = destination.param === 'queue' ? '#staff-verif' : `#staff-verif/${destination.param}`
         break
       case 'profile': onOpenProfile(destination.param); break
       default: notify('This notification no longer points anywhere.')

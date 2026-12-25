@@ -75,6 +75,8 @@ export type OrgStudioProps = {
   loadError: string | null
   initialCreateMode?: 'root' | null
   onConsumeInitialCreate?: () => void
+  initialStudioTarget?: { orgId?: string | null; tab?: StudioTab } | null
+  onConsumeStudioTarget?: () => void
   onSelectWorkspace: (next: ActiveWorkspace) => void
   onRefresh: () => Promise<void>
   onSignIn: () => void
@@ -100,15 +102,17 @@ export function OrgStudio({
   loadError,
   initialCreateMode = null,
   onConsumeInitialCreate,
+  initialStudioTarget = null,
+  onConsumeStudioTarget,
   onSelectWorkspace,
   onRefresh,
   onSignIn,
   flash,
 }: OrgStudioProps) {
   const [selectedOrgId, setSelectedOrgId] = useState<string | null>(() =>
-    activeWorkspace.kind === 'org' ? activeWorkspace.orgId : organizations[0]?.id ?? null,
+    initialStudioTarget?.orgId || (activeWorkspace.kind === 'org' ? activeWorkspace.orgId : organizations[0]?.id ?? null),
   )
-  const [tab, setTab] = useState<StudioTab>('overview')
+  const [tab, setTab] = useState<StudioTab>(initialStudioTarget?.tab ?? 'overview')
   const [createMode, setCreateMode] = useState<CreateMode>(
     initialCreateMode === 'root' ? { kind: 'root' } : null,
   )
@@ -129,6 +133,17 @@ export function OrgStudio({
       onConsumeInitialCreate?.()
     }
   }, [initialCreateMode, onConsumeInitialCreate])
+
+  useEffect(() => {
+    if (!initialStudioTarget) return
+    if (initialStudioTarget.orgId && organizations.some(o => o.id === initialStudioTarget.orgId)) {
+      setSelectedOrgId(initialStudioTarget.orgId)
+    }
+    if (initialStudioTarget.tab) {
+      setTab(initialStudioTarget.tab)
+    }
+    onConsumeStudioTarget?.()
+  }, [initialStudioTarget, organizations, onConsumeStudioTarget])
 
   const selectedOrg = useMemo(
     () => organizations.find(o => o.id === selectedOrgId) ?? organizations[0] ?? null,

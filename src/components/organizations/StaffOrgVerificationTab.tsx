@@ -11,6 +11,7 @@ import {
   History,
   MessageSquareMore,
   Search,
+  Send,
   ShieldAlert,
   X,
 } from 'lucide-react'
@@ -25,6 +26,7 @@ import {
   markOrgVerificationUnderReview,
   rejectOrgVerification,
   requestOrgVerificationInformation,
+  sendOrgVerificationMessage,
   suspendVerifiedOrganization,
   type StaffOrgVerificationDetails,
   type StaffOrgVerificationRow,
@@ -72,11 +74,15 @@ export function StaffOrgVerificationTab({
   setBusy,
   flash,
   bump,
+  initialRequestId = null,
+  onConsumeInitialRequest,
 }: {
   busy: boolean
   setBusy: (b: boolean) => void
   flash: (msg: string) => void
   bump: () => void
+  initialRequestId?: string | null
+  onConsumeInitialRequest?: () => void
 }) {
   const [filter, setFilter] = useState<FilterStatus>('pending')
   const [search, setSearch] = useState('')
@@ -90,6 +96,8 @@ export function StaffOrgVerificationTab({
 
   const [notesInput, setNotesInput] = useState('')
   const [reasonInput, setReasonInput] = useState('')
+  const [replyDraft, setReplyDraft] = useState('')
+  const [sendingReply, setSendingReply] = useState(false)
   const [confirmAction, setConfirmAction] = useState<
     null | 'approve' | 'reject' | 'suspend'
   >(null)
@@ -122,6 +130,7 @@ export function StaffOrgVerificationTab({
     setConfirmAction(null)
     setNotesInput('')
     setReasonInput('')
+    setReplyDraft('')
     try {
       const res = await getOrgVerificationReviewDetails(requestId)
       setDetails(res)
@@ -132,6 +141,33 @@ export function StaffOrgVerificationTab({
       setDetailsLoading(false)
     }
   }, [])
+
+  useEffect(() => {
+    if (!initialRequestId) return
+    setFilter('all')
+    void openDetails(initialRequestId)
+    onConsumeInitialRequest?.()
+  }, [initialRequestId, openDetails, onConsumeInitialRequest])
+
+  const handleSendReply = async () => {
+    if (!details) return
+    const cleaned = replyDraft.trim()
+    if (cleaned.length < 2) {
+      flash('Enter a reply or clarification message (at least 2 characters).')
+      return
+    }
+    setSendingReply(true)
+    try {
+      await sendOrgVerificationMessage(details.request.id, cleaned, details.request.organization_id)
+      setReplyDraft('')
+      flash(`Reply sent and ${details.request.org_name} notified.`)
+      await openDetails(details.request.id)
+    } catch (err) {
+      flash(err instanceof Error ? err.message : 'Could not send message.')
+    } finally {
+      setSendingReply(false)
+    }
+  }
 
   const refreshAfterAction = async (requestId: string | null) => {
     await loadQueue()
@@ -577,6 +613,52 @@ export function StaffOrgVerificationTab({
                       : 'Suspend Verified Status'}
                   </button>
                 )}
+              </div>
+
+              <div>
+                <small style={{ fontWeight: 700, color: 'var(--muted)' }}>
+                  <MessageSquareMore size={12} style={{ verticalAlign: 'middle', marginRight: 4 }} />
+                  APPLICANT CLARIFICATION &amp; QUERIES ({details.messages?.length ?? 0})
+                </small>
+                <div className="org-list" style={{ marginTop: 8 }}>
+                  {(!details.messages || details.messages.length === 0) ? (
+                    <p className="org-muted">
+                      No messages yet — reply to answer applicant questions or request specific clarifications (sends an instant notification).
+                    </p>
+                  ) : (
+                    details.messages.map(msg => (
+                      <div key={msg.id} className="org-list-row">
+                        <div className="org-list-user-copy">
+                          <b>
+                            {msg.sender_kind === 'staff' ? 'CAMPUS Reviewer' : 'Organization Applicant'}{' '}
+                            {msg.sender_username ? `(@${msg.sender_username})` : msg.sender_name ? `(${msg.sender_name})` : ''}
+                          </b>
+                          <small>{formatDate(msg.created_at)}</small>
+                          <p style={{ margin: '4px 0 0', fontSize: 13.5, lineHeight: 1.45 }}>{msg.message}</p>
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+                <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+                  <input
+                    type="text"
+                    maxLength={2000}
+                    disabled={busy || sendingReply}
+                    value={replyDraft}
+                    onChange={e => setReplyDraft(e.target.value)}
+                    placeholder="Send a reply or ask the applicant for clarification…"
+                    style={{ flex: 1 }}
+                  />
+                  <button
+                    type="button"
+                    className="staff-btn primary"
+                    disabled={busy || sendingReply || replyDraft.trim().length < 2}
+                    onClick={() => void handleSendReply()}
+                  >
+                    <Send size={13} /> {sendingReply ? 'Sending…' : 'Send & Notify'}
+                  </button>
+                </div>
               </div>
 
               <div>

@@ -324,6 +324,14 @@ function CAMPUSApp() {
   const { user, profile, status, configured, colleges, requireAuth, notify, gateInfo, closeGate, profileError, reloadProfile, caps, patchProfile } = auth
 
   const [activeNav, setActiveNav] = useState('Home')
+  const [orgStudioTarget, setOrgStudioTarget] = useState<{
+    orgId?: string | null
+    tab?: 'overview' | 'details' | 'team' | 'events' | 'careers' | 'billing' | 'verification'
+  } | null>(null)
+  const [staffConsoleRoute, setStaffConsoleRoute] = useState<{
+    tab?: 'dashboard' | 'moderation' | 'people' | 'colleges' | 'org_verification' | 'finance' | 'pulse' | 'algorithm' | 'advertising' | 'staff'
+    verifRequestId?: string | null
+  } | null>(null)
   const [gameFullscreen, setGameFullscreen] = useState(false)
   useEffect(() => {
     if (activeNav !== 'Campus Games' && gameFullscreen) setGameFullscreen(false)
@@ -1171,7 +1179,7 @@ function CAMPUSApp() {
   useEffect(() => {
     if (didStaffLandingRef.current) return
     if (status !== 'member' || pendingNav || requestedView) return
-    if (typeof window !== 'undefined' && /^#(p|c|e|m|chat|u|pulse|confessions|brand)/i.test(window.location.hash)) {
+    if (typeof window !== 'undefined' && /^#(p|c|e|m|chat|u|pulse|confessions|brand|org-verif|staff-verif)/i.test(window.location.hash)) {
       didStaffLandingRef.current = true
       return
     }
@@ -1987,7 +1995,7 @@ function CAMPUSApp() {
       // a hash change is a same-document navigation that creates a fresh
       // history entry with native null state — stamp it as a CAMPUS entry
       // carrying the current view so the in-app chain is never severed
-      if (/^#(p|c|e|m|chat|u|brand)\//i.test(window.location.hash)) {
+      if (/^#(p|c|e|m|o|chat|u|brand|org-verif|staff-verif)(?:\/|$)/i.test(window.location.hash)) {
         navHistory.preserveCurrentEntry()
       }
       // Brand QR / deep links: #brand/<slug>?c=<campaignId>&src=qr
@@ -2139,6 +2147,37 @@ function CAMPUSApp() {
         setActiveNav('Marketplace')
         setOpenListingSlug(listingSlug)
         navHistory.preserveCurrentEntry()
+      }
+      // organization verification deep links: #org-verif/<orgId>
+      const orgVerifMatch = /^#org-verif\/([0-9a-f-]{36})$/i.exec(window.location.hash)
+      if (orgVerifMatch) {
+        const oid = orgVerifMatch[1]
+        markWelcomeSeen()
+        setExplored(true)
+        if (status !== 'member') {
+          setPendingNav('Org Studio')
+          requireAuth('open organization verification')
+          return
+        }
+        setOrgStudioTarget({ orgId: oid, tab: 'verification' })
+        setActiveNav('Org Studio')
+        navHistory.preserveCurrentEntry()
+        return
+      }
+      // staff verification queue/request deep links: #staff-verif or #staff-verif/<requestId>
+      const staffVerifMatch = /^#staff-verif(?:\/([0-9a-f-]{36})?)?$/i.exec(window.location.hash)
+      if (staffVerifMatch) {
+        markWelcomeSeen()
+        setExplored(true)
+        if (status !== 'member') {
+          setPendingNav('Staff Console')
+          requireAuth('open staff verification review')
+          return
+        }
+        setStaffConsoleRoute({ tab: 'org_verification', verifRequestId: staffVerifMatch[1] ?? null })
+        setActiveNav('Staff Console')
+        navHistory.preserveCurrentEntry()
+        return
       }
       // chat deep links (push + share): #chat/<conversation uuid>. Access
       // itself is enforced by list_chat_messages + member checks, never by
@@ -4401,6 +4440,14 @@ function CAMPUSApp() {
                         setOpenOpportunityKey(slugOrId)
                         navigate('Opportunities')
                       }}
+                      onOpenOrgVerification={orgId => {
+                        setOrgStudioTarget({ orgId, tab: 'verification' })
+                        navigate('Org Studio')
+                      }}
+                      onOpenStaffVerification={requestId => {
+                        setStaffConsoleRoute({ tab: 'org_verification', verifRequestId: requestId ?? null })
+                        navigate('Staff Console')
+                      }}
                     />
                 : activeNav === 'Search'
                   ? <>
@@ -4461,7 +4508,11 @@ function CAMPUSApp() {
               ? <InfoPage name={activeNav}/>
               : activeNav === 'Staff Console'
                 ? isStaff
-                  ? <StaffConsole flash={flash}/>
+                  ? <StaffConsole
+                      flash={flash}
+                      initialRoute={staffConsoleRoute}
+                      onConsumeRoute={() => setStaffConsoleRoute(null)}
+                    />
                   : <SectionPage name="Staff Console" onCreate={openComposer} onSignIn={() => setAuthMode('signup')} isMember={status === 'member'} displayName={identity.name}/>
               : activeNav === 'Advertising'
                 ? isStaff
@@ -4485,6 +4536,8 @@ function CAMPUSApp() {
                     loadError={orgsError}
                     initialCreateMode={orgCreateIntent}
                     onConsumeInitialCreate={() => setOrgCreateIntent(null)}
+                    initialStudioTarget={orgStudioTarget}
+                    onConsumeStudioTarget={() => setOrgStudioTarget(null)}
                     onSelectWorkspace={handleSelectWorkspace}
                     onRefresh={() => refreshOrganizations(true)}
                     onSignIn={() => setAuthMode('signup')}
