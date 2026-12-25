@@ -47,6 +47,7 @@ type Props = {
   reloadProfile: () => void
   onOpenConsent?: () => void
   onOpenBookmarks?: () => void
+  onOpenWhatsNew?: () => void
   onSignOut: () => void
   onClose: () => void
 }
@@ -72,6 +73,7 @@ export default function ProfileSettings({
   reloadProfile,
   onOpenConsent,
   onOpenBookmarks,
+  onOpenWhatsNew,
   onSignOut,
   onClose,
 }: Props) {
@@ -651,6 +653,22 @@ export default function ProfileSettings({
 
       <div className="settings-section-title">App &amp; updates</div>
       <div className="settings-group">
+        <button
+          type="button"
+          className="settings-item"
+          onClick={() => {
+            tapHaptic(6)
+            if (onOpenWhatsNew) onOpenWhatsNew()
+            else window.dispatchEvent(new CustomEvent('campus:open-whats-new'))
+          }}
+        >
+          <span className="settings-icon-badge tone-purple"><Sparkles size={16} /></span>
+          <span>
+            <b>What&apos;s New in CAMPUS</b>
+            <small>See recent updates &amp; replay the interactive feature tour</small>
+          </span>
+          <ChevronRight size={17} className="settings-chevron" />
+        </button>
         <button type="button" className="settings-item" disabled={checkingUpdate} onClick={() => void runManualUpdateCheck()}>
           <span className="settings-icon-badge tone-teal">
             {checkingUpdate ? <Loader2 size={16} className="spinner-ic" /> : <Download size={16} />}

@@ -338,7 +338,7 @@ export default function Events({
 
   return (
     <div className="events-page">
-      <header className="events-head">
+      <header className="events-head" data-tour="events-header">
         <h1 className="page-title">Events</h1>
         <button className="primary-button events-create" onClick={() => {
           if (!requireAuth('Sign in to create an event.', 'Events')) return

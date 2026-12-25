@@ -436,7 +436,7 @@ export function OrgStudio({
 
   return (
     <section className="org-studio">
-      <div className="org-hero-card">
+      <div className="org-hero-card" data-tour="org-studio-hero">
         <div>
           <p className="org-eyebrow">Workspaces & Teams</p>
           <h2>Organization Studio</h2>

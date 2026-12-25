@@ -1,22 +1,22 @@
 {
-  "versionCode": 49,
-  "versionName": "1.0.48",
+  "versionCode": 50,
+  "versionName": "1.0.49",
   "minSupportedVersionCode": 33,
   "apkUrl": "https://github.com/sarthakmulik/CAMPUS/releases/latest/download/CAMPUS.apk",
-  "sha256": "5158ed9afa393ec72b2181a37f6c004ccb58c5b344d5356b8c0e8952b37ceb1b",
-  "sizeBytes": 10899085,
+  "sha256": "84a33d8a77500115655c898fafeefdade9e69fef0272088e22d2e6c2cbd1caf6",
+  "sizeBytes": 10985653,
   "ota": {
-    "bundleCode": 49,
-    "bundleVersion": "1.0.48",
+    "bundleCode": 50,
+    "bundleVersion": "1.0.49",
     "minNativeVersionCode": 48,
     "url": "https://github.com/sarthakmulik/CAMPUS/releases/latest/download/campus-web-bundle.zip",
-    "sha256": "ac3195400b4830a800c9cf9c0524c258342c9a603fe83e1c2f082ae183b7c0ea",
-    "sizeBytes": 2206819
+    "sha256": "d51e03654c2c0f0f72579c6ff1f178b828b6863da12117353a7c3e6496095211",
+    "sizeBytes": 2292687
   },
-  "publishedAt": "2026-12-21T09:26:14.308Z",
+  "publishedAt": "2026-12-25T13:17:02.340Z",
   "notes": [
-    "Layered Communities cache for instant 0ms opens across Feed, Chat, Resources, Events & Members",
-    "Flagship Community Chat UI polish, inline clock timestamps, dark mode & full-bleed mobile viewport fit",
-    "Android soft-keyboard resize support (v1.0.48 APK)"
+    "CAMPUS What's New & animated interactive walkthrough on Android",
+    "Organization Workspaces (free tier), Events, Careers & Offline Marketplace",
+    "Android WebView optimizations, call overlay z-index protection & 60fps transitions"
   ]
 }

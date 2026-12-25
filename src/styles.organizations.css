@@ -561,12 +561,29 @@
 }
 
 @media (max-width: 650px) {
-  .org-studio {
-    padding: 10px 12px 96px;
+  .org-studio,
+  .careers-page {
+    padding: 10px 12px calc(96px + var(--safe-inset-bottom, 0px));
   }
   .org-hero-card,
   .org-card {
     padding: 13px;
+  }
+  .org-tabs,
+  .careers-tabs {
+    overscroll-behavior-x: contain;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+  }
+  .org-tabs::-webkit-scrollbar,
+  .careers-tabs::-webkit-scrollbar {
+    display: none;
+  }
+  .org-btn-primary,
+  .org-btn-secondary,
+  .org-tab,
+  .careers-tab {
+    touch-action: manipulation;
   }
 }
 

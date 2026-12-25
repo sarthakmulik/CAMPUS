@@ -274,7 +274,7 @@ export default function Marketplace({
 
   return (
     <main className="mk-page">
-      <header className="mk-header">
+      <header className="mk-header" data-tour="marketplace-overview">
         <div className="mk-header-text">
           <h1>Campus Marketplace</h1>
           <p>Buy, sell and exchange within your student community.</p>

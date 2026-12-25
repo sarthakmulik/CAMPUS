@@ -65,6 +65,7 @@ import ChatCameraModal from './components/chat/ChatCameraModal'
 import ConsentModal from './components/ConsentModal'
 import PushPromptModal from './components/PushPromptModal'
 import UpdateModal from './components/UpdateModal'
+import { WhatsNewManager } from './components/whatsNew/WhatsNewManager'
 import {
   checkForAndroidUpdate,
   confirmAndroidOtaBootHealthy,
@@ -664,6 +665,7 @@ function CAMPUSApp() {
   const lastPushedJson = useRef<string | null>(null)
   /** first-shell-mount stamp of the boot entry (Deep-link handlers need it) */
   const historyReady = useRef(false)
+  const whatsNewTourActiveRef = useRef(false)
 
   /** restore a popped history snapshot into shell state (no pushing here) */
   const applyPoppedView = (view: navHistory.CampusView) => {
@@ -733,7 +735,7 @@ function CAMPUSApp() {
     if (lastPushedJson.current === currentViewJson) return
     lastPushedJson.current = currentViewJson
     const previousView = navHistory.currentPushedView()
-    if (previousView && navHistory.viewCoreKey(previousView) === navHistory.viewCoreKey(currentView)) {
+    if (whatsNewTourActiveRef.current || (previousView && navHistory.viewCoreKey(previousView) === navHistory.viewCoreKey(currentView))) {
       navHistory.replaceView(currentView)
     } else {
       navHistory.pushView(currentView)
@@ -765,6 +767,21 @@ function CAMPUSApp() {
 
   const handleNotificationCountsChanged = useCallback(() => {
     setBellRefetch(n => n + 1)
+  }, [])
+
+  const navigateForWhatsNewTour = useCallback((navTarget: string) => {
+    setMobileMenu(false)
+    setSearchOpen(false)
+    setSearchSeed('')
+    setOpenCommunityId(null)
+    setCommunityTab(null)
+    setOpenEventSlug(null)
+    setOpenOpportunityKey(null)
+    setOpenListingSlug(null)
+    setConfessionsOpen(false)
+    setOpenChatId(null)
+    setViewingProfileId(null)
+    setActiveNav(navTarget)
   }, [])
 
   /* native shell: hardware back → the navHistory stack, campus:// links →
@@ -3798,6 +3815,30 @@ function CAMPUSApp() {
           }}
         />
       )}
+      <WhatsNewManager
+        ready={!auth.booting && !profileError && status !== 'onboarding' && !(status === 'visitor' && !explored)}
+        isBlockedUi={Boolean(
+          updateOffer
+          || consentModalOpen
+          || pushPrompt
+          || authMode
+          || composer
+          || openShareTarget
+          || editingPost
+          || deleteTarget
+          || commentTarget
+          || reportTarget
+          || trimOpen
+          || searchOpen
+          || activeGameSession?.matchId
+        )}
+        isAuthenticated={status === 'member'}
+        configured={configured}
+        userId={user?.id ?? null}
+        userCreatedAt={profile?.onboarding_completed_at ?? null}
+        onNavigateModule={navigateForWhatsNewTour}
+        onTourActiveChange={active => { whatsNewTourActiveRef.current = active }}
+      />
     </>
   )
 

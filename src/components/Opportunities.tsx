@@ -1114,7 +1114,7 @@ export default function Opportunities({
   /* ------------------------------------------------------ DISCOVERY VIEW */
   return (
     <section className="careers-page" aria-label="CAMPUS Careers">
-      <header className="org-card org-hero-card">
+      <header className="org-card org-hero-card" data-tour="careers-overview">
         <div>
           <p className="org-eyebrow">CAMPUS Careers</p>
           <h2>Jobs, Internships & Campus Hiring</h2>

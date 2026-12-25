@@ -580,7 +580,7 @@ export default function NotificationCenter({
 
   return (
     <div className="nc-page">
-      <header className="nc-head" data-no-page-swipe="true">
+      <header className="nc-head" data-no-page-swipe="true" data-tour="notifications-head">
         <div className="nc-head-title">
           <h1 className="page-title">Notifications</h1>
           <span className="nc-unread-chip" data-on={unreadShown > 0}>

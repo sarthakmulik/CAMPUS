@@ -387,7 +387,7 @@ export default function Communities({
 
   return (
     <div className="communities-page">
-      <header className="communities-head">
+      <header className="communities-head" data-tour="communities-head">
         <div>
           <h1 className="page-title">Communities</h1>
           <p className="page-subtitle">Spaces for your interests, branches, batches and dorm life — global or on your campus.</p>
