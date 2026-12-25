@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   AlertTriangle,
   BadgeCheck,
@@ -9,6 +9,7 @@ import {
   History,
   Info,
   MessageSquareMore,
+  RefreshCw,
   Send,
   ShieldAlert,
   ShieldCheck,
@@ -34,6 +35,7 @@ import {
   withdrawOrgVerification,
   type OrgType,
   type OrgVerificationDocRef,
+  type OrgVerificationStatus,
   type OrgVerificationStatusPayload,
   type Organization,
 } from '../../lib/organizations'
@@ -117,10 +119,19 @@ export function OrgVerificationPanel({
   const [openingDocPath, setOpeningDocPath] = useState<string | null>(null)
   const [queryDraft, setQueryDraft] = useState('')
   const [sendingQuery, setSendingQuery] = useState(false)
+  const lastSyncedOrgRef = useRef('')
+  const lastFormStampRef = useRef('')
+  const onRefreshRef = useRef(onRefreshOrganizations)
+  onRefreshRef.current = onRefreshOrganizations
 
   const syncFormFromPayload = useCallback(
-    (next: OrgVerificationStatusPayload | null) => {
+    (next: OrgVerificationStatusPayload | null, forceFormSync = false) => {
       const req = next?.latest_request
+      const nextStamp = `${organization.id}:${next?.verification_status ?? ''}:${req?.id ?? ''}:${req?.status ?? ''}:${req?.updated_at ?? ''}`
+      if (!forceFormSync && lastFormStampRef.current === nextStamp) {
+        return
+      }
+      lastFormStampRef.current = nextStamp
       if (req) {
         setLegalName(req.legal_name || organization.name)
         setOrgType(req.organization_type || organization.org_type)
@@ -154,31 +165,58 @@ export function OrgVerificationPanel({
   )
 
   const loadStatus = useCallback(
-    async (force = false) => {
+    async (manualRefresh = false) => {
       if (!canManage) return
       const cached = peekOrgVerificationStatus(organization.id)
-      if (cached && !force) {
+      if (cached && !manualRefresh) {
         setPayload(cached)
-        syncFormFromPayload(cached)
+        syncFormFromPayload(cached, false)
       }
-      setLoading(!cached || force)
+      setLoading(!cached || manualRefresh)
       setLoadError(null)
       try {
-        const res = await fetchOrgVerificationStatus(organization.id, force)
+        // Always bypass SWR cache so admin approvals, info requests, and replies appear immediately
+        const res = await fetchOrgVerificationStatus(organization.id, true)
         setPayload(res)
-        syncFormFromPayload(res)
+        syncFormFromPayload(res, manualRefresh)
+        if (
+          res &&
+          (res.verification_status !== organization.verification_status ||
+            (res.verified_at ?? null) !== (organization.verified_at ?? null))
+        ) {
+          const syncKey = `${organization.id}:${res.verification_status}:${res.verified_at ?? ''}`
+          if (lastSyncedOrgRef.current !== syncKey) {
+            lastSyncedOrgRef.current = syncKey
+            void onRefreshRef.current()
+          }
+        }
       } catch (err) {
         setLoadError(err instanceof Error ? err.message : 'Could not load verification status.')
       } finally {
         setLoading(false)
       }
     },
-    [canManage, organization.id, syncFormFromPayload],
+    [canManage, organization.id, organization.verification_status, organization.verified_at, syncFormFromPayload],
   )
 
   useEffect(() => {
     void loadStatus(false)
   }, [loadStatus])
+
+  useEffect(() => {
+    if (!canManage || typeof window === 'undefined') return
+    const handleResume = () => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        void loadStatus(false)
+      }
+    }
+    window.addEventListener('focus', handleResume)
+    document.addEventListener('visibilitychange', handleResume)
+    return () => {
+      window.removeEventListener('focus', handleResume)
+      document.removeEventListener('visibilitychange', handleResume)
+    }
+  }, [canManage, loadStatus])
 
   if (!canManage) {
     return (
@@ -198,9 +236,12 @@ export function OrgVerificationPanel({
     )
   }
 
-  const verifStatus = payload?.verification_status ?? organization.verification_status
   const latestReq = payload?.latest_request ?? null
   const reqStatus = latestReq?.status ?? null
+  const verifStatus: OrgVerificationStatus =
+    payload?.verification_status === 'verified' || reqStatus === 'approved'
+      ? 'verified'
+      : payload?.verification_status ?? organization.verification_status
   const history = payload?.history ?? []
 
   const isLockedInReview = reqStatus === 'pending' || reqStatus === 'under_review'
@@ -376,14 +417,13 @@ export function OrgVerificationPanel({
     }
   }
 
-  const stepIndex = isVerified
-    ? 4
-    : reqStatus === 'under_review' || reqStatus === 'additional_information_required'
-      ? 2
-      : reqStatus === 'pending'
-        ? 1
-        : reqStatus === 'rejected'
-          ? 3
+  const stepIndex =
+    isVerified || verifStatus === 'rejected' || reqStatus === 'rejected'
+      ? 4
+      : reqStatus === 'under_review' || reqStatus === 'additional_information_required'
+        ? 3
+        : reqStatus === 'pending' || verifStatus === 'pending'
+          ? 2
           : 0
 
   const stageGuide: { label: string; summary: string; nextAction: string } = (() => {
@@ -415,7 +455,7 @@ export function OrgVerificationPanel({
         nextAction: 'No action needed right now — you will receive a notification once decided or if info is needed.',
       }
     }
-    if (reqStatus === 'pending') {
+    if (reqStatus === 'pending' || verifStatus === 'pending') {
       return {
         label: 'Level 2 — Processing in Review Queue',
         summary: 'Your application and documents are safely queued for an available CAMPUS reviewer.',
@@ -464,7 +504,8 @@ export function OrgVerificationPanel({
           <div>
             <b>Verified Organization</b>
             <p className="org-muted">
-              Verified on {formatShortDate(payload?.verified_at ?? organization.verified_at)}.
+              Verified on {formatShortDate(payload?.verified_at ?? organization.verified_at ?? latestReq?.reviewed_at)}.
+              {latestReq?.review_notes ? ` Decision note: ${latestReq.review_notes}.` : ''}{' '}
               Supporting documents remain private in encrypted storage and accessible only to
               organization owners/admins and authorized reviewers.
             </p>
@@ -514,9 +555,18 @@ export function OrgVerificationPanel({
         </div>
       )}
 
-      {!isVerified && !isSuspended && reqStatus && reqStatus !== 'draft' && reqStatus !== 'withdrawn' && (
+      {!isSuspended && (isVerified || (reqStatus && reqStatus !== 'draft' && reqStatus !== 'withdrawn')) && (
         <div className="org-verif-stepper" aria-label="Verification review progress">
-          {['Details', 'Submitted', 'In Review', 'Decision'].map((label, idx) => (
+          {[
+            'Details',
+            'Submitted',
+            'In Review',
+            isVerified
+              ? 'Decision · Approved'
+              : verifStatus === 'rejected' || reqStatus === 'rejected'
+                ? 'Decision · Declined'
+                : 'Decision',
+          ].map((label, idx) => (
             <div
               key={label}
               className={`org-verif-step${stepIndex >= idx + 1 ? ' done' : ''}${
@@ -532,12 +582,20 @@ export function OrgVerificationPanel({
 
       <div className="org-verif-info-box">
         <Info size={16} style={{ flexShrink: 0, marginTop: 2 }} />
-        <div>
+        <div style={{ flex: 1 }}>
           <b>{stageGuide.label}</b>
           <p className="org-muted" style={{ marginTop: 3 }}>
             {stageGuide.summary} <b>Next step:</b> {stageGuide.nextAction}
           </p>
         </div>
+        <button
+          type="button"
+          className="org-btn-secondary"
+          disabled={loading}
+          onClick={() => void Promise.all([loadStatus(true), onRefreshOrganizations()])}
+        >
+          <RefreshCw size={13} /> {loading ? 'Refreshing…' : 'Refresh'}
+        </button>
       </div>
 
       {isLockedInReview && latestReq && (

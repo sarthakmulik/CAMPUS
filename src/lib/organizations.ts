@@ -710,6 +710,20 @@ export function peekMyOrgInvites(scopeOverride?: string): MyOrgInvite[] | null {
   return clientCache.peek<MyOrgInvite[]>(myOrgInvitesKey, scope)?.value ?? null
 }
 
+export function subscribeMyOrganizations(
+  listener: (orgs: Organization[]) => void,
+  scopeOverride?: string,
+): () => void {
+  const scope = scopeOverride ?? (getCacheScope() || 'public')
+  return clientCache.subscribe<Organization[]>(orgListKey, listener, scope)
+}
+
+export function invalidateOrgVerificationCache(orgId: string, scopeOverride?: string): void {
+  if (!orgId) return
+  const scope = scopeOverride ?? (getCacheScope() || 'public')
+  void clientCache.invalidatePrefix(`orgs:verif:${orgId}`, scope)
+}
+
 /* ===================================================================== RPC */
 
 async function callRpc<T>(fn: string, params: Record<string, unknown>, fallback: string): Promise<T> {

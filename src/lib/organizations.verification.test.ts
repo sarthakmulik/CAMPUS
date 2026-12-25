@@ -9,12 +9,15 @@ import { renderToStaticMarkup as renderHtml } from 'react-dom/server.browser'
 
 ;(globalThis as { React?: unknown }).React = React
 
+import * as clientCache from './cache'
+import { getCacheScope } from './db'
 import {
   ORG_VERIFICATION_ALLOWED_MIMES,
   ORG_VERIFICATION_BUCKET,
   getSignedOrgVerificationDocUrl,
   validateOrgVerificationInput,
   validateVerificationDocFile,
+  type OrgVerificationStatusPayload,
   type Organization,
 } from './organizations'
 import { OrgVerificationPanel } from '../components/organizations/OrgVerificationPanel'
@@ -387,4 +390,82 @@ test('Migration 0124 wires all verification lifecycle notifications, Q&A messagi
   )
   assert.match(panelHtml, /Verification Guide/)
   assert.match(panelHtml, /What notifications will I receive/)
+})
+
+test('OrgVerificationPanel syncs approved Decision step, verified banner, and live server bypass cleanly', async () => {
+  const org = makeOrg({
+    id: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+    verification_status: 'pending',
+    verified_at: null,
+  })
+  const approvedPayload: OrgVerificationStatusPayload = {
+    organization_id: org.id,
+    verification_status: 'verified',
+    verified_at: '2026-12-25T16:50:00Z',
+    lifecycle_status: 'active',
+    latest_request: {
+      id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
+      organization_id: org.id,
+      submitted_by: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+      submitted_by_name: 'Test 3',
+      submitted_by_username: 'test3',
+      legal_name: 'CAMPUS TESTING',
+      organization_type: 'club',
+      official_website: 'https://campus.example.dev',
+      official_email: null,
+      contact_person_name: 'Test 3',
+      contact_person_role: 'Admin',
+      contact_email: 'test3@example.com',
+      contact_phone: null,
+      registration_number: null,
+      description: 'Testing verification sync.',
+      document_references: [],
+      status: 'approved',
+      reviewed_by: 'ffffffff-ffff-4fff-8fff-ffffffffffff',
+      reviewed_by_name: 'Campus Admin',
+      reviewed_by_username: 'campus',
+      reviewed_at: '2026-12-25T16:50:00Z',
+      review_notes: 'All documents verified',
+      rejection_reason: null,
+      submitted_at: '2026-12-25T16:00:00Z',
+      created_at: '2026-12-25T16:00:00Z',
+      updated_at: '2026-12-25T16:50:00Z',
+    },
+    history: [],
+    messages: [],
+  }
+
+  const cacheScope = getCacheScope() || 'public'
+  await clientCache.set(`orgs:verif:${org.id}`, approvedPayload, cacheScope)
+  try {
+    const htmlWithApprovedPayload = renderHtml(
+      createElement(OrgVerificationPanel, {
+        organization: org, // still stale 'pending' on parent prop
+        currentUserId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+        onRefreshOrganizations: async () => {},
+        flash: () => {},
+      }),
+    )
+    assert.match(htmlWithApprovedPayload, /Verified Organization/)
+    assert.match(htmlWithApprovedPayload, /Decision · Approved/)
+    assert.match(htmlWithApprovedPayload, /Decision note: All documents verified/)
+    assert.match(htmlWithApprovedPayload, /Refresh/)
+    assert.equal(htmlWithApprovedPayload.includes('org-verif-step done current'), true)
+  } finally {
+    await clientCache.drop(`orgs:verif:${org.id}`, cacheScope)
+  }
+
+  // Verify Panel always forces live fetch + syncs parent org list + refreshes on focus/visibility
+  const verifPanelSrc = fs.readFileSync(
+    path.join(ROOT, 'src/components/organizations/OrgVerificationPanel.tsx'),
+    'utf8',
+  )
+  assert.match(verifPanelSrc, /fetchOrgVerificationStatus\(organization\.id,\s*true\)/)
+  assert.match(verifPanelSrc, /lastSyncedOrgRef/)
+  assert.match(verifPanelSrc, /addEventListener\('visibilitychange'/)
+
+  const appSrc = fs.readFileSync(path.join(ROOT, 'src/App.tsx'), 'utf8')
+  assert.match(appSrc, /subscribeMyOrganizations/)
+  assert.match(appSrc, /invalidateOrgVerificationCache/)
+  assert.match(appSrc, /activeNav !== 'Org Studio'[\s\S]*refreshOrganizations\(true\)/)
 })

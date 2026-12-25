@@ -1376,8 +1376,26 @@ function CAMPUSApp() {
       return
     }
     setActiveWorkspace(orgsApi.readActiveWorkspace(user.id))
+    const unsub = orgsApi.subscribeMyOrganizations(rows => {
+      if (Array.isArray(rows)) setMyOrgs(rows)
+    }, user.id)
     void refreshOrganizations(false)
+    return unsub
   }, [status, user?.id, configured, refreshOrganizations])
+
+  useEffect(() => {
+    if (status !== 'member' || !user?.id || !configured || activeNav !== 'Org Studio') return
+    void refreshOrganizations(true)
+    const onResume = () => {
+      if (document.visibilityState === 'visible') void refreshOrganizations(true)
+    }
+    window.addEventListener('focus', onResume)
+    document.addEventListener('visibilitychange', onResume)
+    return () => {
+      window.removeEventListener('focus', onResume)
+      document.removeEventListener('visibilitychange', onResume)
+    }
+  }, [status, user?.id, configured, activeNav, refreshOrganizations])
 
   const handleSelectWorkspace = useCallback((next: orgsApi.ActiveWorkspace) => {
     const resolved = next.kind === 'org' ? orgsApi.resolveActiveWorkspace(next, myOrgs) : next
@@ -2159,6 +2177,8 @@ function CAMPUSApp() {
           requireAuth('open organization verification')
           return
         }
+        orgsApi.invalidateOrgVerificationCache(oid, user?.id)
+        void refreshOrganizations(true)
         setOrgStudioTarget({ orgId: oid, tab: 'verification' })
         setActiveNav('Org Studio')
         navHistory.preserveCurrentEntry()
@@ -4441,6 +4461,8 @@ function CAMPUSApp() {
                         navigate('Opportunities')
                       }}
                       onOpenOrgVerification={orgId => {
+                        orgsApi.invalidateOrgVerificationCache(orgId, user?.id)
+                        void refreshOrganizations(true)
                         setOrgStudioTarget({ orgId, tab: 'verification' })
                         navigate('Org Studio')
                       }}

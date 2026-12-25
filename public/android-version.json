@@ -1,22 +1,22 @@
 {
-  "versionCode": 51,
-  "versionName": "1.0.50",
+  "versionCode": 52,
+  "versionName": "1.0.51",
   "minSupportedVersionCode": 33,
   "apkUrl": "https://github.com/sarthakmulik/CAMPUS/releases/latest/download/CAMPUS.apk",
-  "sha256": "fd802d2d7e9c8193f3c787699a3bf38a116545556186efa6d023a237ba0b06fb",
-  "sizeBytes": 10988817,
+  "sha256": "786b5720d99811fd561ba13d3b11f97961e6982823f6918f4816dd59dc867f97",
+  "sizeBytes": 10989353,
   "ota": {
-    "bundleCode": 51,
-    "bundleVersion": "1.0.50",
+    "bundleCode": 52,
+    "bundleVersion": "1.0.51",
     "minNativeVersionCode": 48,
     "url": "https://github.com/sarthakmulik/CAMPUS/releases/latest/download/campus-web-bundle.zip",
-    "sha256": "c557db0d884b784273c54f52a29279162dcf8748160342de3187e2bca010c7b3",
-    "sizeBytes": 2295875
+    "sha256": "e8f4f38003fd3861825415706cbf14d8e2486e4ea768dc6499c2bbfc455ff6f9",
+    "sizeBytes": 2296463
   },
-  "publishedAt": "2026-12-25T16:40:04.152Z",
+  "publishedAt": "2026-12-25T17:12:18.644Z",
   "notes": [
-    "Organization Verification stage notifications & Android/Web deep links",
-    "Two-way applicant-reviewer clarification Q&A thread inside Org Studio & Staff Console",
-    "Private verification document access hardening & improved diagnostics"
+    "Fix client Organization Verification status staying stale after Admin approval",
+    "Live verification refresh on tab open, resume, notification click & manual Refresh",
+    "Accurate 4-step Decision indicator when organization is approved or rejected"
   ]
 }
